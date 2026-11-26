@@ -134,13 +134,41 @@
     .row-hi { background-color: rgba(37, 99, 235, 0.08); font-weight: 600; }
     input[type="range"] { width: 100%; accent-color: var(--primary); }
 
-    /* Safari-safe SVG CSS classes (avoids WebKit XML fill="var(...)" black fallback) */
+    /* Safari-safe SVG CSS classes (avoids WebKit XML fill=var black fallback) */
     .svg-box-sub { fill: var(--surface-2); stroke: var(--border); stroke-width: 1.5px; }
+    .svg-box-card { fill: var(--surface); stroke: var(--border); stroke-width: 1.2px; }
     .svg-box-main { fill: var(--surface); stroke: var(--primary); stroke-width: 2px; }
+    .svg-box-pri { fill: rgba(37, 99, 235, 0.09); stroke: var(--primary); stroke-width: 1.8px; }
+    .svg-box-good { fill: rgba(5, 150, 105, 0.10); stroke: var(--success); stroke-width: 1.8px; }
+    .svg-box-bad { fill: rgba(220, 38, 38, 0.09); stroke: var(--danger); stroke-width: 1.8px; }
+    .svg-box-warn { fill: rgba(217, 119, 6, 0.10); stroke: var(--warning); stroke-width: 1.8px; }
+    .svg-bar-pri { fill: var(--primary); }
+    .svg-bar-good { fill: var(--success); }
+    .svg-bar-bad { fill: var(--danger); }
+    .svg-bar-warn { fill: var(--warning); }
+    .svg-bar-muted { fill: var(--border); }
     .svg-txt-main { fill: var(--text); font-weight: 700; }
+    .svg-txt-fg { fill: var(--text); }
+    .svg-txt-inv { fill: #ffffff; font-weight: 700; }
     .svg-txt-muted { fill: var(--muted); }
     .svg-txt-pri { fill: var(--primary); font-weight: 700; }
     .svg-txt-good { fill: var(--success); font-weight: 700; }
+    .svg-txt-bad { fill: var(--danger); font-weight: 700; }
+    .svg-txt-warn { fill: var(--warning); font-weight: 700; }
+    .svg-line { stroke: var(--muted); stroke-width: 1.6px; fill: none; }
+    .svg-line-pri { stroke: var(--primary); stroke-width: 2px; fill: none; }
+    .svg-line-good { stroke: var(--success); stroke-width: 2px; fill: none; }
+    .svg-line-bad { stroke: var(--danger); stroke-width: 2px; stroke-dasharray: 5 4; fill: none; }
+    .step-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px;
+      border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(37, 99, 235, 0.12); color: var(--primary); margin-bottom: 8px;
+    }
+    .callout-box {
+      margin-top: 12px; padding: 12px 14px; border-radius: 8px;
+      border-left: 4px solid var(--primary); background: var(--surface-2);
+      font-size: 13px; color: var(--text);
+    }
 
     @media print {
       body { padding: 8px; }
@@ -166,9 +194,9 @@
         </div>
       </div>
 
-      <h1>VComm：面向 RL 训推一体的零残留、亚秒级双边与单边通信显存虚拟化系统</h1>
+      <h1>VComm：面向大模型 RL 训推一体的“零残留、毫秒级”通信显存虚拟化系统</h1>
       <p>
-        通过解耦上层通信虚拟身份契约（恒定 GPU 虚拟地址 <code>dptr / symBase</code> 与恒定网卡间接内存键 <code>Invariant-RKey</code>）与底层物理资源（GPU HBM 物理页与内核 <code>dma-buf</code> 页表钉死），在 3 节点全互联真机集群上同时打通双边 <code>VComm-NCCL</code> 与单边 <code>VComm-SymmEP</code> 近 100% 无损卸载，彻底跨越训推共卡的“局部卸载负收益悬崖”。
+        <strong>一句话看懂 VComm 做什么：</strong>在大模型强化学习（同卡交替跑“推理答题”与“训练改错”）中，多卡通信库平时要占掉每张显卡 <strong>12+ GiB 显存当“快递中转仓”</strong>，且因为绑死了跨机网卡而退不掉。VComm 通过 <strong>GPU 页表与网卡硬件总锁协同虚拟化</strong>，做到<strong>“对上层保持门牌号与钥匙不变，在底下把 12 GiB 物理显存 100% 抽走给推理当草稿纸，61 毫秒原地复活”</strong>，让 3 节点 RL 吞吐直接翻倍（<strong>2.00×~4.56×</strong>）。
       </p>
 
       <div class="kpi-grid">
@@ -197,48 +225,263 @@
 
     <!-- Navigation -->
     <div class="tabs no-print">
-      <button class="tab-btn active" id="btn-story" onclick="openTab('story')">1. OSDI Storyline 与悬崖效应</button>
-      <button class="tab-btn" id="btn-arch" onclick="openTab('arch')">2. System Design (四大支柱)</button>
+      <button class="tab-btn active" id="btn-story" onclick="openTab('story')">1. 零基础看懂 Storyline (多图详解)</button>
+      <button class="tab-btn" id="btn-arch" onclick="openTab('arch')">2. System Design (架构总览)</button>
       <button class="tab-btn" id="btn-pt12" onclick="openTab('pt12')">3. 单边 VComm-SymmEP (点 1+2)</button>
       <button class="tab-btn" id="btn-pt34" onclick="openTab('pt34')">4. 双边四系统对比 (含 Ant AMem)</button>
       <button class="tab-btn" id="btn-rle2e" onclick="openTab('rle2e')">5. 3 机 MoE RL 端到端评测</button>
       <button class="tab-btn" id="btn-sim" onclick="openTab('sim')">6. 收益推演器 &amp; 全部里程碑</button>
     </div>
 
-    <!-- TAB 1: STORYLINE -->
+    <!-- TAB 1: BEGINNER-FRIENDLY ILLUSTRATED STORYLINE -->
     <div class="panel active" id="tab-story">
       <div class="card">
-        <h2>一、 OSDI 四幕剧叙事逻辑（Paper Storyline）</h2>
-        <div class="grid-2">
+        <span class="step-pill">导读准备 · 无需任何 NCCL / RDMA 背景，30 秒先懂 4 个比喻</span>
+        <h2>零基础词典：把显卡、网卡和通信库想象成“写字楼与顺丰中转仓”</h2>
+        <div class="kpi-grid" style="margin-top:10px;">
           <div class="subcard">
-            <span class="badge badge-primary" style="margin-bottom:6px;">Act I · 实测揭示的反直觉现象</span>
-            <h3>局部卸载悬崖效应（The Cliff Effect of Partial Offloading）</h3>
-            <p>在 MoE RL 训推共卡架构中，双边 <code>NCCL</code> 多并行组与单边 <code>DeepEP/NVSHMEM</code> 对称堆在休眠期仍占据 <strong>12+ GiB/卡</strong> HBM。我们在 3 节点真机评测中首次揭示：蚂蚁 <code>AMem</code> 与官方 <code>NCCL 2.32</code> 因仅能释放 ~0.78 GiB 本地块（残留 11.5+ GiB），未能跨过 Paged KV 池合并自回归解码波次的阈值（仍需 3 波次重复流式读取权重），反而白白付出切换延迟导致端到端吞吐倒退 <strong>9%~27%</strong>！</p>
+            <div class="mono c-pri" style="font-size:12px; margin-bottom:4px;">① 通信库 (NCCL / DeepEP)</div>
+            <h3>显卡里的“专属顺丰中转仓”</h3>
+            <p>多卡合作训练必须在每张卡显存里划出 <strong>12+ GiB 中转货仓</strong>：<strong>双边 (NCCL)</strong> 像双方约好一手交货一手签收；<strong>单边 (DeepEP)</strong> 像对端直接拿钥匙把货塞进你家固定货架（要求货架坐标与门锁绝不能变）。</p>
           </div>
           <div class="subcard">
-            <span class="badge c-bad" style="margin-bottom:6px;">Act II · 三大软硬件耦合根因</span>
-            <h3>为什么 Ant AMem 与官方 NCCL 2.32 在多机 RDMA 下双双失效？</h3>
-            <ul>
-              <li><strong>内核 DMA-BUF 锁页死锁（双边）</strong>：实测捕获 <code>AMem</code> 运行期数百条 <code>"defensive remove"</code> 强制跳过网络缓冲；官方 <code>NCCL 2.32</code> 漏传追踪且保留 <code>mrCache</code>，3 节点下高达 <strong>86.7%（5.0 GiB/卡）</strong> 双边显存无法释放。</li>
-              <li><strong>RKey 漂移与全局同步风暴（单边）</strong>：实测 <code>ibv_rereg_mr(dmabuf)</code> 报错 <code>EINVAL</code>；重注册改变 <code>rkey</code> 会击穿固化 CUDA Graph 并引发跨机同步，且休眠期缺乏硬件防写保护。</li>
-              <li><strong>2 MB VMM 粒度写放大（控制面）</strong>：几十字节控制块被对齐至 2 MB 物理页，造成 <strong>1,826×~2,191× PCIe 写放大</strong>。</li>
-            </ul>
+            <div class="mono c-purp" style="font-size:12px; margin-bottom:4px;">② CUDA Graph (固化计算图)</div>
+            <h3>印死门牌号的“施工蓝图”</h3>
+            <p>框架把上千步计算与通信提前录成写死门牌号坐标的蓝图。<strong>一旦通信货仓门牌号（<code>VA</code>）或钥匙变了，整张蓝图当场作废崩溃！</strong></p>
           </div>
           <div class="subcard">
-            <span class="badge c-pri" style="margin-bottom:6px;">Act III · 协同虚拟化核心洞察</span>
-            <h3>保住虚拟身份契约（VA + MKey），100% 抽离底层物理页</h3>
-            <p>VComm 对单边与双边实施精准分治：<strong>单边 <code>VComm-SymmEP</code></strong> 锁定全集群一致对称虚拟基址并构建 ConnectX-7 顶层 <code>Indirect MKey</code>，通过 <code>1.48 µs</code> 硬件围栏与 <code>2.83 µs</code> 本地 UMR 页表重绑达成 <code>Invariant-RKey</code>（0 跨机同步）；<strong>双边 <code>VComm-NCCL</code></strong> 结合零拷贝释放、连续虚拟地址池 <code>SuperSlab</code> 与单次伞状 <code>Umbrella DMA-BUF MR</code>，将上千次内核态 VMM/RDMA 调用坍缩为每组 1 次。</p>
+            <div class="mono c-good" style="font-size:12px; margin-bottom:4px;">③ CUDA VMM (虚拟显存管理)</div>
+            <h3>“保留门牌号、退掉物理砖块”</h3>
+            <p>把虚拟门牌号和物理显存砖块解耦：休眠时把砖块退给系统（占 0 显存），唤醒时塞块新砖回<strong>原门牌号</strong>，上层蓝图完全无感。</p>
           </div>
           <div class="subcard">
-            <span class="badge badge-success" style="margin-bottom:6px;">Act IV · 3 节点真机全栈闭环</span>
-            <h3>跨越波次悬崖：2.67× KV 容量、61 ms 极速切换与 2.00×~4.56× 吞吐飞跃</h3>
-            <p>在 3× RTX 6000D (84GB) + ConnectX-7 集群上，VComm 每卡净释放 <strong>11.78 GiB</strong> 训练通信显存，使实测 Paged KV 池从 7.06 GiB 跃升至 <strong>18.84 GiB (2.67×)</strong>，将 160 条 GRPO 采样从 3 波次压缩至 <strong>1 波次 (Rollout 提速 2.16×)</strong>，双向全栈热切换仅 <strong>61.0 ms</strong>（较 Ant AMem 快 <strong>3.78×</strong>，较销毁重建快 <strong>69.0×</strong>），端到端吞吐达 <strong>52,584 tok/s</strong>。</p>
+            <div class="mono c-warn" style="font-size:12px; margin-bottom:4px;">④ RDMA 与网卡钥匙 (MR/RKey)</div>
+            <h3>物业备案账本与“仓库门锁”</h3>
+            <p>跨机器通信时网卡直接进显存搬货，要求先把显存砖块<strong>钉死登记在网卡账本（<code>MR</code>）</strong>并配数字钥匙（<code>RKey</code>）。<strong>账本不销户，内核绝不准退砖！</strong></p>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <h2>二、 行业与学术界 SOTA 方案同台对比矩阵（含真机实测数据）</h2>
+        <span class="step-pill">第一幕 (Act I) · 为什么会有“通信显存卸载”这个问题？</span>
+        <h2>一、 背景痛点：RL 训推共卡分时复用，唯独卡在“12 GiB 通信钉子户”</h2>
+        <p>大模型强化学习每隔几十秒在<strong>“推理答题（Rollout，急需显存做 KV Cache 草稿纸）”</strong>与<strong>“训练改错（Train，需开启 8 组 NCCL + 8 GiB DeepEP 同步梯度）”</strong>之间切换。销毁重建通信组慢达 4.2 秒以上，而原地休眠时模型权重早已能用 VMM 退空，<strong>唯独 12.32 GiB 训练通信货仓因绑死跨机网卡，成了挤占推理草稿纸的“钉子户”！</strong></p>
+        <div class="subcard" style="margin-top:14px; overflow-x:auto;">
+          <strong style="font-size:12.5px; display:block; margin-bottom:8px;">示意图 1：单张 84 GB 显卡切入“推理答题（Rollout）”时的真实物理显存拼图对比</strong>
+          <svg viewBox="0 0 940 235" style="width:100%; min-width:700px; height:auto;">
+            <text x="155" y="18" font-size="11" font-family="monospace" class="svg-txt-muted">0 GiB</text>
+            <text x="560" y="18" font-size="11" font-family="monospace" class="svg-txt-muted">58 GiB (推理模型权重边界)</text>
+            <text x="895" y="18" font-size="11" text-anchor="end" font-family="monospace" class="svg-txt-muted">78 GiB (安全上限)</text>
+            <text x="12" y="54" font-size="12" font-weight="bold" class="svg-txt-fg">1. 完全不卸载</text>
+            <text x="12" y="70" font-size="11" class="svg-txt-muted">(训练通信常驻)</text>
+            <rect x="155" y="34" width="420" height="42" rx="6" class="svg-bar-pri" />
+            <text x="365" y="59" font-size="12" text-anchor="middle" class="svg-txt-inv">推理激活的模型权重与运行时 (58.0 GiB)</text>
+            <rect x="579" y="34" width="195" height="42" rx="6" class="svg-bar-bad" />
+            <text x="676" y="53" font-size="11" text-anchor="middle" class="svg-txt-inv">休眠训练通信残留!</text>
+            <text x="676" y="68" font-size="11" text-anchor="middle" class="svg-txt-inv">12.32 GiB 钉子户</text>
+            <rect x="778" y="34" width="117" height="42" rx="6" class="svg-bar-good" />
+            <text x="836" y="53" font-size="11" text-anchor="middle" class="svg-txt-inv">KV 草稿纸</text>
+            <text x="836" y="68" font-size="11" text-anchor="middle" class="svg-txt-inv">仅 7.06G</text>
+
+            <text x="12" y="122" font-size="12" font-weight="bold" class="svg-txt-fg">2. 蚂蚁 AMem /</text>
+            <text x="12" y="138" font-size="11" class="svg-txt-muted">官方 NCCL 2.32</text>
+            <rect x="155" y="102" width="420" height="42" rx="6" class="svg-bar-pri" />
+            <text x="365" y="127" font-size="12" text-anchor="middle" class="svg-txt-inv">推理激活的模型权重与运行时 (58.0 GiB)</text>
+            <rect x="579" y="102" width="182" height="42" rx="6" class="svg-bar-bad" />
+            <text x="670" y="121" font-size="11" text-anchor="middle" class="svg-txt-inv">跨机 RDMA + 单边全泄露!</text>
+            <text x="670" y="136" font-size="11" text-anchor="middle" class="svg-txt-inv">仍残留 11.54 GiB (93.7%)</text>
+            <rect x="765" y="102" width="130" height="42" rx="6" class="svg-bar-warn" />
+            <text x="830" y="121" font-size="11" text-anchor="middle" class="svg-txt-inv">KV 草稿纸</text>
+            <text x="830" y="136" font-size="11" text-anchor="middle" class="svg-txt-inv">7.84G (+0.78G)</text>
+
+            <text x="12" y="190" font-size="12" class="svg-txt-good">3. VComm (我方)</text>
+            <text x="12" y="206" font-size="11" class="svg-txt-muted">双边+单边全净空</text>
+            <rect x="155" y="170" width="420" height="42" rx="6" class="svg-bar-pri" />
+            <text x="365" y="195" font-size="12" text-anchor="middle" class="svg-txt-inv">推理激活的模型权重与运行时 (58.0 GiB)</text>
+            <rect x="579" y="170" width="14" height="42" rx="3" class="svg-bar-muted" />
+            <rect x="597" y="170" width="298" height="42" rx="6" class="svg-bar-good" />
+            <text x="746" y="189" font-size="12" text-anchor="middle" class="svg-txt-inv">实测可用 Paged KV Cache 草稿纸暴涨至 18.84 GiB (2.67×)！</text>
+            <text x="746" y="205" font-size="11" text-anchor="middle" class="svg-txt-inv">净释放 11.78 GiB 通信显存 · 仅剩 0.54G 静态代码段</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <span class="step-pill">第二幕 (Act II) · 真机实测发现的反直觉现象</span>
+        <h2>二、 局部卸载悬崖效应：为什么蚂蚁 AMem 退了 0.8 GiB，端到端反而变慢 9%？</h2>
+        <p>MoE 推理每吐出 1 个词都要把 <strong>6.0 GiB 激活权重完整读一遍</strong>。解答 160 道采样题时，蚂蚁 AMem 腾出 0.78 GiB 只让单波并发从 64 题微升至 71 题，<code>160 ÷ 71 = 2.25</code> 向上取整<strong>依然要跑 3 整波（权重照样读 3 遍，解码 0 加速）</strong>，反而白贴切换延迟！只有像 VComm 这样腾出 11.78 GiB 让并发跃升至 172 题，<strong>将 3 波次坍缩成 1 波次</strong>，才能省掉整整两轮权重读取！</p>
+        <div class="subcard" style="margin-top:14px; overflow-x:auto;">
+          <strong style="font-size:12.5px; display:block; margin-bottom:8px;">示意图 2：解答 160 道 GRPO 采样题目的“波次台阶悬崖”（3 波次原地踏步 vs 1 波次一次通关）</strong>
+          <svg viewBox="0 0 940 220" style="width:100%; min-width:700px; height:auto;">
+            <rect x="12" y="10" width="448" height="198" rx="10" class="svg-box-bad" />
+            <text x="28" y="34" font-size="13" class="svg-txt-bad">❌ 蚂蚁 AMem / 官方 NCCL：单波 71 题 → 仍需 3 波次！</text>
+            <rect x="28" y="54" width="112" height="56" rx="6" class="svg-box-card" />
+            <text x="84" y="77" font-size="11.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">第 1 波 (71题)</text>
+            <text x="84" y="96" font-size="10.5" text-anchor="middle" class="svg-txt-muted">读 256 次 6GB 权重</text>
+            <rect x="148" y="54" width="112" height="56" rx="6" class="svg-box-card" />
+            <text x="204" y="77" font-size="11.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">第 2 波 (71题)</text>
+            <text x="204" y="96" font-size="10.5" text-anchor="middle" class="svg-txt-muted">又读 256 次权重</text>
+            <rect x="268" y="54" width="92" height="56" rx="6" class="svg-box-card" />
+            <text x="314" y="77" font-size="11.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">第 3 波 (18题)</text>
+            <text x="314" y="96" font-size="10.5" text-anchor="middle" class="svg-txt-muted">再读 256 次权重!</text>
+            <rect x="368" y="54" width="76" height="56" rx="6" class="svg-bar-warn" />
+            <text x="406" y="77" font-size="11" text-anchor="middle" class="svg-txt-inv">+切换倒贴</text>
+            <text x="406" y="94" font-size="11" text-anchor="middle" class="svg-txt-inv">230~864ms</text>
+            <text x="28" y="142" font-size="12" font-weight="bold" class="svg-txt-fg">Rollout 仍耗时 2.288s（0 加速）+ 白付切换开销</text>
+            <text x="28" y="166" font-size="12" class="svg-txt-bad">结果：吞吐 23,962 / 19,206 tok/s（反而比不卸载慢 9%~27%！）</text>
+            <text x="28" y="190" font-size="11" class="svg-txt-muted">跨不过波次合并阈值的局部卸载 = 系统负优化。</text>
+
+            <rect x="480" y="10" width="448" height="198" rx="10" class="svg-box-good" />
+            <text x="496" y="34" font-size="13" class="svg-txt-good">✅ VComm 全栈净空：单波 172 题 &gt; 160 题 → 1 波次通关！</text>
+            <rect x="496" y="54" width="215" height="56" rx="6" class="svg-bar-good" />
+            <text x="603" y="77" font-size="12" text-anchor="middle" class="svg-txt-inv">单波次装下全部 160 题 (1.061s)</text>
+            <text x="603" y="96" font-size="11" text-anchor="middle" class="svg-txt-inv">权重只流式读 1 轮（省掉整整 2 轮！）</text>
+            <rect x="720" y="54" width="66" height="56" rx="6" class="svg-bar-pri" />
+            <text x="753" y="77" font-size="11" text-anchor="middle" class="svg-txt-inv">闪电切换</text>
+            <text x="753" y="94" font-size="11" text-anchor="middle" class="svg-txt-inv">仅 61ms!</text>
+            <rect x="795" y="54" width="116" height="56" rx="6" class="svg-box-sub" />
+            <text x="853" y="77" font-size="11.5" text-anchor="middle" class="svg-txt-good">净省 1.396 秒/轮</text>
+            <text x="853" y="94" font-size="10.5" text-anchor="middle" class="svg-txt-muted">单轮仅 1.168s</text>
+            <text x="496" y="142" font-size="12" font-weight="bold" class="svg-txt-fg">Rollout 提速 2.16× (1.061s) + 切换仅占 5.2% (0.061s)</text>
+            <text x="496" y="166" font-size="12" class="svg-txt-good">结果：吞吐飙升至 52,584 tok/s（比不卸载快 2.00×，比 AMem 快 2.19×！）</text>
+            <text x="496" y="190" font-size="11" class="svg-txt-muted">对比销毁重建（切换慢达 4.21s），VComm 快出 4.56×！</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <span class="step-pill">第三幕 (Act III) · 刨根问底：为什么别人退不掉、或者退得慢？</span>
+        <h2>三、 三把底层死锁：拆开显卡和网卡看清“为什么跨机通信显存动不了”</h2>
+        <div class="subcard" style="margin-top:10px; overflow-x:auto;">
+          <strong style="font-size:12.5px; display:block; margin-bottom:8px;">示意图 3：阻碍通信显存卸载的“三把软硬件死锁”解剖图</strong>
+          <svg viewBox="0 0 940 245" style="width:100%; min-width:720px; height:auto;">
+            <rect x="10" y="10" width="298" height="224" rx="10" class="svg-box-bad" />
+            <text x="24" y="34" font-size="12.5" class="svg-txt-bad">死锁 ①：Linux 内核“双重钉死”（双边）</text>
+            <rect x="26" y="48" width="120" height="38" rx="6" class="svg-box-card" />
+            <text x="86" y="71" font-size="11" text-anchor="middle" class="svg-txt-fg">GPU 页表 (已解绑)</text>
+            <rect x="168" y="48" width="124" height="38" rx="6" class="svg-bar-bad" />
+            <text x="230" y="65" font-size="10.5" text-anchor="middle" class="svg-txt-inv">网卡账本 mrCache</text>
+            <text x="230" y="79" font-size="10" text-anchor="middle" class="svg-txt-inv">仍拽着 dma-buf 不放!</text>
+            <rect x="56" y="112" width="206" height="40" rx="6" class="svg-box-warn" />
+            <text x="159" y="130" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">物理显存砖块 (5.0 GiB/卡)</text>
+            <text x="159" y="145" font-size="10.5" text-anchor="middle" class="svg-txt-bad">引用计数 = 1 → 内核拒绝回收！</text>
+            <line x1="86" y1="86" x2="130" y2="112" class="svg-line-bad" />
+            <line x1="230" y1="86" x2="188" y2="112" class="svg-line" />
+            <text x="24" y="175" font-size="11" class="svg-txt-muted">• AMem 遇到跨机缓冲打印数百条</text>
+            <text x="24" y="192" font-size="11" font-family="monospace" class="svg-txt-bad">  "defensive remove" 放弃卸载！</text>
+            <text x="24" y="210" font-size="11" class="svg-txt-muted">• 官方 NCCL 2.32 同样漏掉 86.7% 网络块。</text>
+
+            <rect x="321" y="10" width="298" height="224" rx="10" class="svg-box-warn" />
+            <text x="335" y="34" font-size="12.5" class="svg-txt-warn">死锁 ②：换砖必换锁 RKey 漂移（单边）</text>
+            <rect x="337" y="48" width="266" height="38" rx="6" class="svg-box-card" />
+            <text x="470" y="65" font-size="11" text-anchor="middle" class="svg-txt-fg">对端 GPU 录死蓝图: 写向钥匙 RKey=0x11</text>
+            <text x="470" y="80" font-size="10" text-anchor="middle" class="svg-txt-muted">ibv_rereg_mr 原锁换芯 → 实测报错 EINVAL！</text>
+            <rect x="337" y="112" width="266" height="40" rx="6" class="svg-bar-bad" />
+            <text x="470" y="130" font-size="11" text-anchor="middle" class="svg-txt-inv">重办网卡登记 → 钥匙被迫变成 RKey'=0x99</text>
+            <text x="470" y="145" font-size="10.5" text-anchor="middle" class="svg-txt-inv">旧钥匙失效，对端单边直写直接崩溃！</text>
+            <line x1="470" y1="86" x2="470" y2="112" class="svg-line-bad" />
+            <text x="335" y="175" font-size="11" class="svg-txt-muted">• 全集群必须停机广播新钥匙并重录计算图；</text>
+            <text x="335" y="193" font-size="11" class="svg-txt-muted">• 休眠期迟到的网络包还会写坏他人显存！</text>
+
+            <rect x="632" y="10" width="298" height="224" rx="10" class="svg-box-pri" />
+            <text x="646" y="34" font-size="12.5" class="svg-txt-pri">死锁 ③：2MB 泡沫箱与千次内核排队</text>
+            <rect x="648" y="48" width="266" height="38" rx="6" class="svg-box-card" />
+            <text x="781" y="65" font-size="11" text-anchor="middle" class="svg-txt-fg">4 KB 面单 → 强套 2 MB 物理大箱子</text>
+            <text x="781" y="80" font-size="10.5" text-anchor="middle" class="svg-txt-bad">PCIe 多搬 99.95% 空气 (写放大 1,826×)！</text>
+            <rect x="648" y="112" width="266" height="40" rx="6" class="svg-box-sub" />
+            <text x="781" y="130" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">8 组唤醒 = 912 次 VMM + 1280 次办证</text>
+            <text x="781" y="145" font-size="10.5" text-anchor="middle" class="svg-txt-muted">+ 528 次本地 Socket + 32 次跨机点名</text>
+            <text x="646" y="175" font-size="11" class="svg-txt-muted">• 逐块陷入操作系统内核排队会耗掉</text>
+            <text x="646" y="193" font-size="11" class="svg-txt-bad">  260~1,027 ms，导致朴素全卸比 AMem 慢！</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <span class="step-pill">第四幕 (Act IV) · VComm 破局之道：两招“偷天换日”硬件协同魔术</span>
+        <h2>四、 核心设计图解：如何 100% 抽走物理砖块，且速度反而比只卸 13% 的 AMem 快 3~12 倍？</h2>
+        <div class="subcard" style="margin-bottom:14px; overflow-x:auto;">
+          <strong style="font-size:12.5px; display:block; margin-bottom:8px;">示意图 4（破局单边 DeepEP）：ConnectX-7 网卡“二级万能总锁（Indirect MKey）”与微秒级换芯术</strong>
+          <svg viewBox="0 0 940 210" style="width:100%; min-width:720px; height:auto;">
+            <rect x="14" y="32" width="225" height="145" rx="10" class="svg-box-card" />
+            <text x="126" y="58" font-size="12.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">远端服务器 GPU (机器 A)</text>
+            <rect x="28" y="72" width="197" height="44" rx="6" class="svg-box-pri" />
+            <text x="126" y="91" font-size="11" text-anchor="middle" class="svg-txt-pri">固化 32 层 MoE CUDA Graph</text>
+            <text x="126" y="107" font-size="10.5" text-anchor="middle" font-family="monospace" class="svg-txt-fg">目标: VA=0x2000.. | RKey=0x4000</text>
+            <text x="126" y="142" font-size="11" text-anchor="middle" class="svg-txt-good">全程 0 感知 · 0 重录 · 0 跨机同步！</text>
+            <line x1="239" y1="94" x2="318" y2="94" class="svg-line-pri" />
+            <text x="278" y="84" font-size="10.5" text-anchor="middle" class="svg-txt-pri">100GbE 单边写</text>
+
+            <rect x="320" y="14" width="310" height="180" rx="10" class="svg-box-pri" />
+            <text x="475" y="38" font-size="12.5" text-anchor="middle" class="svg-txt-pri">本机 ConnectX-7 网卡硬件内部</text>
+            <rect x="340" y="50" width="270" height="50" rx="7" class="svg-box-card" />
+            <text x="475" y="70" font-size="11.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">顶层“万能总锁” Indirect MKey (0x4000)</text>
+            <text x="475" y="89" font-size="10.5" text-anchor="middle" class="svg-txt-good">对外钥匙号永久不变！内部指针可微秒级拨动：</text>
+            <rect x="340" y="116" width="128" height="62" rx="6" class="svg-box-bad" />
+            <text x="404" y="137" font-size="11" text-anchor="middle" class="svg-txt-bad">① 睡觉: 1.48µs 围栏</text>
+            <text x="404" y="155" font-size="10" text-anchor="middle" class="svg-txt-muted">硬件反锁总锁，拦截误写</text>
+            <rect x="482" y="116" width="128" height="62" rx="6" class="svg-box-good" />
+            <text x="546" y="137" font-size="11" text-anchor="middle" class="svg-txt-good">② 唤醒: 2.83µs UMR</text>
+            <text x="546" y="155" font-size="10" text-anchor="middle" class="svg-txt-muted">拨针指向新物理页账本！</text>
+            <line x1="630" y1="146" x2="695" y2="146" class="svg-line-good" />
+
+            <rect x="697" y="32" width="228" height="145" rx="10" class="svg-box-good" />
+            <text x="811" y="58" font-size="12.5" text-anchor="middle" font-weight="bold" class="svg-txt-fg">本机 GPU 对称堆 (8.0 GiB)</text>
+            <rect x="713" y="70" width="196" height="40" rx="6" class="svg-box-card" />
+            <text x="811" y="88" font-size="11" text-anchor="middle" font-family="monospace" class="svg-txt-fg">虚拟门牌号 VA=0x2000.. 永驻</text>
+            <text x="811" y="103" font-size="10" text-anchor="middle" class="svg-txt-muted">(睡觉退空 100% 物理显存)</text>
+            <rect x="713" y="120" width="196" height="42" rx="6" class="svg-bar-good" />
+            <text x="811" y="139" font-size="11" text-anchor="middle" class="svg-txt-inv">唤醒后新物理砖块 (Leaf MR)</text>
+            <text x="811" y="154" font-size="10.5" text-anchor="middle" class="svg-txt-inv">8 GiB 纯本地唤醒仅 2.58 ms！</text>
+          </svg>
+        </div>
+
+        <div class="subcard" style="overflow-x:auto;">
+          <strong style="font-size:12.5px; display:block; margin-bottom:8px;">示意图 5（破局双边 NCCL）：为什么 VComm 全卸 5,790 MB（7.26×），还能比只卸 798 MB 的蚂蚁 AMem 快 3 倍？</strong>
+          <svg viewBox="0 0 940 242" style="width:100%; min-width:720px; height:auto;">
+            <rect x="12" y="8" width="916" height="96" rx="10" class="svg-box-bad" />
+            <text x="28" y="31" font-size="12.5" class="svg-txt-bad">传统逐块管理方式（AMem 90.6ms 仅卸 13.8% / 朴素全卸需 1,027ms）：零碎搬运 + 千次进出内核</text>
+            <rect x="28" y="42" width="205" height="50" rx="6" class="svg-box-card" />
+            <text x="130" y="63" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">拷贝 798 MB 虚胖控制块</text>
+            <text x="130" y="80" font-size="10.5" text-anchor="middle" class="svg-txt-bad">含 99.9% 的 2MB 对齐空洞</text>
+            <rect x="248" y="42" width="215" height="50" rx="6" class="svg-box-card" />
+            <text x="355" y="63" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">~912 次零碎 VMM 换页调用</text>
+            <text x="355" y="80" font-size="10.5" text-anchor="middle" class="svg-txt-bad">114 个小房间 × 8 组挨个批砖头</text>
+            <rect x="478" y="42" width="220" height="50" rx="6" class="svg-box-card" />
+            <text x="588" y="63" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">~1,280 次网卡 DMA-BUF 办证</text>
+            <text x="588" y="80" font-size="10.5" text-anchor="middle" class="svg-txt-bad">每个通道协议挨个陷入内核锁页</text>
+            <rect x="713" y="42" width="198" height="50" rx="6" class="svg-box-card" />
+            <text x="812" y="63" font-size="11" text-anchor="middle" font-weight="bold" class="svg-txt-fg">528 次 Socket + 32 次跨机屏障</text>
+            <text x="812" y="80" font-size="10.5" text-anchor="middle" class="svg-txt-bad">同进程还走 TCP 绕路排队</text>
+
+            <rect x="12" y="120" width="916" height="112" rx="10" class="svg-box-good" />
+            <text x="28" y="143" font-size="12.5" class="svg-txt-good">✅ VComm-NCCL 四大降维打击（全卸 5,790 MB 仅 30.49 ms · 同体量 798 MB 仅 7.43 ms！）：</text>
+            <rect x="28" y="155" width="205" height="64" rx="6" class="svg-box-card" />
+            <text x="130" y="175" font-size="11" text-anchor="middle" class="svg-txt-good">① 网络仓 0 拷贝 + 裁剪空洞</text>
+            <text x="130" y="192" font-size="10" text-anchor="middle" class="svg-txt-muted">5.79G 中转仓直接清空不拷；面单</text>
+            <text x="130" y="207" font-size="10" text-anchor="middle" class="svg-txt-fg">缩至 436 KB，单核函数瞬间打包</text>
+            <rect x="248" y="155" width="215" height="64" rx="6" class="svg-box-card" />
+            <text x="355" y="175" font-size="11" text-anchor="middle" class="svg-txt-good">② SuperSlab 整层批发 (912→8)</text>
+            <text x="355" y="192" font-size="10" text-anchor="middle" class="svg-txt-muted">每组预留 2GiB 连续门牌号，114 个</text>
+            <text x="355" y="207" font-size="10" text-anchor="middle" class="svg-txt-fg">碎块合并为 1 块大砖，8 线程并发</text>
+            <rect x="478" y="155" width="220" height="64" rx="6" class="svg-box-card" />
+            <text x="588" y="175" font-size="11" text-anchor="middle" class="svg-txt-good">③ 伞状 Umbrella MR (1280→8)</text>
+            <text x="588" y="192" font-size="10" text-anchor="middle" class="svg-txt-muted">整块大砖只办 1 张总房产证，其余</text>
+            <text x="588" y="207" font-size="10" text-anchor="middle" class="svg-txt-fg">通道 50 纳秒查缓存命中，与GPU重叠</text>
+            <rect x="713" y="155" width="198" height="64" rx="6" class="svg-box-card" />
+            <text x="812" y="175" font-size="11" text-anchor="middle" class="svg-txt-good">④ 免 Socket 直调 + 单次集合哨</text>
+            <text x="812" y="192" font-size="10" text-anchor="middle" class="svg-txt-muted">同进程直接调函数（0 Socket），</text>
+            <text x="812" y="207" font-size="10" text-anchor="middle" class="svg-txt-fg">32 次跨机点名合并成 2 次！</text>
+          </svg>
+        </div>
+
+        <div class="callout-box">
+          <strong>一句话总结整个 Storyline：</strong>在训推共卡 MoE RL 中，只卸 13% 本地块（如蚂蚁 AMem）跨不过解码波次台阶，反而倒贴时间；而要 100% 卸掉跨机双边与单边通信显存，就必须解开 <strong>网卡 DMA-BUF 锁页、单边 RKey 漂移、以及上千次内核调用串行化</strong> 三把死锁。<strong>VComm</strong> 用<strong>“单边网卡二级总锁（Invariant-RKey + UMR）”</strong>和<strong>“双边零拷贝 + SuperSlab 整块换页 + 伞状 MR 缓存命中”</strong>同时做到 <strong>99.97%~100% 物理显存净空</strong> 与 <strong>61 ms 全栈闪电切换</strong>，把 3 节点 RL 吞吐推高 <strong>2.00×~4.56×</strong>。
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>五、 行业与学术界 SOTA 方案同台对比矩阵（含真机实测数据）</h2>
         <div style="overflow-x:auto;">
           <table>
             <thead>

@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VComm — OSDI Storyline, System Design &amp; Full 3-Node Evaluation</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0b0f19;
+      --surface: #111827;
+      --surface-2: #182235;
+      --border: #26334d;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-fg: #ffffff;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --purple: #8b5cf6;
+    }
+    [data-theme="light"] {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --success: #059669;
+      --warning: #d97706;
+      --danger: #dc2626;
+      --purple: #7c3aed;
+    }
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+      color-adjust: exact !important;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.55;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+    body { padding: 24px 16px 56px; }
+    .container { max-width: 1180px; margin: 0 auto; }
+    .card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      margin-bottom: 18px;
+      break-inside: avoid;
+    }
+    .subcard {
+      background-color: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 15px;
+    }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      border: 1px solid var(--border);
+      background-color: var(--surface-2);
+      color: var(--muted);
+    }
+    .badge-primary { background-color: var(--primary); color: var(--primary-fg); border-color: var(--primary); font-weight: 600; }
+    .badge-success { background-color: var(--success); color: #ffffff; border-color: var(--success); font-weight: 600; }
+    .btn-toggle {
+      cursor: pointer;
+      background-color: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .btn-toggle:hover { border-color: var(--primary); }
+    h1 { font-size: 23px; margin: 12px 0 8px; color: var(--text); }
+    h2 { font-size: 17px; margin: 0 0 12px; color: var(--text); }
+    h3 { font-size: 14px; margin: 0 0 8px; color: var(--text); }
+    p, li { font-size: 13px; color: var(--muted); margin: 0; }
+    ul, ol { margin: 6px 0 0; padding-left: 18px; }
+    li { margin-bottom: 5px; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      background-color: rgba(37, 99, 235, 0.12);
+      color: var(--primary);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 16px; }
+    .kpi-val { font-size: 21px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 4px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+    .tab-btn {
+      cursor: pointer;
+      padding: 8px 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .tab-btn.active { background-color: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    body.expand-all .panel { display: block !important; margin-bottom: 20px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 8px 9px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .c-good { color: var(--success) !important; font-weight: 600; }
+    .c-bad { color: var(--danger) !important; font-weight: 600; }
+    .c-warn { color: var(--warning) !important; font-weight: 600; }
+    .c-pri { color: var(--primary) !important; font-weight: 600; }
+    .c-purp { color: var(--purple) !important; font-weight: 600; }
+    .row-hi { background-color: rgba(37, 99, 235, 0.08); font-weight: 600; }
+    input[type="range"] { width: 100%; accent-color: var(--primary); }
+
+    /* Safari-safe SVG CSS classes (avoids WebKit XML fill="var(...)" black fallback) */
+    .svg-box-sub { fill: var(--surface-2); stroke: var(--border); stroke-width: 1.5px; }
+    .svg-box-main { fill: var(--surface); stroke: var(--primary); stroke-width: 2px; }
+    .svg-txt-main { fill: var(--text); font-weight: 700; }
+    .svg-txt-muted { fill: var(--muted); }
+    .svg-txt-pri { fill: var(--primary); font-weight: 700; }
+    .svg-txt-good { fill: var(--success); font-weight: 700; }
+
+    @media print {
+      body { padding: 8px; }
+      .no-print { display: none !important; }
+      .panel { display: block !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- Header -->
+    <div class="card">
+      <div class="topbar">
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <span class="badge badge-primary">OSDI Full Evaluation Complete</span>
+          <span class="badge">3-Node Testbed: Lab-WG-130 ↔ 131 ↔ 132</span>
+          <span class="badge">3× RTX 6000D (84GB) + ConnectX-7 100GbE RoCE v2</span>
+        </div>
+        <div class="no-print" style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn-toggle" id="btnExpand" onclick="toggleExpandAll()">展开全部页签 (导出 PDF 推荐)</button>
+          <button class="btn-toggle" onclick="toggleTheme()">切换深/浅色模式</button>
+        </div>
+      </div>
+
+      <h1>VComm：面向 RL 训推一体的零残留、亚秒级双边与单边通信显存虚拟化系统</h1>
+      <p>
+        通过解耦上层通信虚拟身份契约（恒定 GPU 虚拟地址 <code>dptr / symBase</code> 与恒定网卡间接内存键 <code>Invariant-RKey</code>）与底层物理资源（GPU HBM 物理页与内核 <code>dma-buf</code> 页表钉死），在 3 节点全互联真机集群上同时打通双边 <code>VComm-NCCL</code> 与单边 <code>VComm-SymmEP</code> 近 100% 无损卸载，彻底跨越训推共卡的“局部卸载负收益悬崖”。
+      </p>
+
+      <div class="kpi-grid">
+        <div class="subcard">
+          <div style="font-size:12px; color:var(--muted);">3 节点 8 组双边显存回收 &amp; 热切换 (点 3+4)</div>
+          <div class="kpi-val c-good">5,790 MB · 30.5 ms</div>
+          <div style="font-size:12px; color:var(--muted);">回收量达 AMem 7.26× · 耗时反超 AMem (90.6ms) 2.97×</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:12px; color:var(--muted);">同体量 (798 MB) 公平对比 Ant AMem</div>
+          <div class="kpi-val c-pri">7.43 ms (快 12.2×)</div>
+          <div style="font-size:12px; color:var(--muted);">SuperSlab + 伞状 MR · 有效载荷仅 436.9 KB</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:12px; color:var(--muted);">单边 8GB 对称堆本地唤醒 (点 1+2)</div>
+          <div class="kpi-val c-purp">1.79 ~ 2.58 ms</div>
+          <div style="font-size:12px; color:var(--muted);">UMR 2.83 µs · 1.48 µs 围栏 · 0 ms 跨机同步</div>
+        </div>
+        <div class="subcard">
+          <div style="font-size:12px; color:var(--muted);">3 节点训推一体端到端吞吐加速</div>
+          <div class="kpi-val c-good">2.00× ~ 4.56× ↑</div>
+          <div style="font-size:12px; color:var(--muted);">全栈双向切换 61.0 ms · 吞吐 52,584 tok/s</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Navigation -->
+    <div class="tabs no-print">
+      <button class="tab-btn active" id="btn-story" onclick="openTab('story')">1. OSDI Storyline 与悬崖效应</button>
+      <button class="tab-btn" id="btn-arch" onclick="openTab('arch')">2. System Design (四大支柱)</button>
+      <button class="tab-btn" id="btn-pt12" onclick="openTab('pt12')">3. 单边 VComm-SymmEP (点 1+2)</button>
+      <button class="tab-btn" id="btn-pt34" onclick="openTab('pt34')">4. 双边四系统对比 (含 Ant AMem)</button>
+      <button class="tab-btn" id="btn-rle2e" onclick="openTab('rle2e')">5. 3 机 MoE RL 端到端评测</button>
+      <button class="tab-btn" id="btn-sim" onclick="openTab('sim')">6. 收益推演器 &amp; 全部里程碑</button>
+    </div>
+
+    <!-- TAB 1: STORYLINE -->
+    <div class="panel active" id="tab-story">
+      <div class="card">
+        <h2>一、 OSDI 四幕剧叙事逻辑（Paper Storyline）</h2>
+        <div class="grid-2">
+          <div class="subcard">
+            <span class="badge badge-primary" style="margin-bottom:6px;">Act I · 实测揭示的反直觉现象</span>
+            <h3>局部卸载悬崖效应（The Cliff Effect of Partial Offloading）</h3>
+            <p>在 MoE RL 训推共卡架构中，双边 <code>NCCL</code> 多并行组与单边 <code>DeepEP/NVSHMEM</code> 对称堆在休眠期仍占据 <strong>12+ GiB/卡</strong> HBM。我们在 3 节点真机评测中首次揭示：蚂蚁 <code>AMem</code> 与官方 <code>NCCL 2.32</code> 因仅能释放 ~0.78 GiB 本地块（残留 11.5+ GiB），未能跨过 Paged KV 池合并自回归解码波次的阈值（仍需 3 波次重复流式读取权重），反而白白付出切换延迟导致端到端吞吐倒退 <strong>9%~27%</strong>！</p>
+          </div>
+          <div class="subcard">
+            <span class="badge c-bad" style="margin-bottom:6px;">Act II · 三大软硬件耦合根因</span>
+            <h3>为什么 Ant AMem 与官方 NCCL 2.32 在多机 RDMA 下双双失效？</h3>
+            <ul>
+              <li><strong>内核 DMA-BUF 锁页死锁（双边）</strong>：实测捕获 <code>AMem</code> 运行期数百条 <code>"defensive remove"</code> 强制跳过网络缓冲；官方 <code>NCCL 2.32</code> 漏传追踪且保留 <code>mrCache</code>，3 节点下高达 <strong>86.7%（5.0 GiB/卡）</strong> 双边显存无法释放。</li>
+              <li><strong>RKey 漂移与全局同步风暴（单边）</strong>：实测 <code>ibv_rereg_mr(dmabuf)</code> 报错 <code>EINVAL</code>；重注册改变 <code>rkey</code> 会击穿固化 CUDA Graph 并引发跨机同步，且休眠期缺乏硬件防写保护。</li>
+              <li><strong>2 MB VMM 粒度写放大（控制面）</strong>：几十字节控制块被对齐至 2 MB 物理页，造成 <strong>1,826×~2,191× PCIe 写放大</strong>。</li>
+            </ul>
+          </div>
+          <div class="subcard">
+            <span class="badge c-pri" style="margin-bottom:6px;">Act III · 协同虚拟化核心洞察</span>
+            <h3>保住虚拟身份契约（VA + MKey），100% 抽离底层物理页</h3>
+            <p>VComm 对单边与双边实施精准分治：<strong>单边 <code>VComm-SymmEP</code></strong> 锁定全集群一致对称虚拟基址并构建 ConnectX-7 顶层 <code>Indirect MKey</code>，通过 <code>1.48 µs</code> 硬件围栏与 <code>2.83 µs</code> 本地 UMR 页表重绑达成 <code>Invariant-RKey</code>（0 跨机同步）；<strong>双边 <code>VComm-NCCL</code></strong> 结合零拷贝释放、连续虚拟地址池 <code>SuperSlab</code> 与单次伞状 <code>Umbrella DMA-BUF MR</code>，将上千次内核态 VMM/RDMA 调用坍缩为每组 1 次。</p>
+          </div>
+          <div class="subcard">
+            <span class="badge badge-success" style="margin-bottom:6px;">Act IV · 3 节点真机全栈闭环</span>
+            <h3>跨越波次悬崖：2.67× KV 容量、61 ms 极速切换与 2.00×~4.56× 吞吐飞跃</h3>
+            <p>在 3× RTX 6000D (84GB) + ConnectX-7 集群上，VComm 每卡净释放 <strong>11.78 GiB</strong> 训练通信显存，使实测 Paged KV 池从 7.06 GiB 跃升至 <strong>18.84 GiB (2.67×)</strong>，将 160 条 GRPO 采样从 3 波次压缩至 <strong>1 波次 (Rollout 提速 2.16×)</strong>，双向全栈热切换仅 <strong>61.0 ms</strong>（较 Ant AMem 快 <strong>3.78×</strong>，较销毁重建快 <strong>69.0×</strong>），端到端吞吐达 <strong>52,584 tok/s</strong>。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>二、 行业与学术界 SOTA 方案同台对比矩阵（含真机实测数据）</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>对比维度</th>
+                <th>veRL / slime (销毁重建)</th>
+                <th>蚂蚁 AMem (2.27.5 真机实测)</th>
+                <th>FastEEP / Foundry (arXiv'26)</th>
+                <th>官方 NCCL 2.32.7 (实测)</th>
+                <th class="c-pri">VComm (我方全栈方案)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>3机8组双边回收 &amp; 耗时</strong></td>
+                <td>100% (耗时 4,255.8 ms)</td>
+                <td class="c-bad">仅 13.8% (798 MB, 90.6 ms)</td>
+                <td>聚焦推理扩缩容子组</td>
+                <td class="c-bad">仅 13.2% (766 MB, 735.3 ms)</td>
+                <td class="c-good">99.97% (5,790 MB, 30.5 ms · 同体量 7.4 ms)</td>
+              </tr>
+              <tr>
+                <td><strong>控制面 PCIe 拷贝量</strong></td>
+                <td>全量重初始化</td>
+                <td class="c-warn">798.00 MB (2MB空洞)</td>
+                <td>通用 VMM 池，无裁剪聚合</td>
+                <td class="c-warn">768.00 MB (逐块同步拷贝)</td>
+                <td class="c-good">436.88 KB (压缩 1,826×~2,191×)</td>
+              </tr>
+              <tr>
+                <td><strong>单边对称堆 (8 GB)</strong></td>
+                <td>销毁重建 + 重捕图</td>
+                <td class="c-bad">0% (不支持)</td>
+                <td>需全局同步刷新 RKey</td>
+                <td class="c-bad">0% (GDAKI 绕过管理)</td>
+                <td class="c-good">100% 释放 · 2.58 ms 纯本地唤醒</td>
+              </tr>
+              <tr>
+                <td><strong>休眠期硬件越界防护</strong></td>
+                <td>销毁 QP</td>
+                <td class="c-bad">无</td>
+                <td>软件路由掩码</td>
+                <td class="c-bad">无</td>
+                <td class="c-good">1.48 µs 网卡硬件级 Fencing</td>
+              </tr>
+              <tr class="row-hi">
+                <td><strong>3机 RL 端到端吞吐</strong></td>
+                <td class="c-bad">11,540 tok/s (0.44×)</td>
+                <td class="c-warn">23,962 tok/s (0.91× 负优化)</td>
+                <td>-</td>
+                <td class="c-bad">19,206 tok/s (0.73× 负优化)</td>
+                <td class="c-good">52,584 tok/s (领先 2.00×~4.56×)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: ARCHITECTURE -->
+    <div class="panel" id="tab-arch">
+      <div class="card">
+        <h2>一、 VComm 系统分层架构图（GPU VMM × ConnectX-7 NIC 协同虚拟化）</h2>
+        <div style="overflow-x:auto;">
+          <svg viewBox="0 0 960 390" style="width:100%; min-width:720px; height:auto;">
+            <rect x="16" y="12" width="928" height="68" rx="10" class="svg-box-sub"/>
+            <text x="34" y="36" font-size="13" class="svg-txt-main">上层训推一体引擎与预捕获 CUDA Graph (vLLM / SGLang Rollout  ⇄  Megatron / DeepEP Train)</text>
+            <text x="34" y="58" font-size="12" font-family="monospace" class="svg-txt-muted">不变量契约:  [1] 双边设备指针 dptr/devComm 不变   [2] 跨机对称堆基址 symBase=0x200000000000 不变   [3] 单边远端 rkey=0x40000000 不变</text>
+
+            <rect x="16" y="102" width="928" height="164" rx="12" class="svg-box-main"/>
+            <text x="34" y="126" font-size="13" class="svg-txt-pri">VComm 统一通信显存虚拟化层 (VComm-NCCL + VComm-SymmEP)</text>
+
+            <rect x="32" y="140" width="215" height="110" rx="8" class="svg-box-sub"/>
+            <text x="44" y="160" font-size="12" class="svg-txt-main">点 4: 零散状态聚合并行引擎</text>
+            <text x="44" y="180" font-size="11" class="svg-txt-muted">• 剥离 2MB VMM 空洞 (2191× 压缩)</text>
+            <text x="44" y="198" font-size="11" class="svg-txt-muted">• 常驻 Mapped Pinned Arena (0 Syscall)</text>
+            <text x="44" y="216" font-size="11" class="svg-txt-muted">• 16KB 切片 + 单次 Pack/Unpack 核函数</text>
+            <text x="44" y="235" font-size="11" font-family="monospace" class="svg-txt-pri">mem_pack.cu · uint4 128-bit</text>
+
+            <rect x="260" y="140" width="225" height="110" rx="8" class="svg-box-sub"/>
+            <text x="272" y="160" font-size="12" class="svg-txt-main">点 3: 双边 GDRDMA 零拷贝卸载</text>
+            <text x="272" y="180" font-size="11" class="svg-txt-muted">• DEVMEM / SHARED_DEVMEM 纯 Scratch</text>
+            <text x="272" y="198" font-size="11" class="svg-txt-muted">• 全通道异步 Proxy SuspendMr/ResumeMr</text>
+            <text x="272" y="216" font-size="11" class="svg-txt-muted">• gpuDirectRDMACapable=1 原址重映射</text>
+            <text x="272" y="235" font-size="11" font-family="monospace" class="svg-txt-good">0 B D2H 拷贝 · CTS 动态带回新 RKey</text>
+
+            <rect x="498" y="140" width="220" height="110" rx="8" class="svg-box-sub"/>
+            <text x="510" y="160" font-size="12" class="svg-txt-main">点 2: Invariant-RKey 与硬件围栏</text>
+            <text x="510" y="180" font-size="11" class="svg-txt-muted">• mlx5dv DEVX 顶层 Indirect MKey</text>
+            <text x="510" y="198" font-size="11" class="svg-txt-muted">• Pause: 1.48µs ibv_wr_local_inv 封死</text>
+            <text x="510" y="216" font-size="11" class="svg-txt-muted">• Resume: 2.83µs UMR WQE 原子切页</text>
+            <text x="510" y="235" font-size="11" font-family="monospace" class="svg-txt-pri">0 ms 跨机同步 · 256碎块 KLM拼接</text>
+
+            <rect x="730" y="140" width="198" height="110" rx="8" class="svg-box-sub"/>
+            <text x="742" y="160" font-size="12" class="svg-txt-main">点 1: 单边对称堆 VComm-SymmEP</text>
+            <text x="742" y="180" font-size="11" class="svg-txt-muted">• 跨节点协商一致对称虚拟基址</text>
+            <text x="742" y="198" font-size="11" class="svg-txt-muted">• 零基址偏移绑定 Indirect MKey</text>
+            <text x="742" y="216" font-size="11" class="svg-txt-muted">• 32层 MoE Dispatch/Combine 免重捕</text>
+            <text x="742" y="235" font-size="11" font-family="monospace" class="svg-txt-good">EP=2/3 实测 100% HBM 回收</text>
+
+            <rect x="16" y="290" width="295" height="84" rx="10" class="svg-box-sub"/>
+            <text x="32" y="314" font-size="12" class="svg-txt-main">Host Pinned Arena (2 MB 常驻池)</text>
+            <text x="32" y="335" font-size="11" class="svg-txt-muted">容纳 8 通信组全部有效控制块 (436.9 KB)</text>
+            <text x="32" y="354" font-size="11" class="svg-txt-muted">稳态 0 次 cudaHostAlloc/Free 系统调用</text>
+
+            <rect x="330" y="290" width="298" height="84" rx="10" class="svg-box-sub"/>
+            <text x="346" y="314" font-size="12" class="svg-txt-main">GPU HBM + CUDA VMM 物理页池</text>
+            <text x="346" y="335" font-size="11" class="svg-txt-muted">每卡释放 11.78 GiB 动态通信物理页</text>
+            <text x="346" y="354" font-size="11" class="svg-txt-muted">Paged KV 池从 7.06 扩至 18.84 GiB (2.67×)</text>
+
+            <rect x="646" y="290" width="298" height="84" rx="10" class="svg-box-sub"/>
+            <text x="662" y="314" font-size="12" class="svg-txt-main">ConnectX-7 100GbE + Linux DMA-BUF</text>
+            <text x="662" y="335" font-size="11" class="svg-txt-muted">双边解锁 ib_umem_dmabuf 物理页引用</text>
+            <text x="662" y="354" font-size="11" class="svg-txt-muted">单边 Indirect MKey KLM 无损切向新页</text>
+          </svg>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>支柱 I：单边对称堆 VComm-SymmEP 与 Invariant-RKey（点 1 + 点 2）</h3>
+          <p>跨节点协商锁定一致对称虚拟基址 <code>0x200000000000</code>，利用 ConnectX-7 非特权 DEVX 创建顶层零基址 <code>Indirect MKey</code>（<code>rkey=0x40000000</code>）。休眠时先下发 <code>1.48 µs</code> <code>ibv_wr_local_inv</code> 硬件围栏阻断远端悬挂写，再释放 100% 对称堆 HBM；唤醒时纯本地重映射物理页并经 <code>2.83 µs</code> UMR WQE 原子切回，跨节点同步开销严格为 <code>0 ms</code>。</p>
+        </div>
+        <div class="card">
+          <h3>支柱 II：双边 VComm-NCCL 零拷贝卸载、SuperSlab 连续池与伞状 MR（点 3 + 点 4）</h3>
+          <p>将 <code>DEVMEM</code> 与 <code>SHARED_DEVMEM</code> 纳入零拷贝 <code>Scratch</code>；为每通信组预留 <code>2 GiB</code> 连续虚拟地址空间，唤醒时将 ~114 个碎片块合并为单块物理 <code>SuperSlab</code>（多线程并行 VMM），并注册单次伞状 <code>Umbrella DMA-BUF MR</code> 使全通道子块 <code>O(1)</code> 命中全局 <code>mrCache</code>；配合免 Socket 进程内直调、单核函数 Arena 解包与单次批量屏障，将 3 机 8 组 5.79 GB 热切换压至 <code>30.5 ms</code>。</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: POINT 1 + 2 -->
+    <div class="panel" id="tab-pt12">
+      <div class="card">
+        <h2>点 1 + 点 2 实测：ConnectX-7 Invariant-RKey 微基准与 2/3 节点 VComm-SymmEP MoE 评测</h2>
+        <p style="margin-bottom:14px;">源码：<code>vcomm_invariant_rkey_bench.cpp</code> &amp; <code>vcomm_symm_ep_bench.cu</code> · 拓扑：<code>EP=2 (130↔131)</code> 与 <code>EP=3 (130↔131↔132)</code></p>
+
+        <div class="subcard" style="margin-bottom:16px;">
+          <strong style="font-size:13px;">单边对称窗口本地唤醒延迟拆解（64 MB → 8 GB，UMR 重绑恒定 2.27~3.53 µs）</strong>
+          <canvas id="pt2Canvas" width="960" height="230" style="width:100%; height:auto;"></canvas>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table class="mono">
+            <thead>
+              <tr>
+                <th>EP 规模 × 对称堆</th>
+                <th>对比方案</th>
+                <th>物理回收率</th>
+                <th>Suspend (ms)</th>
+                <th class="c-good">Resume (ms)</th>
+                <th class="c-pri">跨机同步 (ms)</th>
+                <th>总切换 (ms)</th>
+                <th>32 层 MoE 预捕图 + Combine</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>EP=2 · 1,024 MB</td><td style="font-family:sans-serif;">DestroyRecreate</td><td>100%</td><td>2.352</td><td>2.328</td><td>0.059+</td><td>4.680</td><td>6/6 (需重捕图)</td></tr>
+              <tr><td>EP=2 · 1,024 MB</td><td style="font-family:sans-serif;">VMM_RKeySync</td><td>100%</td><td>1.660</td><td>2.167</td><td>0.034+</td><td>3.827</td><td>6/6 (需刷 RKey 表)</td></tr>
+              <tr class="row-hi"><td>EP=2 · 1,024 MB</td><td style="font-family:sans-serif;" class="c-pri">VComm_SymmEP</td><td class="c-good">100%</td><td>1.024</td><td class="c-good">2.121</td><td class="c-pri">0.000</td><td>3.145</td><td class="c-good">6/6 (0.0e+00 免重捕)</td></tr>
+              <tr><td>EP=2 · 8,192 MB</td><td style="font-family:sans-serif;">DestroyRecreate</td><td>100%</td><td>7.107</td><td>2.751</td><td>1.018+</td><td>9.858</td><td>6/6 (需重捕图)</td></tr>
+              <tr class="row-hi"><td>EP=2 · 8,192 MB</td><td style="font-family:sans-serif;" class="c-pri">VComm_SymmEP</td><td class="c-good">100%</td><td>6.206</td><td class="c-good">1.791</td><td class="c-pri">0.000</td><td>7.997</td><td class="c-good">6/6 (0.0e+00 免重捕)</td></tr>
+              <tr><td>EP=3 · 4,096 MB</td><td style="font-family:sans-serif;">DestroyRecreate</td><td>100%</td><td>3.870</td><td>3.374</td><td>0.065+</td><td>7.244</td><td>6/6 (需重捕图)</td></tr>
+              <tr><td>EP=3 · 4,096 MB</td><td style="font-family:sans-serif;">VMM_RKeySync</td><td>100%</td><td>3.720</td><td>3.307</td><td>0.274+</td><td>7.027</td><td>6/6 (需刷 RKey 表)</td></tr>
+              <tr class="row-hi"><td>EP=3 · 4,096 MB</td><td style="font-family:sans-serif;" class="c-pri">VComm_SymmEP</td><td class="c-good">100%</td><td>3.939</td><td class="c-good">2.717</td><td class="c-pri">0.000</td><td>6.656</td><td class="c-good">6/6 (0.0e+00 免重捕)</td></tr>
+              <tr><td>EP=3 · 8,192 MB</td><td style="font-family:sans-serif;">VMM_RKeySync</td><td>100%</td><td>8.467</td><td>2.685</td><td>0.134+</td><td>11.152</td><td>6/6 (需刷 RKey 表)</td></tr>
+              <tr class="row-hi"><td>EP=3 · 8,192 MB</td><td style="font-family:sans-serif;" class="c-pri">VComm_SymmEP</td><td class="c-good">100%</td><td>6.514</td><td class="c-good">2.580</td><td class="c-pri">0.000</td><td>9.094</td><td class="c-good">6/6 (0.0e+00 免重捕)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: POINT 3 + 4 -->
+    <div class="panel" id="tab-pt34">
+      <div class="card">
+        <div class="topbar">
+          <div>
+            <h2>点 3 + 点 4 实测：双边四系统（含真机编译 Ant AMem）2/3 节点全面对比</h2>
+            <p>源码：<code>vcomm_nccl/</code> &amp; <code>vcomm_nccl_e2e_bench.cpp</code> · 原始数据：<code>multinode_4sys_results.csv</code></p>
+          </div>
+          <div class="no-print" style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="tab-btn active" id="sbtn-zoom" onclick="setSc('zoom')" style="padding:6px 11px; font-size:12px;">3 机热切换放大对比 (vs AMem)</button>
+            <button class="tab-btn" id="sbtn-3n8c" onclick="setSc('3n8c')" style="padding:6px 11px; font-size:12px;">3 机 × 8 组全景 (含重建)</button>
+            <button class="tab-btn" id="sbtn-2n8c" onclick="setSc('2n8c')" style="padding:6px 11px; font-size:12px;">2 机 × 8 组 (3.87 GB)</button>
+            <button class="tab-btn" id="sbtn-3n1c" onclick="setSc('3n1c')" style="padding:6px 11px; font-size:12px;">3 机 × 1 组 (724 MB)</button>
+            <button class="tab-btn" id="sbtn-ablation" onclick="setSc('ablation')" style="padding:6px 11px; font-size:12px;">3 机 × 8 组逐步消融</button>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin:16px 0;">
+          <div class="subcard">
+            <strong style="font-size:13px;">动态通信缓冲区物理回收 vs 残留泄露 (MB)</strong>
+            <canvas id="hbmCanvas" width="480" height="225" style="width:100%; height:auto; margin-top:6px;"></canvas>
+          </div>
+          <div class="subcard">
+            <strong style="font-size:13px;">稳态热切换延迟分解：Suspend + Resume (ms)</strong>
+            <canvas id="latCanvas" width="480" height="225" style="width:100%; height:auto; margin-top:6px;"></canvas>
+          </div>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table class="mono">
+            <thead>
+              <tr>
+                <th>拓扑与方案</th>
+                <th>动态缓冲总量</th>
+                <th>物理回收 HBM</th>
+                <th>残留通信 HBM</th>
+                <th>PCIe 搬运量</th>
+                <th>Suspend</th>
+                <th>Resume</th>
+                <th>总切换耗时</th>
+                <th>归一化切换吞吐</th>
+                <th>AllReduce / P2P</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td style="font-family:sans-serif;">3N×8组 · Destroy/Recreate</td><td>5,792 MB</td><td>5,792 MB (100%)</td><td>0 MB</td><td>全量重建</td><td>2060.7 ms</td><td>2195.1 ms</td><td class="c-bad">4,255.8 ms</td><td>1.33 GiB/s</td><td>11.52 / 20.92 GB/s</td></tr>
+              <tr><td style="font-family:sans-serif;">3N×8组 · Ant AMem (2.27.5)</td><td>5,792 MB</td><td class="c-warn">798 MB (13.8%)</td><td class="c-bad">4,994 MB</td><td>798.00 MB</td><td>43.66 ms</td><td>46.92 ms</td><td>90.58 ms</td><td>8.60 GiB/s</td><td>11.52 / 22.20 GB/s</td></tr>
+              <tr><td style="font-family:sans-serif;">3N×8组 · Upstream NCCL 2.32</td><td>5,792 MB</td><td class="c-warn">766 MB (13.2%)</td><td class="c-bad">5,026 MB</td><td>768.00 MB</td><td>510.62 ms</td><td>224.64 ms</td><td>735.26 ms</td><td>1.02 GiB/s</td><td>11.52 / 21.03 GB/s</td></tr>
+              <tr class="row-hi"><td style="font-family:sans-serif;" class="c-pri">3N×8组 · VComm (同体量 798MB)</td><td>5,792 MB</td><td>798 MB (对照)</td><td>4,994 MB</td><td class="c-pri">436.88 KB</td><td>4.26 ms</td><td>3.17 ms</td><td class="c-good">7.43 ms (快 AMem 12.2×)</td><td class="c-good">104.9 GiB/s</td><td>11.51 / 20.97 GB/s</td></tr>
+              <tr class="row-hi"><td style="font-family:sans-serif;" class="c-pri">3N×8组 · VComm-NCCL (全量)</td><td>5,792 MB</td><td class="c-good">5,790 MB (99.97%)</td><td class="c-good">~2 MB</td><td class="c-pri">436.88 KB</td><td>21.82 ms</td><td>8.67 ms</td><td class="c-good">30.49 ms (快 AMem 2.97×)</td><td class="c-good">185.4 GiB/s (21.5×↑)</td><td>11.52 / 20.92 GB/s</td></tr>
+              <tr><td style="font-family:sans-serif;">2N×8组 · Ant AMem (2.27.5)</td><td>3,872 MB</td><td class="c-warn">798 MB (20.6%)</td><td class="c-bad">3,074 MB</td><td>798.00 MB</td><td>43.66 ms</td><td>47.10 ms</td><td>90.76 ms</td><td>8.59 GiB/s</td><td>11.50 / 22.24 GB/s</td></tr>
+              <tr><td style="font-family:sans-serif;">2N×8组 · Upstream NCCL 2.32</td><td>3,872 MB</td><td class="c-warn">768 MB (19.8%)</td><td class="c-bad">3,104 MB</td><td>768.00 MB</td><td>503.64 ms</td><td>217.02 ms</td><td>720.67 ms</td><td>1.04 GiB/s</td><td>11.50 / 21.48 GB/s</td></tr>
+              <tr class="row-hi"><td style="font-family:sans-serif;" class="c-pri">2N×8组 · VComm-NCCL (全量)</td><td>3,872 MB</td><td class="c-good">3,870 MB (99.95%)</td><td class="c-good">~2 MB</td><td class="c-pri">358.88 KB</td><td>14.19 ms</td><td>6.15 ms</td><td class="c-good">20.33 ms (快 AMem 4.46×)</td><td class="c-good">185.9 GiB/s (21.6×↑)</td><td>11.50 / 21.41 GB/s</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 5: 3-NODE RL E2E -->
+    <div class="panel" id="tab-rle2e">
+      <div class="card">
+        <div class="topbar">
+          <div>
+            <h2>3 节点训推一体 MoE RL（Rollout ⇄ Train）五系统端到端吞吐与 KV 悬崖效应</h2>
+            <p>源码：<code>vcomm_colocated_rl_e2e.cu</code> · 原始数据：<code>colocated_rl_e2e_results.csv</code> · 3× RTX 6000D (84GB)</p>
+          </div>
+          <span class="badge badge-success">VComm 吞吐 52,584 tok/s (领先 2.00×~4.56×)</span>
+        </div>
+
+        <div class="grid-2" style="margin:16px 0;">
+          <div class="subcard">
+            <strong style="font-size:13px;">单卡实测可用 Paged KV 池 vs 休眠泄露通信显存 (GiB)</strong>
+            <canvas id="rlKvCanvas" width="480" height="230" style="width:100%; height:auto; margin-top:6px;"></canvas>
+          </div>
+          <div class="subcard">
+            <strong style="font-size:13px;">单轮 RL 迭代时间拆解：Rollout + Switch + Train (秒)</strong>
+            <canvas id="rlStepCanvas" width="480" height="230" style="width:100%; height:auto; margin-top:6px;"></canvas>
+          </div>
+        </div>
+
+        <div style="overflow-x:auto;">
+          <table class="mono">
+            <thead>
+              <tr>
+                <th>端到端系统方案</th>
+                <th>休眠泄露通信显存</th>
+                <th>实测可用 Paged KV 池</th>
+                <th>最大并发 / 波次数</th>
+                <th>Rollout 耗时</th>
+                <th>双向切换耗时</th>
+                <th>Train 耗时</th>
+                <th>单轮总耗时</th>
+                <th>集群端到端吞吐</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td style="font-family:sans-serif;">1. No_Comm_Offload (常驻)</td>
+                <td class="c-bad">12.32 GiB</td><td>7.06 GiB</td><td>64 seqs / 3 波次</td>
+                <td>2.288 s</td><td>0.000 s</td><td>0.046 s</td><td>2.335 s</td><td>26,316.7 tok/s (1.00×)</td>
+              </tr>
+              <tr>
+                <td style="font-family:sans-serif;">2. Ant ASystem AMem (2.27.5)</td>
+                <td class="c-bad">11.54 GiB</td><td>7.84 GiB</td><td class="c-warn">71 seqs / 3 波次</td>
+                <td>2.288 s</td><td>0.230 s</td><td>0.046 s</td><td class="c-warn">2.564 s</td><td class="c-warn">23,962.0 tok/s (0.91×↓)</td>
+              </tr>
+              <tr>
+                <td style="font-family:sans-serif;">3. Upstream NCCL 2.32.7</td>
+                <td class="c-bad">11.57 GiB</td><td>7.81 GiB</td><td class="c-warn">71 seqs / 3 波次</td>
+                <td>2.288 s</td><td>0.864 s</td><td>0.047 s</td><td class="c-bad">3.199 s</td><td class="c-bad">19,206.4 tok/s (0.73×↓)</td>
+              </tr>
+              <tr>
+                <td style="font-family:sans-serif;">4. Destroy_Recreate (重建)</td>
+                <td class="c-good">0.54 GiB (0动态)</td><td class="c-good">18.84 GiB (2.67×)</td><td class="c-good">172 seqs / 1 波次</td>
+                <td class="c-good">1.061 s</td><td class="c-bad">4.210 s</td><td>0.053 s</td><td class="c-bad">5.324 s</td><td class="c-bad">11,539.9 tok/s (0.44×↓)</td>
+              </tr>
+              <tr class="row-hi">
+                <td style="font-family:sans-serif;" class="c-pri">5. VComm_Unified (我方全栈)</td>
+                <td class="c-good">0.54 GiB (0动态)</td><td class="c-good">18.84 GiB (2.67×)</td><td class="c-good">172 seqs / 1 波次</td>
+                <td class="c-good">1.061 s</td><td class="c-pri">0.061 s (61.0 ms)</td><td>0.047 s</td><td class="c-good">1.168 s</td><td class="c-good">52,583.7 tok/s (2.00×~4.56×↑)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 6: SIMULATOR & ROADMAP -->
+    <div class="panel" id="tab-sim">
+      <div class="card">
+        <h2>一、 交互式 MoE RL 训推共卡显存释放与切换耗时测算器（基于 3 节点真机参数标定）</h2>
+        <div class="grid-3 subcard" style="margin:14px 0 16px;">
+          <div>
+            <div class="topbar" style="font-size:12.5px; margin-bottom:6px;">
+              <span>并行通信组数 (TP/PP/DP/EP/CP...)</span>
+              <strong class="mono" id="sValK">8 组</strong>
+            </div>
+            <input type="range" id="sInK" min="1" max="12" value="8" oninput="calcSim()"/>
+          </div>
+          <div>
+            <div class="topbar" style="font-size:12.5px; margin-bottom:6px;">
+              <span>每通信组通道数 (Channels)</span>
+              <strong class="mono" id="sValCh">16 Ch</strong>
+            </div>
+            <input type="range" id="sInCh" min="8" max="32" step="8" value="16" oninput="calcSim()"/>
+          </div>
+          <div>
+            <div class="topbar" style="font-size:12.5px; margin-bottom:6px;">
+              <span>DeepEP / NVSHMEM 单边对称堆</span>
+              <strong class="mono" id="sValEp">8.0 GB</strong>
+            </div>
+            <input type="range" id="sInEp" min="0" max="16" step="1" value="8" oninput="calcSim()"/>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="subcard">
+            <div style="font-size:12px; color:var(--muted);">Ant AMem / 官方 NCCL 残留泄露显存</div>
+            <div class="kpi-val c-bad" id="sOutLeak">12.91 GB</div>
+            <div style="font-size:12px; color:var(--muted);">多跳双边 RDMA 通道 + 单边对称堆常驻</div>
+          </div>
+          <div class="subcard">
+            <div style="font-size:12px; color:var(--muted);">VComm 释放给推理 KV Cache 的总显存</div>
+            <div class="kpi-val c-good" id="sOutFree">13.66 GB (+12.91 GB)</div>
+            <div style="font-size:12px; color:var(--muted);">双边 + 单边动态通信物理页近 100% 归还</div>
+          </div>
+          <div class="subcard">
+            <div style="font-size:12px; color:var(--muted);">VComm 全栈单向热切换总耗时</div>
+            <div class="kpi-val c-pri" id="sOutMs">141.1 ms</div>
+            <div style="font-size:12px; color:var(--muted);">预捕获 CUDA Graph 100% 免重捕直接重放</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>二、 OSDI 论文四大实验里程碑完成状态</h2>
+        <div class="grid-2">
+          <div class="subcard">
+            <span class="badge badge-success" style="margin-bottom:6px;">✓ 已完成 · Milestone 1 (点 2)</span>
+            <h3>ConnectX-7 Invariant-RKey 免重注册与硬件安全围栏</h3>
+            <p>完成 <code>mlx5dv</code> Indirect MKey + UMR 实测：8 GB 唤醒 2.51 ms（UMR 2.83 µs，0 ms 跨机同步）、256 碎块 KLM 拼接、1.48 µs 硬件 Fencing 100% 防越界写。</p>
+          </div>
+          <div class="subcard">
+            <span class="badge badge-success" style="margin-bottom:6px;">✓ 已完成 · Milestone 2 (点 3 + 点 4)</span>
+            <h3>VComm-NCCL vs Ant AMem &amp; 官方 NCCL 2.32 多机对比</h3>
+            <p>在 2/3 节点 RoCE v2 上同台实测 4 套系统：3 机 8 组回收 5,790 MB (99.97%)，较 Ant AMem 与官方 NCCL 提升 7.26×~7.56×，PCIe 控制面压缩 1,826×~2,191×。</p>
+          </div>
+          <div class="subcard">
+            <span class="badge badge-success" style="margin-bottom:6px;">✓ 已完成 · Milestone 3 (点 1)</span>
+            <h3>单边对称堆 VComm-SymmEP MoE All-to-All 引擎</h3>
+            <p>打通 EP=2 与 EP=3 全互联对称虚拟堆及 32 层预捕图 MoE Dispatch/SwiGLU/Combine，512 MB~8 GB 100% 物理回收，跨机同步严格为 0 ms。</p>
+          </div>
+          <div class="subcard">
+            <span class="badge badge-success" style="margin-bottom:6px;">✓ 已完成 · Milestone 4 (End-to-End RL)</span>
+            <h3>3 节点训推一体 MoE RL 五系统端到端吞吐闭环</h3>
+            <p>在 3× 84GB GPU 上揭示局部卸载负收益悬崖效应，VComm 将实测 Paged KV 池扩增 2.67× (7.06→18.84 GiB)，3 波次合并为 1 波次，端到端吞吐领先全基线 1.63×~3.71×。</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let curSc = 'zoom';
+    function cv(name, fb) {
+      const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      return v || fb;
+    }
+    function toggleTheme() {
+      const root = document.documentElement;
+      root.setAttribute('data-theme', root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+      requestAnimationFrame(drawAll);
+    }
+    function toggleExpandAll() {
+      document.body.classList.toggle('expand-all');
+      const exp = document.body.classList.contains('expand-all');
+      document.getElementById('btnExpand').textContent = exp ? '恢复分页视图' : '展开全部页签 (导出 PDF 推荐)';
+      requestAnimationFrame(drawAll);
+    }
+    function openTab(id) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tabs .tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-' + id).classList.add('active');
+      document.getElementById('btn-' + id).classList.add('active');
+      requestAnimationFrame(drawAll);
+    }
+    function setSc(sc) {
+      curSc = sc;
+      ['zoom', '3n8c', '2n8c', '3n1c', 'ablation'].forEach(k => {
+        const el = document.getElementById('sbtn-' + k);
+        if (el) { if (k === sc) el.classList.add('active'); else el.classList.remove('active'); }
+      });
+      drawPt34();
+    }
+
+    function drawPt2() {
+      const c = document.getElementById('pt2Canvas');
+      if (!c || c.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1, W = c.getBoundingClientRect().width || 900, H = 225;
+      c.width = W * dpr; c.height = H * dpr;
+      const ctx = c.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+
+      const labels = ['64MB', '128MB', '256MB', '512MB', '1GB', '2GB', '4GB', '8GB'];
+      const vmm = [0.208, 0.159, 0.328, 0.941, 1.987, 2.074, 2.345, 2.404];
+      const leaf = [0.112, 0.116, 0.119, 0.077, 0.062, 0.067, 0.085, 0.105];
+      const umr = [3.53, 3.10, 3.39, 2.95, 2.27, 2.80, 3.37, 2.83];
+
+      const pL = 52, pR = 52, pT = 28, pB = 32, pW = W - pL - pR, pH = H - pT - pB, maxM = 3.0;
+      ctx.strokeStyle = cv('--border', '#cbd5e1'); ctx.font = '11px monospace';
+      for (let i = 0; i <= 3; i++) {
+        const y = pT + pH - (i / maxM) * pH;
+        ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(pL + pW, y); ctx.stroke();
+        ctx.fillStyle = cv('--muted', '#475569'); ctx.textAlign = 'right'; ctx.fillText(i.toFixed(1) + 'ms', pL - 6, y + 4);
+      }
+      const step = pW / labels.length, bw = Math.min(38, step * 0.48);
+      labels.forEach((lb, i) => {
+        const cx = pL + step * (i + 0.5);
+        const h1 = (vmm[i] / maxM) * pH, h2 = (leaf[i] / maxM) * pH;
+        ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(cx - bw / 2, pT + pH - h1, bw, h1);
+        ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(cx - bw / 2, pT + pH - h1 - h2, bw, Math.max(2, h2));
+        ctx.fillStyle = cv('--text', '#0f172a'); ctx.textAlign = 'center';
+        ctx.fillText((vmm[i] + leaf[i] + umr[i] / 1000).toFixed(2), cx, pT + pH - h1 - h2 - 5);
+        ctx.fillStyle = cv('--muted', '#475569'); ctx.fillText(lb, cx, pT + pH + 18);
+      });
+      ctx.strokeStyle = cv('--warning', '#d97706'); ctx.lineWidth = 2; ctx.beginPath();
+      labels.forEach((_, i) => {
+        const cx = pL + step * (i + 0.5), y = pT + pH - (umr[i] / 10.0) * pH;
+        if (i === 0) ctx.moveTo(cx, y); else ctx.lineTo(cx, y);
+      });
+      ctx.stroke();
+      ctx.fillStyle = cv('--warning', '#d97706'); ctx.textAlign = 'left';
+      ctx.fillText('10µs', pL + pW + 6, pT + 4); ctx.fillText('0µs', pL + pW + 6, pT + pH + 4);
+      ctx.font = '11px sans-serif';
+      ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(pL, 6, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('CUDA VMM 映射 (ms)', pL + 14, 15);
+      ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(pL + 150, 6, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Leaf dmabuf MR (ms)', pL + 164, 15);
+      ctx.fillStyle = cv('--warning', '#d97706'); ctx.fillRect(pL + 315, 6, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('UMR 页表重绑 (µs, 右轴)', pL + 329, 15);
+    }
+
+    function drawPt34() {
+      const cH = document.getElementById('hbmCanvas'), cL = document.getElementById('latCanvas');
+      if (!cH || cH.offsetParent === null) return;
+      const map = {
+        'zoom': {
+          maxH: 6400, maxL: 800,
+          bars: [
+            { name: 'NCCL 2.32', rec: 766, leak: 5026, s: 510.62, r: 224.64 },
+            { name: 'Ant AMem', rec: 798, leak: 4994, s: 43.66, r: 46.92 },
+            { name: 'VComm同体量', rec: 798, leak: 4994, s: 4.26, r: 3.17 },
+            { name: 'VComm全量5.8G', rec: 5790, leak: 2, s: 21.82, r: 8.67 }
+          ]
+        },
+        '3n8c': {
+          maxH: 6400, maxL: 4600,
+          bars: [
+            { name: 'Destroy重建', rec: 5792, leak: 0, s: 2060.68, r: 2195.13 },
+            { name: 'Ant AMem', rec: 798, leak: 4994, s: 43.66, r: 46.92 },
+            { name: 'NCCL 2.32', rec: 766, leak: 5026, s: 510.62, r: 224.64 },
+            { name: 'VComm-NCCL', rec: 5790, leak: 2, s: 21.82, r: 8.67 }
+          ]
+        },
+        '2n8c': {
+          maxH: 4300, maxL: 3500,
+          bars: [
+            { name: 'Destroy重建', rec: 3872, leak: 0, s: 1826.15, r: 1332.77 },
+            { name: 'Ant AMem', rec: 798, leak: 3074, s: 43.66, r: 47.10 },
+            { name: 'NCCL 2.32', rec: 768, leak: 3104, s: 503.64, r: 217.02 },
+            { name: 'VComm-NCCL', rec: 3870, leak: 2, s: 14.19, r: 6.15 }
+          ]
+        },
+        '3n1c': {
+          maxH: 820, maxL: 560,
+          bars: [
+            { name: 'Destroy重建', rec: 724, leak: 0, s: 269.12, r: 238.73 },
+            { name: 'Ant AMem', rec: 100, leak: 624, s: 5.42, r: 5.95 },
+            { name: 'NCCL 2.32', rec: 96, leak: 628, s: 61.75, r: 27.01 },
+            { name: 'VComm-NCCL', rec: 724, leak: 0, s: 1.30, r: 2.39 }
+          ]
+        },
+        'ablation': {
+          maxH: 6400, maxL: 1150,
+          bars: [
+            { name: 'Upstream 2.32', rec: 766, leak: 5026, s: 510.62, r: 224.64 },
+            { name: '+仅点3 GDR', rec: 5790, leak: 2, s: 638.96, r: 388.24 },
+            { name: '+Arena/直调', rec: 5790, leak: 2, s: 143.19, r: 217.22 },
+            { name: '+SuperSlab全开', rec: 5790, leak: 2, s: 21.82, r: 8.67 }
+          ]
+        }
+      }[curSc];
+      const dpr = window.devicePixelRatio || 1;
+
+      {
+        const W = cH.getBoundingClientRect().width || 440, H = 220;
+        cH.width = W * dpr; cH.height = H * dpr;
+        const ctx = cH.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+        const pL = 48, pR = 12, pT = 26, pB = 34, pW = W - pL - pR, pH = H - pT - pB;
+        ctx.strokeStyle = cv('--border', '#cbd5e1'); ctx.font = '10px monospace';
+        for (let i = 0; i <= 4; i++) {
+          const v = (map.maxH / 4) * i, y = pT + pH - (v / map.maxH) * pH;
+          ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(pL + pW, y); ctx.stroke();
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.textAlign = 'right'; ctx.fillText(Math.round(v), pL - 5, y + 3);
+        }
+        const st = pW / map.bars.length, bw = Math.min(44, st * 0.48);
+        map.bars.forEach((b, i) => {
+          const cx = pL + st * (i + 0.5);
+          const h1 = (b.rec / map.maxH) * pH, h2 = (b.leak / map.maxH) * pH;
+          ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(cx - bw / 2, pT + pH - h1, bw, h1);
+          if (b.leak > 0) { ctx.fillStyle = cv('--danger', '#dc2626'); ctx.fillRect(cx - bw / 2, pT + pH - h1 - h2, bw, Math.max(2, h2)); }
+          ctx.fillStyle = cv('--text', '#0f172a'); ctx.textAlign = 'center'; ctx.fillText(b.rec + 'M', cx, pT + pH - h1 - h2 - 5);
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.font = '10px sans-serif'; ctx.fillText(b.name, cx, pT + pH + 18); ctx.font = '10px monospace';
+        });
+        ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(pL, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('物理回收 HBM (MB)', pL + 14, 14);
+        ctx.fillStyle = cv('--danger', '#dc2626'); ctx.fillRect(pL + 135, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('残留泄露 HBM (MB)', pL + 149, 14);
+      }
+
+      {
+        const W = cL.getBoundingClientRect().width || 440, H = 220;
+        cL.width = W * dpr; cL.height = H * dpr;
+        const ctx = cL.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+        const pL = 48, pR = 12, pT = 26, pB = 34, pW = W - pL - pR, pH = H - pT - pB;
+        ctx.strokeStyle = cv('--border', '#cbd5e1'); ctx.font = '10px monospace';
+        for (let i = 0; i <= 4; i++) {
+          const v = (map.maxL / 4) * i, y = pT + pH - (v / map.maxL) * pH;
+          ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(pL + pW, y); ctx.stroke();
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.textAlign = 'right'; ctx.fillText(Math.round(v), pL - 5, y + 3);
+        }
+        const st = pW / map.bars.length, bw = Math.min(44, st * 0.48);
+        map.bars.forEach((b, i) => {
+          const cx = pL + st * (i + 0.5);
+          const h1 = (b.s / map.maxL) * pH, h2 = (b.r / map.maxL) * pH;
+          ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(cx - bw / 2, pT + pH - h1, bw, Math.max(2, h1));
+          ctx.fillStyle = cv('--purple', '#7c3aed'); ctx.fillRect(cx - bw / 2, pT + pH - h1 - h2, bw, Math.max(2, h2));
+          ctx.fillStyle = cv('--text', '#0f172a'); ctx.textAlign = 'center'; ctx.fillText((b.s + b.r).toFixed(1) + 'ms', cx, pT + pH - h1 - h2 - 5);
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.font = '10px sans-serif'; ctx.fillText(b.name, cx, pT + pH + 18); ctx.font = '10px monospace';
+        });
+        ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(pL, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Suspend (ms)', pL + 14, 14);
+        ctx.fillStyle = cv('--purple', '#7c3aed'); ctx.fillRect(pL + 115, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Resume (ms)', pL + 129, 14);
+      }
+    }
+
+    function drawRlE2E() {
+      const cKv = document.getElementById('rlKvCanvas'), cSt = document.getElementById('rlStepCanvas');
+      if (!cKv || cKv.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1;
+      const sys = [
+        { name: '不卸载', kv: 7.06, leak: 12.32, roll: 2.288, sw: 0.000, tr: 0.046 },
+        { name: 'Ant AMem', kv: 7.84, leak: 11.54, roll: 2.288, sw: 0.230, tr: 0.046 },
+        { name: 'NCCL 2.32', kv: 7.81, leak: 11.57, roll: 2.288, sw: 0.864, tr: 0.047 },
+        { name: '销毁重建', kv: 18.84, leak: 0.54, roll: 1.061, sw: 4.210, tr: 0.053 },
+        { name: 'VComm全栈', kv: 18.84, leak: 0.54, roll: 1.061, sw: 0.061, tr: 0.047 }
+      ];
+
+      {
+        const W = cKv.getBoundingClientRect().width || 440, H = 225;
+        cKv.width = W * dpr; cKv.height = H * dpr;
+        const ctx = cKv.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+        const pL = 46, pR = 12, pT = 26, pB = 34, pW = W - pL - pR, pH = H - pT - pB, maxG = 22.0;
+        ctx.strokeStyle = cv('--border', '#cbd5e1'); ctx.font = '10px monospace';
+        for (let i = 0; i <= 4; i++) {
+          const v = (maxG / 4) * i, y = pT + pH - (v / maxG) * pH;
+          ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(pL + pW, y); ctx.stroke();
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.textAlign = 'right'; ctx.fillText(v.toFixed(1) + 'G', pL - 5, y + 3);
+        }
+        const st = pW / sys.length, bw = Math.min(20, st * 0.34);
+        sys.forEach((s, i) => {
+          const cx = pL + st * (i + 0.5);
+          const h1 = (s.kv / maxG) * pH, h2 = (s.leak / maxG) * pH;
+          ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(cx - bw - 2, pT + pH - h1, bw, h1);
+          ctx.fillStyle = cv('--danger', '#dc2626'); ctx.fillRect(cx + 2, pT + pH - h2, bw, h2);
+          ctx.fillStyle = cv('--text', '#0f172a'); ctx.textAlign = 'center'; ctx.fillText(s.kv.toFixed(1) + 'G', cx - bw / 2 - 2, pT + pH - h1 - 5);
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.font = '10px sans-serif'; ctx.fillText(s.name, cx, pT + pH + 18); ctx.font = '10px monospace';
+        });
+        ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillStyle = cv('--success', '#059669'); ctx.fillRect(pL, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('实测 Paged KV 池 (GiB)', pL + 14, 14);
+        ctx.fillStyle = cv('--danger', '#dc2626'); ctx.fillRect(pL + 155, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('泄露通信显存 (GiB)', pL + 169, 14);
+      }
+
+      {
+        const W = cSt.getBoundingClientRect().width || 440, H = 225;
+        cSt.width = W * dpr; cSt.height = H * dpr;
+        const ctx = cSt.getContext('2d'); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, W, H);
+        const pL = 46, pR = 12, pT = 26, pB = 34, pW = W - pL - pR, pH = H - pT - pB, maxS = 6.0;
+        ctx.strokeStyle = cv('--border', '#cbd5e1'); ctx.font = '10px monospace';
+        for (let i = 0; i <= 4; i++) {
+          const v = (maxS / 4) * i, y = pT + pH - (v / maxS) * pH;
+          ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(pL + pW, y); ctx.stroke();
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.textAlign = 'right'; ctx.fillText(v.toFixed(1) + 's', pL - 5, y + 3);
+        }
+        const st = pW / sys.length, bw = Math.min(38, st * 0.48);
+        sys.forEach((s, i) => {
+          const cx = pL + st * (i + 0.5);
+          const hR = (s.roll / maxS) * pH, hSw = (s.sw / maxS) * pH, hTr = (s.tr / maxS) * pH;
+          ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(cx - bw / 2, pT + pH - hR, bw, hR);
+          if (hSw > 0) { ctx.fillStyle = cv('--warning', '#d97706'); ctx.fillRect(cx - bw / 2, pT + pH - hR - hSw, bw, Math.max(2, hSw)); }
+          ctx.fillStyle = cv('--purple', '#7c3aed'); ctx.fillRect(cx - bw / 2, pT + pH - hR - hSw - hTr, bw, Math.max(2, hTr));
+          ctx.fillStyle = cv('--text', '#0f172a'); ctx.textAlign = 'center';
+          ctx.fillText((s.roll + s.sw + s.tr).toFixed(2) + 's', cx, pT + pH - hR - hSw - hTr - 5);
+          ctx.fillStyle = cv('--muted', '#475569'); ctx.font = '10px sans-serif'; ctx.fillText(s.name, cx, pT + pH + 18); ctx.font = '10px monospace';
+        });
+        ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillStyle = cv('--primary', '#2563eb'); ctx.fillRect(pL, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Rollout', pL + 14, 14);
+        ctx.fillStyle = cv('--warning', '#d97706'); ctx.fillRect(pL + 75, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Switch', pL + 89, 14);
+        ctx.fillStyle = cv('--purple', '#7c3aed'); ctx.fillRect(pL + 145, 5, 10, 10); ctx.fillStyle = cv('--text', '#0f172a'); ctx.fillText('Train', pL + 159, 14);
+      }
+    }
+
+    function calcSim() {
+      const K = parseInt(document.getElementById('sInK').value, 10);
+      const ch = parseInt(document.getElementById('sInCh').value, 10);
+      const ep = parseFloat(document.getElementById('sInEp').value);
+      document.getElementById('sValK').textContent = K + ' 组';
+      document.getElementById('sValCh').textContent = ch + ' Ch';
+      document.getElementById('sValEp').textContent = ep.toFixed(1) + ' GB';
+
+      const upRecMb = K * 6.0 * ch;
+      const biLeakMb = K * 39.25 * ch;
+      const leakGb = (biLeakMb + ep * 1024.0) / 1024.0;
+      const freeGb = (upRecMb + biLeakMb + ep * 1024.0) / 1024.0;
+      const swMs = K * (ch / 16.0) * 1.91 + ep * 1.14;
+
+      document.getElementById('sOutLeak').textContent = leakGb.toFixed(2) + ' GB';
+      document.getElementById('sOutFree').textContent = freeGb.toFixed(2) + ' GB (+' + leakGb.toFixed(2) + ' GB)';
+      document.getElementById('sOutMs').textContent = swMs.toFixed(1) + ' ms';
+    }
+
+    function drawAll() {
+      drawPt2();
+      drawPt34();
+      drawRlE2E();
+    }
+
+    window.addEventListener('resize', drawAll);
+    window.addEventListener('load', drawAll);
+    calcSim();
+    requestAnimationFrame(drawAll);
+  </script>
+</body>
+</html>

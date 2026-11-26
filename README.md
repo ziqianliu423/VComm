@@ -1,0 +1,197 @@
+# VComm: Zero-Residual, Sub-100ms Communication Memory Virtualization for Colocated MoE RL
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![NCCL Base](https://img.shields.io/badge/NVIDIA_NCCL-v2.32.7-76B900.svg)](vcomm_nccl/)
+[![RDMA](https://img.shields.io/badge/GPUDirect_RDMA-ConnectX--7_RoCEv2_%2F_IB-0071C5.svg)](docs/ARCHITECTURE.md)
+
+**VComm** is a GPU–NIC co-designed communication memory virtualization runtime for **colocated Reinforcement Learning (RLHF / RLVR / GRPO)** post-training of large Mixture-of-Experts (MoE) models. When colocated rollout engines (e.g., vLLM / SGLang) and distributed training engines (e.g., Megatron-LM + DeepEP) time-share the same GPUs, CUDA VMM (`cuMemMap`) can already sleep model weights, optimizer states, and KV caches—leaving **12+ GiB/GPU of multi-group bilateral (`NCCL`) and one-sided symmetric (`DeepEP / NVSHMEM`) GPUDirect RDMA communication buffers** pinned in HBM as the "last-mile" bottleneck.
+
+VComm decouples **upper-layer virtual communication contracts** (invariant GPU virtual addresses `dptr / symBase` for pre-captured CUDA Graphs + invariant ConnectX-7 `Indirect MKey` `rkey` for one-sided RDMA) from **underlying physical resources** (GPU HBM physical pages and Linux `dma-buf` NIC page pinning), achieving **~100% physical HBM reclamation** and **tens-of-milliseconds hot switching** across both bilateral and one-sided RDMA stacks.
+
+> **Interactive Dashboard**: Open [`docs/VComm_OSDI_Overview.html`](docs/VComm_OSDI_Overview.html) in Safari or Chrome for interactive architecture diagrams, ablation charts, and a colocated MoE RL memory/latency simulator.
+
+---
+
+## Key Highlights (3-Node Hardware Testbed: 3× NVIDIA RTX 6000D 84GB + ConnectX-7 100GbE RoCE v2)
+
+### 1. Bilateral Multi-Node Offload (`VComm-NCCL`, 3 Nodes × 8 Communicators = `5,792 MB` / GPU)
+
+| System | Dynamic Comm HBM | Reclaimed HBM | Leaked HBM in Sleep | Steady Suspend | Steady Resume | **Steady Total** | **Switching BW** | Pre-Captured CUDA Graphs |
+| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| `Destroy / Recreate` | 5,792 MB | 5,792 MB (100%) | 0 MB | 2,060.68 ms | 2,195.13 ms | 4,255.81 ms | 1.33 GiB/s | Must Re-Capture |
+| `Upstream NCCL 2.32.7` | 5,792 MB | 766 MB (13.2%) | 5,026 MB | 510.62 ms | 224.64 ms | 735.26 ms | 1.02 GiB/s | 33/33 Exact Pass |
+| `Ant ASystem AMem (2.27.5)` | 5,792 MB | 798 MB (13.8%) | 4,994 MB | 43.66 ms | 46.92 ms | 90.58 ms | 8.60 GiB/s | 33/33 Exact Pass |
+| **`VComm-NCCL` (Fair 798 MB Local-Only)** | 5,792 MB | 798 MB (13.8%) | 4,994 MB | **4.26 ms** | **3.17 ms** | **7.43 ms (`12.19×` faster than AMem)** | **104.9 GiB/s** | **33/33 Exact Pass** |
+| **`VComm-NCCL` (Full Offload, Ours)** | 5,792 MB | **5,790 MB (99.97%)** | **~2 MB** | **21.82 ms** | **8.67 ms** | **30.49 ms (`2.97×` faster than AMem)** | **185.4 GiB/s (`21.5×`↑)** | **33/33 Exact Pass** |
+
+- **Strictly dominates existing systems on both capacity and latency**: Even while reclaiming **`7.26×` more physical HBM** (`5,790 MB` vs `798 MB`), `VComm-NCCL` completes a full Suspend + Resume cycle in **`30.49 ms`** on 3 nodes (`20.33 ms` on 2 nodes × 8 comms; `3.69 ms` on 3 nodes × 1 comm)—beating `Ant ASystem AMem` (`90.58 ms`) by **`2.97×` in raw latency** and **`21.5×` in normalized switching bandwidth**.
+- **1,826×–2,191× PCIe Write-Amplification Reduction**: Strips 2 MiB VMM alignment padding to back up only live control-plane bytes (`436.88 KB` across 8 communicators instead of `768–798 MB`).
+
+### 2. One-Sided Symmetric Heap Offload (`VComm-SymmEP`: `Invariant-RKey` + Hardware Fencing)
+- **100% Physical HBM Reclamation** across `512 MB – 8,192 MB` cross-node symmetric GPU VMM heaps (`EP=2` and `EP=3`) while keeping **both** symmetric virtual base `symBase` and remote `rkey` (`mlx5dv` Indirect MKey) **strictly invariant**.
+- **`2.58 ms` Purely Local Resume for an `8 GiB` Symmetric Heap (`EP=3`)**: Hardware `UMR` KLM page-table rebinding takes **`2.83 µs`** (size-independent `O(1)`), hardware `ibv_wr_local_inv` sleep fencing takes **`1.48 µs`**, and cross-node barrier/RKey-exchange overhead is **`0.000 ms`**, replaying 32-layer pre-captured MoE CUDA Graphs with `0.00e+00` error.
+
+### 3. Breaking the "Partial-Offload Cliff" in 3-Node Colocated MoE RL (`Rollout <-> Train`)
+
+| End-to-End System (`3× RTX 6000D 84GB`) | Leaked Train Comm HBM | Measured Paged KV Pool | Max Batch / Decode Waves (`160` GRPO seqs) | Rollout (s) | Bidirectional Switch (s) | Train (s) | **RL Step (s)** | **Cluster Throughput** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `No_Comm_Offload` | 12.32 GiB | 7.06 GiB | 64 seqs / 3 waves | 2.288 s | 0.000 s | 0.046 s | 2.335 s | 26,316.7 tok/s (`1.00×`) |
+| `Ant_ASystem_AMem` | 11.54 GiB | 7.84 GiB | 71 seqs / 3 waves | 2.288 s | 0.230 s | 0.046 s | 2.564 s | 23,962.0 tok/s (`0.91×` regression) |
+| `Upstream_NCCL_232` | 11.57 GiB | 7.81 GiB | 71 seqs / 3 waves | 2.288 s | 0.864 s | 0.047 s | 3.199 s | 19,206.4 tok/s (`0.73×` regression) |
+| `Destroy_Recreate` | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | 4.210 s | 0.053 s | 5.324 s | 11,539.9 tok/s (`0.44×`) |
+| **`VComm_Unified` (Ours)** | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | **0.061 s (`61.0 ms`)** | **0.047 s** | **1.168 s** | **52,583.7 tok/s (`2.00×–4.56×`↑)** |
+
+> **Why Partial Offloaders Regress**: In memory-bandwidth-bound MoE decoding, partial offloaders (`Ant AMem`, `Upstream NCCL 2.32.7`) fail to offload cross-node RDMA buffers (`~4.9 GiB`) and one-sided symmetric EP heaps (`8.0 GiB`), reclaiming only `~0.78 GiB`. This fails to cross the KV-cache wave-consolidation threshold (stuck at 3 waves), paying switching overhead for zero rollout speedup. **VComm** frees `11.78 GiB/GPU`, expanding the Paged KV pool by **`2.67×`** (`7.06 → 18.84 GiB`) to collapse 3 waves into **1 wave** while switching the entire communication stack in **`61.0 ms`** (`5.2%` of iteration time).
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart TB
+    subgraph Upper["Colocated MoE RL Engine & Pre-Captured CUDA Graphs (vLLM / SGLang ⇄ Megatron / DeepEP)"]
+        INV["Invariant Virtual Contracts: [1] Bilateral dptr/devComm  [2] Symmetric symBase  [3] Invariant Remote rkey"]
+    end
+
+    subgraph Runtime["VComm Co-Virtualized Runtime"]
+        direction LR
+        subgraph Symm["VComm-SymmEP (One-Sided EP / NVSHMEM)"]
+            S1["Cross-Node Symmetric VA Slab Reservation"]
+            S2["ConnectX-7 Indirect MKey (Invariant-RKey)"]
+            S3["1.48 µs Local_Inv Hardware Fence & 2.83 µs UMR Rebind"]
+        end
+        subgraph Bilateral["VComm-NCCL (Bilateral TP/PP/DP/EP/CP)"]
+            B1["Zero-Copy GDRDMA Scratch Tracking (DEVMEM + SHARED)"]
+            B2["2 GiB Contiguous VA SuperSlab + Parallel VMM (~912 → 8)"]
+            B3["Single Umbrella DMA-BUF MR + O(1) mrCache Hit (~1280 → 8)"]
+            B4["Persistent Host Arena + Single Pack Kernel + Batch Barrier"]
+        end
+    end
+
+    subgraph HW["Hardware & Kernel Substrate"]
+        H1["GPU HBM & CUDA VMM (cuMemCreate / cuMemMap)"]
+        H2["ConnectX-7 NIC MTT/KLM & Linux dma-buf"]
+    end
+
+    Upper --> Runtime
+    Runtime --> HW
+```
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for a deep dive into all four technical pillars and exact source file mappings.
+
+---
+
+## Repository Structure
+
+```text
+VComm/
+├── README.md                                 # Project overview, key results, and quick start
+├── LICENSE                                   # Apache-2.0 License
+├── docs/
+│   ├── ARCHITECTURE.md                       # Detailed design of VComm-SymmEP & VComm-NCCL Turbo
+│   ├── REPRODUCIBILITY.md                    # Step-by-step build & multi-node reproduction guide
+│   └── VComm_OSDI_Overview.html              # Interactive HTML dashboard (Safari/Chrome/PDF-ready)
+├── patches/
+│   └── vcomm_nccl_v2.32.7.patch              # Clean `git apply` patch against NVIDIA NCCL v2.32.7
+├── vcomm_nccl/                               # Complete VComm-NCCL source tree (based on NCCL v2.32.7)
+├── benchmarks/
+│   ├── Makefile                              # Builds all 4 C++/CUDA hardware benchmarks
+│   ├── vcomm_invariant_rkey_bench.cpp        # ConnectX-7 Indirect MKey + UMR + Fencing microbenchmark
+│   ├── vcomm_symm_ep_bench.cu                # Multi-node one-sided VComm-SymmEP + 32-layer MoE Graph
+│   ├── vcomm_nccl_e2e_bench.cpp              # Multi-node 4-system bilateral benchmark
+│   ├── vcomm_colocated_rl_e2e.cu             # 3-node colocated MoE RL 5-system E2E benchmark
+│   └── nccl_rdma_sanity_bench.py             # PyTorch distributed RoCE v2 / IB sanity benchmark
+├── scripts/
+│   ├── build_vcomm.sh                        # One-command builder for VComm-NCCL & benchmarks
+│   ├── run_multinode_4sys.py                 # Multi-node 4-system & ablation orchestrator
+│   ├── run_symm_ep.py                        # Multi-node VComm-SymmEP orchestrator
+│   └── run_colocated_rl_e2e.py               # 3-node colocated MoE RL E2E orchestrator
+└── results/
+    ├── multinode_4sys_results.csv            # 2N & 3N 4-system + ablation + fair-comparison data
+    ├── point1_symm_ep_results.csv            # EP=2 & EP=3 symmetric heap (512 MB - 8 GB) data
+    ├── point3_point4_e2e_results.csv         # 2N Point 3+4 baseline ablation data
+    ├── colocated_rl_e2e_results.csv          # 3N colocated MoE RL 5-system E2E data
+    └── logs/                                 # Raw hardware benchmark output logs
+```
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Hardware**: NVIDIA Ampere / Hopper / Blackwell GPUs (`NCCL_CUMEM_ENABLE=1` VMM + `GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED=1`) and Mellanox / NVIDIA ConnectX-6 DX / ConnectX-7 NICs (`mlx5dv` + `ibv_reg_dmabuf_mr`).
+- **Software**: Linux kernel with `dma-buf` RDMA support, `rdma-core` (`libibverbs-dev`, `libmlx5-1`), CUDA Toolkit `>= 12.4` (`12.8+` for Blackwell `sm_120`), and `ulimit -l unlimited`.
+
+### Build `VComm-NCCL` and Benchmark Suite
+
+```bash
+# Build for Hopper (sm_90) or Blackwell (sm_120)
+CUDA_HOME=/usr/local/cuda GPU_ARCH=sm_120 CXX=g++-14 bash scripts/build_vcomm.sh
+```
+
+Alternatively, apply the standalone patch onto an upstream NVIDIA NCCL `v2.32.7` checkout:
+
+```bash
+git clone -b v2.32.7 https://github.com/NVIDIA/nccl.git
+cd nccl
+git apply /path/to/VComm/patches/vcomm_nccl_v2.32.7.patch
+make -j $(nproc) src.build CUDA_HOME=/usr/local/cuda
+```
+
+### Public `VComm-NCCL` C API & Runtime Knobs
+
+```c
+#include <nccl.h>
+
+// Batched multi-communicator zero-residual suspend & resume (TP/PP/DP/EP/CP groups)
+ncclCommSuspendBatch(ncclComm_t* comms, int nComms, NCCL_SUSPEND_MEM);
+ncclCommResumeBatch(ncclComm_t* comms, int nComms);
+
+// Memory & Arena telemetry
+uint64_t bytes = 0;
+ncclCommMemStats(comm, ncclStatOffloadPayload, &bytes);
+ncclCommMemStats(comm, ncclStatHostArenaPoolBytes, &bytes);
+```
+
+| Environment Variable | Default | Description |
+| :--- | :---: | :--- |
+| `NCCL_CUMEM_ENABLE` | `1` | Enables CUDA VMM allocation backend (required) |
+| `NCCL_VCOMM_NET_OFFLOAD_ENABLE` | `1` | Zero-copy GPUDirect RDMA buffer + `mrCache` suspend/resume |
+| `NCCL_VCOMM_ARENA_ENABLE` | `1` | Persistent host pinned arena, GPU pack/unpack kernel, direct proxy call & batch barrier |
+| `NCCL_VCOMM_SUPERSLAB_ENABLE` | `1` | Per-comm `2 GiB` contiguous VA reservation, physical `SuperSlab` coalescing & `Umbrella DMA-BUF MR` |
+
+### Run Multi-Node Evaluations
+
+```bash
+# 1. ConnectX-7 Invariant-RKey + UMR + Hardware Fencing microbenchmark (2 nodes)
+#    On Rank 0 (master) and Rank 1:
+./benchmarks/vcomm_invariant_rkey_bench --rank 0 --master-ip 192.168.2.5 --gid-index 3
+./benchmarks/vcomm_invariant_rkey_bench --rank 1 --master-ip 192.168.2.5 --gid-index 3
+
+# 2. Multi-node 4-System Bilateral Benchmark & Ablations (2 or 3 nodes)
+python3 scripts/run_multinode_4sys.py --hosts node0,node1,node2 --master-ip 192.168.2.5
+
+# 3. Multi-node One-Sided VComm-SymmEP Benchmark (EP=2 & EP=3, up to 8 GiB heap)
+python3 scripts/run_symm_ep.py --hosts node0,node1,node2 --master-ip 192.168.2.5
+
+# 4. 3-Node Colocated MoE RL (Rollout <-> Train) 5-System End-to-End Benchmark
+python3 scripts/run_colocated_rl_e2e.py --hosts node0,node1,node2 --master-ip 192.168.2.5
+```
+
+Full reproduction details (including compiling the `Ant ASystem AMem` baseline) are documented in [`docs/REPRODUCIBILITY.md`](docs/REPRODUCIBILITY.md).
+
+---
+
+## 中文简介（Chinese Summary）
+
+在大规模 MoE 强化学习（RLHF / RLVR / GRPO）**训推一体（Colocated Rollout & Train）**架构中，常规权重与 KV Cache 已可通过 CUDA VMM 休眠，但多维双边通信组（`NCCL`）与单边专家对称堆（`DeepEP / NVSHMEM`）仍会在休眠期残留 **12+ GiB/卡** 物理显存。我们在三节点真机评测中揭示了**“局部卸载悬崖效应（Partial-Offload Cliff）”**：现有方案（如蚂蚁 `AMem` 与官方 `NCCL 2.32.7`）因内核 `dma-buf` 锁页引用无法释放跨机 RDMA 缓冲（泄露 `86.7%` 双边缓冲与 `100%` 单边对称堆），释放出的微量显存不足以合并自回归解码波次，反而因切换开销导致端到端吞吐倒退 `9%–27%`。
+
+**VComm** 通过 GPU VMM 与 ConnectX-7 NIC 页表协同虚拟化解决这一难题：
+1. **单边 `VComm-SymmEP`**：保留跨机一致对称虚拟基址 `symBase`，利用 ConnectX-7 非特权 DEVX 顶层 `Indirect MKey` 实现 **`Invariant-RKey`**，配合 `1.48 µs` 硬件 `Local_Inv` 防写围栏与 `2.83 µs` 本地 `UMR` 页表重绑，`8 GiB` 对称堆 `100%` 物理回收、纯本地 `2.58 ms` 唤醒、**跨机同步 `0 ms`**。
+2. **双边 `VComm-NCCL`**：打通跨机 GPUDirect RDMA 缓冲零拷贝释放，结合每通信组 `2 GiB` 连续虚拟池 **`SuperSlab`**、单次伞状 **`Umbrella DMA-BUF MR` + `O(1)` `mrCache` 命中**、常驻锁页 Arena 单核聚合、免 Socket 进程内直调与单次批量屏障，在 `3 机 × 8 组 (5,792 MB)` 下物理回收 **`5,790 MB (99.97%)`**，稳态热切换仅 **`30.49 ms`**（比仅回收 `798 MB` 的 `Ant AMem` 快 **`2.97×`**，同体量口径仅 **`7.43 ms`** 快 **`12.19×`**），驱动 3 节点训推一体 MoE RL 取得 **`52,583.7 tok/s`（`2.00×–4.56×` 端到端加速）**。
+
+---
+
+## License
+
+This repository is licensed under the [Apache License 2.0](LICENSE). `vcomm_nccl/` builds upon [NVIDIA NCCL v2.32.7](https://github.com/NVIDIA/nccl) (Apache-2.0 / BSD-3-Clause).

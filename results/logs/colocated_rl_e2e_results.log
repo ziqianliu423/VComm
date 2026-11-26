@@ -1,0 +1,1399 @@
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=No_Comm_Offload (no_offload) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :  12.32 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :   7.06 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :   64 seqs / 3 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :     0.1 +     0.1 =     0.2 ms
+  RL Step Breakdown (Rollout / Switch / Train):  2.288 s /  0.000 s /  0.046 s
+  End-to-End RL Iteration Time & Throughput   :  2.335 s  ( 26316.7 tok/s)
+==========================================================================================
+CSV_RLE2E,No_Comm_Offload,no_offload,3,12.32,12.32,7.06,64,3,0.1,0.1,0.2,2.288,0.000,0.046,2.335,26316.7
+
+AMEM groupID:180 f:gmm_client_cfg.h gmm_client_cfg 68 pid:97423 dev_cnt:1 init gmm cfg
+AMEM pid:97423 sendProxyConnect 813 dptr:0x15354600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15354600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15354ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x15355000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15355000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15355080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15355530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x15355a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15355a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15355eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x15356600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15356600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15356680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15356b30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x15357000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15357000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:153574b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x15357a00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15357a00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15357a80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15357f30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x15358400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15358400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:153588b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x15358e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15358e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15358e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:15359330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x15359800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15359800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:15359cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x1535a400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535a400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535a480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535a930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x1535ae00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535ae00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535b2b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x1535b800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535b800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535b880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535bd30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x1535c200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535c200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535c6b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x1535cc00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535cc00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535cc80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535d130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x1535d600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535d600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535dab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x1535e200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535e200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535e280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535e730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x1535ec00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535ec00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:1535f0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x1535f600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535f600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535f680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:1535fb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129b4400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b4400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b48b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129b4e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b4e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b4e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b5330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129b5800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b5800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b5cb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129b6400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b6400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b68b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129b6e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b6e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b6e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b7330000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129b7800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b7800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b7880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b7d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129b8200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b8200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b8280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129b8730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129b8c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b8c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b90b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129b9600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b9600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129b9ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129ba200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129ba200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129ba280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129ba730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129bac00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bac00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bac80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bb130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129bb600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bb600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bbab0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129bc000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bc000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bc4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129bca00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bca00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bca80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bcf30000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e07000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e07000000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e09000000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e09000000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e09000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e07000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4da8400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4da8400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4da88b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4da9000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4da9000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4da9080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4da9530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4da9a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4da9a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4da9eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4daa400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daa400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daa480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daa930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4daae00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daae00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daae80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dab330000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dab800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dab800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dab880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dabd30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dac200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dac200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dac6b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dacc00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dacc00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dacc80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dad130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dad600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dad600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dadab0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dae200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dae200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dae6b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4daec00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4daec00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4daf0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4daf600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daf600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4daf680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dafb30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db0000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0530000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db0a00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0a00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0a80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db0f30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db1400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db1400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db18b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db2000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db2000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db2080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db2530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db2a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db2a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db2eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db3400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db3400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db3480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db3930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db3e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db3e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db42b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db4800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db4800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db4cb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db5400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db5400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db58b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db5e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db5e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db62b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db6800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db6800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db6880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db6d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db7200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db7200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db7280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db7730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db7c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db7c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db7c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db8130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4db8600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db8600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4db8ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db9200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db9200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db9280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db9730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4db9c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db9c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4db9c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dba130000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dba600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dba600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dba680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dbab30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dbb000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbb000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbb4b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dbba00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbba00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbbeb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dbc400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbc400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbc8b0000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4dbd000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbd000000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4de0000000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de0000000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de0000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbd000000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dbf000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbf000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dbf4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de2000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de2000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de2080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de2530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de2a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de2a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de2eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de3400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de3400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de3480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de3930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de3e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de3e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de42b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de4800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de4800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de4880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de4d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de5200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de5200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de5280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de5730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de5c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de5c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de60b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de6600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de6600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de6ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de7000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7530000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de7a00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7a00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7a80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de7f30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de8400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de8400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de88b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4de8e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de8e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de8e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4de9330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4de9800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de9800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4de9cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dea200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dea200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dea280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dea730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4deac00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4deac00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4deb0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4deb600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4deb600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4deb680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4debb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dec000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dec000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dec4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4deca00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4deca00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4deca80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4decf30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4ded400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4ded400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4ded8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dede00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dede00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dede80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dee330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dee800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dee800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4deecb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4def200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4def200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4def280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4def730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4defc00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4defc00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df00b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4df0600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df0600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df0680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df0b30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4df1000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df1000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df14b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4df1a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df1a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df1eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4df2400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df2400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df2480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df2930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4df2e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df2e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df32b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4df3a00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df3a00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df3a80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df3f30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4df4400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df4400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df48b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4df4e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df4e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df4e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df5330000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4df5800000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df5800000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4df7800000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df7800000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df5800000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4df7800000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4df9800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df9800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4df9cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dfa200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfa200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfa280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfa730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dfac00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfac00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfb0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dfb800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfb800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfb880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfbd30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dfc200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfc200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfc6b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dfcc00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfcc00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfd0b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4dfd600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfd600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4dfdab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dfe200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfe200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfe280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfe730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dfec00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfec00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dfec80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dff130000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4dff600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dff600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dff680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4dffb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e00000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e00000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e004b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e00a00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e00a00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e00a80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e00f30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e01400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e01400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e01480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e01930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e01e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e01e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e01e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e02330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e02800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e02800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e02cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e03200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e03200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e03280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e03730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e03c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e03c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e040b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e04800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e04800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e04cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e05200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e05200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e05280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e05730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e05c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e05c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e060b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e0b200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0b200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0b280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0b730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0bc00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0bc00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0c0b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0c600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0c600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0cab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e0d000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0d000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0d080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e0d530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0da00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0da00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0deb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0e400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0e400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0e8b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0f000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0f000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0f4b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e0fa00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0fa00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e0feb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e10400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e10400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e10480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e10930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e10e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e10e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e10e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e11330000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e11800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e11800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e11880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e11d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e12200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e12200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e12280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e12730000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e12c00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e12c00000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e14c00000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e14c00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e12c00000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e14c00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e16c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e16c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e170b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e17800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e17800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e17880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e17d30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e18200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e18200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e186b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e18c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e18c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e18c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e19130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e19600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e19600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e19ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e1a000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1a000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1a080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1a530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e1aa00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1aa00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1aeb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e1b600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1b600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1b680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1bb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e1c000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1c000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1c4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e1ca00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1ca00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1ca80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1cf30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e1d400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1d400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1d8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e1de00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1de00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1de80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1e330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e1e800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1e800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e1ecb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e1f400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1f400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1f480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e1f930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129bd400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bd400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129bd8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129bde00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bde00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bde80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129be330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x129be800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129be800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:129becb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x129bf200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bf200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bf280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:129bf730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcd4800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd4800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd4cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcd5200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd5200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd5280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd5730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcd5c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd5c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd60b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcd6600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd6600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd6680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd6b30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcd7000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd7000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd7080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd7530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcd7a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd7a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd7eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcd8400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd8400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd8480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcd8930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcd8e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd8e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd92b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcd9800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd9800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcd9cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcda200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcda200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcda280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcda730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcdac00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdac00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdac80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdb130000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xfcdb600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdb600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdb680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:fcdbb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcdc000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdc000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdc4b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcdca00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdca00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdceb0000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0xfcdd400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdd400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdd400000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0xd334400000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d334400000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d334400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xfcdf400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdf400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:fcdf8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd336400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d336400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d336480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d336930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd336e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d336e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d3372b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd337800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d337800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d337880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d337d30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd338200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d338200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d3386b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd338c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d338c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d338c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d339130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd339600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d339600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d339ab0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd33a000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33a000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33a4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd33aa00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33aa00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33aa80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33af30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd33b400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33b400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33b8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd33c000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33c000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33c080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33c530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd33ca00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33ca00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33ceb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd33d400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33d400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33d480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33d930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xd33de00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33de00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33de80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:d33e330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd33e800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33e800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33ecb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xd33f200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33f200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:d33f6b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa994800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a994800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a994cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa995200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a995200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a995280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a995730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa995c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a995c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a995c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a996130000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa996600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a996600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a996680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a996b30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa997000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a997000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a9974b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa997a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a997a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a997eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa998400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a998400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a998480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a998930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa998e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a998e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a9992b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa999800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a999800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a999880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a999d30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa99a200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99a200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99a6b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa99ac00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99ac00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99ac80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99b130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa99b600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99b600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99bab0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa99c200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99c200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99c6b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa99cc00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99cc00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99cc80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99d130000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa99d600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99d600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99d680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99db30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa99e000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99e000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99e080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99e530000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7ff4400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff4400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff4400000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7ff6400000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ff6400000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ff6400000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0xa99ea00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99ea00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:a99eeb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0xa99f400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99f400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99f480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:a99f930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ff8400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff8400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff88b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7ff8e00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ff8e00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ff8e80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ff9330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ff9800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff9800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ff9cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7ffa200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffa200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffa280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffa730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ffac00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffac00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffb0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7ffb600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffb600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffb680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffbb30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ffc000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffc000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffc4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7ffcc00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffcc00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffcc80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffd130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ffd600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffd600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffdab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7ffe000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffe000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffe080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7ffe530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7ffea00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffea00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7ffeeb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7fff400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7fff400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7fff8b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x5654800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5654800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5654880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5654d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x5655200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5655200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5655280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5655730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x5655c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5655c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:56560b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x5656600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5656600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5656680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5656b30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x5657000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5657000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:56574b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x5657a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5657a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5657eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x5658600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5658600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5658680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5658b30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x5659000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5659000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5659080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:5659530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x5659a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5659a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:5659eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x565a400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565a400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565a480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565a930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x565ae00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565ae00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565ae80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565b330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x565b800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565b800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565bcb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x565c200000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565c200000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565c6b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x565ce00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565ce00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565ce80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565d330000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x565d800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565d800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565dcb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x565e200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565e200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565e280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565e730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x565ec00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565ec00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:565f0b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x565f600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565f600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565f680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:565fb30000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x2cb4a00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cb4a00000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x2cb6a00000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cb6a00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cb4a00000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cb6a00000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cb8a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cb8a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cb8eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x2cb9600000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cb9600000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cb9680000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cb9b30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cba000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cba000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cba4b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x2cbaa00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbaa00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbaa80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbaf30000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cbb400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbb400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbb8b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cbbe00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbbe00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbc2b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x2cbca00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbca00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbca80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbcf30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x2cbd400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbd400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbd480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbd930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cbde00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbde00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbe2b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x2cbe800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbe800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:2cbecb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x2cbf200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbf200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbf280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:2cbf730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e80000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e80000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e80080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e80530000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e80a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e80a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e80eb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e81400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e81400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e81480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e81930000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e81e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e81e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e822b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e82800000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e82800000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e82cb0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e83200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e83200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e83280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e83730000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e83c00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e83c00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e840b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e84600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e84600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e84ab0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e85000000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e85000000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e854b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e85a00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e85a00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e85eb0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e86400000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e86400000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e868b0000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e86e00000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e86e00000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e872b0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e87800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e87800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e87880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e87d30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e88200000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e88200000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e88280000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e88730000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e88c00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e88c00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e88c80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e89130000 sz:4194304 defensive remove
+AMEM pid:97423 sendProxyConnect 813 dptr:0x7b4e89600000 sz:10485760 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e89600000 sz:4915200 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e89ab0000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e8a000000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8a000000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8a080000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8a530000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e8aa00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8aa00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8aa80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8af30000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e8b400000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8b400000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8b480000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8b930000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e8be00000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8be00000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8be80000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8c330000 sz:4194304 defensive remove
+AMEM pid:97423 recvProxyConnect 988 dptr:0x7b4e8c800000 sz:9633792 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8c800000 sz:524288 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8c880000 sz:4915200 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8cd30000 sz:4194304 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e8d200000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e8d200000 sz:33554432 defensive remove
+AMEM pid:97423 sharedNetBuffersInit 555 dptr:0x7b4e8f200000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8f200000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyConnect 867 regMrDma dptr:7b4e8d200000 sz:33554432 defensive remove
+AMEM pid:97423 recvProxyConnect 1027 regMrDma dptr:7b4e8f200000 sz:33554432 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4ed6e00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 sendProxyRegBuffer 1701 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+AMEM pid:97423 recvProxyRegBuffer 1738 regMrDma dptr:7b4edae00000 sz:67108864 defensive remove
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=Ant_ASystem_AMem (amem) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :  11.54 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :   7.84 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :   71 seqs / 3 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :    48.7 +   181.6 =   230.3 ms
+  RL Step Breakdown (Rollout / Switch / Train):  2.288 s /  0.230 s /  0.046 s
+  End-to-End RL Iteration Time & Throughput   :  2.564 s  ( 23962.0 tok/s)
+==========================================================================================
+CSV_RLE2E,Ant_ASystem_AMem,amem,3,12.32,11.54,7.84,71,3,48.7,181.6,230.3,2.288,0.230,0.046,2.564,23962.0
+
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=Upstream_NCCL_232 (upstream) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :  11.57 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :   7.81 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :   71 seqs / 3 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :   510.1 +   354.2 =   864.3 ms
+  RL Step Breakdown (Rollout / Switch / Train):  2.288 s /  0.864 s /  0.047 s
+  End-to-End RL Iteration Time & Throughput   :  3.199 s  ( 19206.4 tok/s)
+==========================================================================================
+CSV_RLE2E,Upstream_NCCL_232,upstream,3,12.32,11.57,7.81,71,3,510.1,354.2,864.3,2.288,0.864,0.047,3.199,19206.4
+
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=Destroy_Recreate (destroy) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :   0.54 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :  18.84 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :  172 seqs / 1 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :  2597.3 +  1612.7 =  4210.0 ms
+  RL Step Breakdown (Rollout / Switch / Train):  1.061 s /  4.210 s /  0.053 s
+  End-to-End RL Iteration Time & Throughput   :  5.324 s  ( 11539.9 tok/s)
+==========================================================================================
+CSV_RLE2E,Destroy_Recreate,destroy,3,12.32,0.54,18.84,172,1,2597.3,1612.7,4210.0,1.061,4.210,0.053,5.324,11539.9
+
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=VComm_Unified (vcomm) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :   0.54 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :  18.84 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :  172 seqs / 1 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :   104.2 +   225.8 =   330.0 ms
+  RL Step Breakdown (Rollout / Switch / Train):  1.061 s /  0.330 s /  0.045 s
+  End-to-End RL Iteration Time & Throughput   :  1.436 s  ( 42777.1 tok/s)
+==========================================================================================
+CSV_RLE2E,VComm_Unified,vcomm,3,12.32,0.54,18.84,172,1,104.2,225.8,330.0,1.061,0.330,0.045,1.436,42777.1

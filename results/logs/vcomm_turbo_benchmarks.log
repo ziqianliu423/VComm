@@ -1,0 +1,175 @@
+
+================================================================================
+ [VComm Multi-Node Report] Label=2N_8c_VComm_Batched | Mode=suspend | Ranks=2 | NCCL=23207 | Comms=8 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1427.84 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  4420.00 MB
+    - Reclaimed HBM in Sleep                      :  3870.00 MB ( 87.56%)
+    - Residual Leaked/Pinned HBM in Sleep         :   550.00 MB
+    - Post-Resume Active HBM                      :  4422.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :  3872.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   358.88 KB /  2048.00 KB
+ 4. Hot-Switch Latency (8 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :   93.392 /   20.244 /  113.636 ms
+    - Steady (Median) Suspend / Resume / Total    :   14.185 /    6.149 /   20.334 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 33/33 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.50 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    21.41 GB/s
+================================================================================
+CSV_SUMMARY,2N_8c_VComm_Batched,suspend,2,8,1,1427.84,4420.00,3870.00,550.00,87.56,14.185,6.149,20.334,33,33,11.50,21.41
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_1c_VComm_Batched | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=1 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1347.43 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  1264.00 MB
+    - Reclaimed HBM in Sleep                      :   724.00 MB ( 57.28%)
+    - Residual Leaked/Pinned HBM in Sleep         :   540.00 MB
+    - Post-Resume Active HBM                      :  1264.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :   724.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :    54.61 KB /   256.00 KB
+ 4. Hot-Switch Latency (8 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :   12.238 /    5.277 /   17.516 ms
+    - Steady (Median) Suspend / Resume / Total    :    1.296 /    2.393 /    3.689 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 25/25 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.52 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    20.94 GB/s
+================================================================================
+CSV_SUMMARY,3N_1c_VComm_Batched,suspend,3,1,1,1347.43,1264.00,724.00,540.00,57.28,1.296,2.393,3.689,25,25,11.52,20.94
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_4c_VComm_Batched | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=4 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1382.51 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  3442.00 MB
+    - Reclaimed HBM in Sleep                      :  2896.00 MB ( 84.14%)
+    - Residual Leaked/Pinned HBM in Sleep         :   546.00 MB
+    - Post-Resume Active HBM                      :  3442.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :  2896.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   218.44 KB /  1024.00 KB
+ 4. Hot-Switch Latency (8 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :   54.132 /   12.008 /   66.141 ms
+    - Steady (Median) Suspend / Resume / Total    :    8.520 /    4.982 /   13.502 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 33/33 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.52 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    21.17 GB/s
+================================================================================
+CSV_SUMMARY,3N_4c_VComm_Batched,suspend,3,4,1,1382.51,3442.00,2896.00,546.00,84.14,8.520,4.982,13.502,33,33,11.52,21.17
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_8c_VComm_Batched | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=8 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1407.36 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  6346.00 MB
+    - Reclaimed HBM in Sleep                      :  5790.00 MB ( 91.24%)
+    - Residual Leaked/Pinned HBM in Sleep         :   556.00 MB
+    - Post-Resume Active HBM                      :  6348.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :  5792.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   436.88 KB /  2048.00 KB
+ 4. Hot-Switch Latency (8 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :  130.181 /   14.848 /  145.029 ms
+    - Steady (Median) Suspend / Resume / Total    :   21.824 /    8.670 /   30.494 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 33/33 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.52 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    20.92 GB/s
+================================================================================
+CSV_SUMMARY,3N_8c_VComm_Batched,suspend,3,8,1,1407.36,6346.00,5790.00,556.00,91.24,21.824,8.670,30.494,33,33,11.52,20.92
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_8c_VComm_LocalOnly | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=8 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1383.39 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  6346.00 MB
+    - Reclaimed HBM in Sleep                      :   798.00 MB ( 12.57%)
+    - Residual Leaked/Pinned HBM in Sleep         :  5548.00 MB
+    - Post-Resume Active HBM                      :  6348.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :   800.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   436.88 KB /  2048.00 KB
+ 4. Hot-Switch Latency (8 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :   33.982 /    4.057 /   38.039 ms
+    - Steady (Median) Suspend / Resume / Total    :    4.258 /    3.170 /    7.429 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 33/33 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.51 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    20.97 GB/s
+================================================================================
+CSV_SUMMARY,3N_8c_VComm_LocalOnly,suspend,3,8,1,1383.39,6346.00,798.00,5548.00,12.57,4.258,3.170,7.429,33,33,11.51,20.97
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_8c_Abl_Point3Only | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=8 | Batch=0
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1439.40 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  6346.00 MB
+    - Reclaimed HBM in Sleep                      :  5790.00 MB ( 91.24%)
+    - Residual Leaked/Pinned HBM in Sleep         :   556.00 MB
+    - Post-Resume Active HBM                      :  6350.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :  5792.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   436.88 KB /     0.00 KB
+ 4. Hot-Switch Latency (4 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :  631.555 /  610.752 / 1242.307 ms
+
+    - Steady (Median) Suspend / Resume / Total    :  638.959 /  388.237 / 1027.196 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 17/17 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.51 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    21.18 GB/s
+================================================================================
+CSV_SUMMARY,3N_8c_Abl_Point3Only,suspend,3,8,0,1439.40,6346.00,5790.00,556.00,91.24,638.959,388.237,1027.196,17,17,11.51,21.18
+
+
+================================================================================
+ [VComm Multi-Node Report] Label=3N_8c_Abl_ArenaDirectOnly | Mode=suspend | Ranks=3 | NCCL=23207 | Comms=8 | Batch=1
+--------------------------------------------------------------------------------
+ 1. Comm Init Latency                             :  1460.16 ms
+ 2. Physical GPU HBM (cudaMemGetInfo delta)       :
+    - Active NCCL + RDMA HBM                      :  6346.00 MB
+    - Reclaimed HBM in Sleep                      :  5790.00 MB ( 91.24%)
+    - Residual Leaked/Pinned HBM in Sleep         :   556.00 MB
+    - Post-Resume Active HBM                      :  6348.00 MB
+ 3. Internal ncclCommMemStats                     :
+    - Tracked Total / Suspend / Persist           :  5792.00 /     0.00 /     0.00 MB
+    - Live Offload Payload / Host Arena Pool      :   436.88 KB /  2048.00 KB
+ 4. Hot-Switch Latency (6 cycles)                :
+    - Cold (Iter 0)   Suspend / Resume / Total    :  148.601 /  210.838 /  359.439 ms
+    - Steady (Median) Suspend / Resume / Total    :  143.189 /  217.222 /  360.411 ms
+ 5. Pre-Captured CUDA Graph (LL/LL128/SIMPLE+P2P) : 25/25 EXACT PASS (max_err=0.00e+00)
+ 6. Post-Resume 100GbE RoCE v2 GDRDMA Throughput  :
+    - 256 MB AllReduce BusBW                      :    11.51 GB/s
+    - 256 MB Ring-Shift P2P BW                    :    20.93 GB/s
+================================================================================
+CSV_SUMMARY,3N_8c_Abl_ArenaDirectOnly,suspend,3,8,1,1460.16,6346.00,5790.00,556.00,91.24,143.189,217.222,360.411,25,25,11.51,20.93
+
+
+==========================================================================================
+ [Colocated MoE RL E2E] System=VComm_Unified (vcomm) | Nodes=3 (3x RTX 6000D 84GB)
+------------------------------------------------------------------------------------------
+  Train Comm Footprint (8x NCCL + 8GB SymmEP) :  12.32 GiB / GPU
+  Leaked Train Comm HBM in Rollout            :   0.54 GiB / GPU
+  Available Paged KV Cache Pool (Measured)    :  18.84 GiB / GPU
+  Max Concurrent Rollout Batch / Waves        :  172 seqs / 1 waves (for 160 GRPO seqs)
+  Switch Latency (Train->Roll + Roll->Train)  :    25.8 +    35.2 =    61.0 ms
+  RL Step Breakdown (Rollout / Switch / Train):  1.061 s /  0.061 s /  0.047 s
+  End-to-End RL Iteration Time & Throughput   :  1.168 s  ( 52583.7 tok/s)
+==========================================================================================
+CSV_RLE2E,VComm_Unified,vcomm,3,12.32,0.54,18.84,172,1,25.8,35.2,61.0,1.061,0.061,0.047,1.168,52583.7

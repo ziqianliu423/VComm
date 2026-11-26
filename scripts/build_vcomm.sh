@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# One-command builder for VComm-NCCL (libnccl.so.2.32.7) and all 4 evaluation benchmarks.
+# Example:
+#   CUDA_HOME=/usr/local/cuda GPU_ARCH=sm_120 CXX=g++-14 bash scripts/build_vcomm.sh
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+CXX="${CXX:-g++}"
+GPU_ARCH="${GPU_ARCH:-sm_90}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 16)}"
+
+COMPUTE_ARCH="${GPU_ARCH/sm_/compute_}"
+NVCC_GENCODE="${NVCC_GENCODE:--gencode=arch=${COMPUTE_ARCH},code=${GPU_ARCH}}"
+
+echo "=== [1/2] Building VComm-NCCL (CUDA_HOME=${CUDA_HOME}, ARCH=${GPU_ARCH}, JOBS=${JOBS}) ==="
+make -C "${ROOT_DIR}/vcomm_nccl" -j "${JOBS}" src.build \
+  CUDA_HOME="${CUDA_HOME}" \
+  CXX="${CXX}" \
+  NVCC_GENCODE="${NVCC_GENCODE}"
+
+echo "=== [2/2] Building VComm Benchmark Suite ==="
+make -C "${ROOT_DIR}/benchmarks" -j 4 all \
+  CUDA_HOME="${CUDA_HOME}" \
+  NCCL_HOME="${ROOT_DIR}/vcomm_nccl/build" \
+  CXX="${CXX}" \
+  GPU_ARCH="${GPU_ARCH}"
+
+echo "=== Build Complete ==="
+ls -lh "${ROOT_DIR}/vcomm_nccl/build/lib/libnccl.so.2.32.7" \
+       "${ROOT_DIR}/benchmarks/vcomm_invariant_rkey_bench" \
+       "${ROOT_DIR}/benchmarks/vcomm_symm_ep_bench" \
+       "${ROOT_DIR}/benchmarks/vcomm_nccl_e2e_bench" \
+       "${ROOT_DIR}/benchmarks/vcomm_colocated_rl_e2e"

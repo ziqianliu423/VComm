@@ -1,0 +1,11 @@
+# DEVCOMM sources
+set(DEVCOMM_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/devcomm_v22902.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/devcomm_v22907.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/devcomm_v23000.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/devcomm_v23100.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/devcomm_v23204.cc
+)
+
+# Add DEVCOMM sources to parent scope
+set(DEVCOMM_SOURCES ${DEVCOMM_SOURCES} PARENT_SCOPE)

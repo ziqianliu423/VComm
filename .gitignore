@@ -1,0 +1,42 @@
+# Build artifacts
+build/
+vcomm_nccl/build/
+benchmarks/build/
+benchmarks/vcomm_invariant_rkey_bench
+benchmarks/vcomm_symm_ep_bench
+benchmarks/vcomm_nccl_e2e_bench
+benchmarks/vcomm_colocated_rl_e2e
+*.o
+*.a
+*.so
+*.so.*
+*.d
+*.cubin
+*.fatbin
+*.ptx
+
+# Archives & temporary bundles
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / Editor
+.DS_Store
+._*
+*.swp
+*~
+.vscode/
+.idea/
+
+# Credentials / SSH
+*.pem
+*.key
+*.exp
+.env

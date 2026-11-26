@@ -1,0 +1,6 @@
+tag,label,sys_mode,nranks,train_comm_gib,leaked_comm_gib,avail_kv_gib,max_batch_seqs,num_waves,sw_to_rollout_ms,sw_to_train_ms,sw_total_ms,rollout_sec,switch_sec,train_sec,iter_total_sec,e2e_tok_per_sec
+CSV_RLE2E,No_Comm_Offload,no_offload,3,12.32,12.32,7.06,64,3,0.1,0.1,0.2,2.288,0.000,0.046,2.335,26316.7
+CSV_RLE2E,Ant_ASystem_AMem,amem,3,12.32,11.54,7.84,71,3,48.7,181.6,230.3,2.288,0.230,0.046,2.564,23962.0
+CSV_RLE2E,Upstream_NCCL_232,upstream,3,12.32,11.57,7.81,71,3,510.1,354.2,864.3,2.288,0.864,0.047,3.199,19206.4
+CSV_RLE2E,Destroy_Recreate,destroy,3,12.32,0.54,18.84,172,1,2597.3,1612.7,4210.0,1.061,4.210,0.053,5.324,11539.9
+CSV_RLE2E,VComm_Unified,vcomm,3,12.32,0.54,18.84,172,1,25.8,35.2,61.0,1.061,0.061,0.047,1.168,52583.7

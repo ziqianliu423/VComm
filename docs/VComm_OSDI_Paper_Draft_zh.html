@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VComm：面向训推一体 MoE 强化学习的 GPU–NIC 协同通信显存虚拟化系统 (OSDI Paper Draft)</title>
+  <style>
+    :root {
+      --paper-bg: #f3f4f6;
+      --sheet-bg: #ffffff;
+      --ink: #111827;
+      --ink-muted: #4b5563;
+      --rule: #d1d5db;
+      --rule-light: #e5e7eb;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --good: #047857;
+      --good-soft: #ecfdf5;
+      --bad: #b91c1c;
+      --bad-soft: #fef2f2;
+      --warn: #b45309;
+      --warn-soft: #fffbeb;
+      --purple: #6d28d9;
+      --code-bg: #f8fafc;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--paper-bg);
+      color: var(--ink);
+      font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", Georgia, "Times New Roman", serif;
+      line-height: 1.72;
+      font-size: 14.5px;
+    }
+
+    /* Top Control Bar */
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(17, 24, 39, 0.95);
+      color: #f9fafb;
+      padding: 10px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 12.5px;
+      border-bottom: 1px solid #374151;
+    }
+    .toolbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      background: #1d4ed8;
+      color: #ffffff;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    .toolbar-btns {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .tbtn {
+      cursor: pointer;
+      border: 1px solid #4b5563;
+      background: #1f2937;
+      color: #f3f4f6;
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .tbtn:hover { background: #374151; }
+    .tbtn.active { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+
+    /* Main Paper Sheet */
+    .sheet {
+      max-width: 960px;
+      margin: 24px auto 56px;
+      background: var(--sheet-bg);
+      padding: 52px 60px 64px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.08);
+      border-radius: 4px;
+      border: 1px solid var(--rule-light);
+    }
+
+    /* Optional USENIX Two-Column Mode */
+    body.two-col .sheet {
+      max-width: 1160px;
+      padding: 44px 48px 56px;
+    }
+    body.two-col .paper-body {
+      column-count: 2;
+      column-gap: 32px;
+      column-rule: 1px solid #f1f5f9;
+    }
+    body.two-col .span-all {
+      column-span: all;
+    }
+
+    /* Title Block */
+    .title-block {
+      text-align: center;
+      padding-bottom: 22px;
+      margin-bottom: 24px;
+      border-bottom: 2px solid var(--ink);
+    }
+    .venue-tag {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 11.5px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    h1.paper-title {
+      font-size: 25px;
+      line-height: 1.35;
+      margin: 0 0 8px;
+      color: #000000;
+      font-weight: 700;
+    }
+    .paper-subtitle {
+      font-family: Georgia, "Times New Roman", serif;
+      font-style: italic;
+      font-size: 14px;
+      color: var(--ink-muted);
+      margin: 0 0 16px;
+    }
+    .authors {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 13px;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+    .affil {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* TOC strip */
+    .toc-box {
+      background: var(--code-bg);
+      border: 1px solid var(--rule-light);
+      border-radius: 6px;
+      padding: 12px 16px;
+      margin-bottom: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 12px;
+    }
+    .toc-title {
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 6px;
+    }
+    .toc-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+    }
+    .toc-links a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .toc-links a:hover { text-decoration: underline; }
+
+    /* Abstract */
+    .abstract-box {
+      background: #fafafa;
+      border-left: 4px solid var(--ink);
+      padding: 16px 20px;
+      margin: 0 0 26px;
+    }
+    .abstract-box h2 {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 14px;
+      margin: 0 0 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border: none;
+      padding: 0;
+    }
+    .abstract-box p {
+      margin: 0 0 8px;
+      text-align: justify;
+      font-size: 13.8px;
+    }
+    .abstract-box p:last-child { margin-bottom: 0; }
+
+    /* Headings */
+    h2 {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 17.5px;
+      margin: 28px 0 12px;
+      padding-bottom: 5px;
+      border-bottom: 1.5px solid var(--ink);
+      color: #000000;
+      break-after: avoid;
+    }
+    h3 {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+      font-size: 14.8px;
+      margin: 18px 0 8px;
+      color: var(--ink);
+      break-after: avoid;
+    }
+    p {
+      margin: 0 0 11px;
+      text-align: justify;
+    }
+    ul, ol {
+      margin: 6px 0 12px;
+      padding-left: 22px;
+    }
+    li {
+      margin-bottom: 5px;
+      text-align: justify;
+    }
+
+    /* Inline code & formulas */
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.2px;
+      background: var(--code-bg);
+      border: 1px solid var(--rule-light);
+      color: #1e40af;
+      padding: 0px 4px;
+      border-radius: 3px;
+    }
+    .formula {
+      background: var(--code-bg);
+      border: 1px solid var(--rule-light);
+      border-radius: 6px;
+      padding: 10px 16px;
+      margin: 12px 0;
+      text-align: center;
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 14.5px;
+      break-inside: avoid;
+    }
+    .formula .eq-num {
+      float: right;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Callouts & Finding Boxes */
+    .finding {
+      background: var(--accent-soft);
+      border: 1px solid #bfdbfe;
+      border-left: 4px solid var(--accent);
+      border-radius: 5px;
+      padding: 11px 14px;
+      margin: 14px 0;
+      font-size: 13.5px;
+      break-inside: avoid;
+    }
+    .finding strong { color: #1e3a8a; }
+
+    /* Algorithm Box */
+    .algo-box {
+      border-top: 2px solid var(--ink);
+      border-bottom: 2px solid var(--ink);
+      background: #fcfcfd;
+      padding: 12px 16px;
+      margin: 16px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+      break-inside: avoid;
+    }
+    .algo-head {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-weight: 700;
+      font-size: 13px;
+      padding-bottom: 6px;
+      margin-bottom: 8px;
+      border-bottom: 1px solid var(--rule);
+      color: #000000;
+    }
+    .algo-kw { color: #1d4ed8; font-weight: 700; }
+    .algo-cm { color: #6b7280; font-style: italic; }
+
+    /* Figures */
+    figure {
+      margin: 18px 0 22px;
+      padding: 14px 14px 10px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: #ffffff;
+      break-inside: avoid;
+    }
+    figcaption {
+      margin-top: 10px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 12.2px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+      text-align: left;
+    }
+    figcaption strong { color: var(--ink); }
+
+    /* Tables (Academic Three-Line Booktabs Style) */
+    .table-wrap {
+      margin: 16px 0 22px;
+      overflow-x: auto;
+      break-inside: avoid;
+    }
+    .table-cap {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 12.5px;
+      margin-bottom: 7px;
+      color: var(--ink);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      font-size: 12px;
+      border-top: 2px solid var(--ink);
+      border-bottom: 2px solid var(--ink);
+    }
+    th, td {
+      padding: 6.5px 7px;
+      text-align: left;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    thead th {
+      background: #f8fafc;
+      font-weight: 700;
+      color: #111827;
+      border-bottom: 1.5px solid var(--ink);
+    }
+    tbody tr.hi {
+      background: #eff6ff;
+      font-weight: 600;
+    }
+    .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; white-space: nowrap; }
+    .ctr { text-align: center; }
+    .c-good { color: var(--good); font-weight: 700; }
+    .c-bad { color: var(--bad); font-weight: 700; }
+    .c-warn { color: var(--warn); font-weight: 700; }
+    .c-pri { color: var(--accent); font-weight: 700; }
+
+    /* Safari-Safe SVG Styles */
+    .svg-bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2px; }
+    .svg-card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.2px; }
+    .svg-pri-box { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.6px; }
+    .svg-good-box { fill: #ecfdf5; stroke: #059669; stroke-width: 1.6px; }
+    .svg-bad-box { fill: #fef2f2; stroke: #dc2626; stroke-width: 1.6px; }
+    .svg-warn-box { fill: #fffbeb; stroke: #d97706; stroke-width: 1.6px; }
+    .svg-purp-box { fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.6px; }
+    .svg-fill-pri { fill: #2563eb; }
+    .svg-fill-good { fill: #059669; }
+    .svg-fill-bad { fill: #dc2626; }
+    .svg-fill-warn { fill: #d97706; }
+    .svg-fill-purp { fill: #7c3aed; }
+    .svg-fill-gray { fill: #94a3b8; }
+    .svg-txt { fill: #111827; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-m { fill: #4b5563; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-w { fill: #ffffff; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-pri { fill: #1d4ed8; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-good { fill: #047857; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-bad { fill: #b91c1c; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-txt-warn { fill: #b45309; font-weight: 700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+    .svg-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .svg-ln { stroke: #64748b; stroke-width: 1.5px; fill: none; }
+    .svg-ln-pri { stroke: #2563eb; stroke-width: 2px; fill: none; }
+    .svg-ln-good { stroke: #059669; stroke-width: 2px; fill: none; }
+    .svg-ln-bad { stroke: #dc2626; stroke-width: 1.8px; stroke-dasharray: 5 3; fill: none; }
+
+    /* References */
+    .refs {
+      font-size: 12.5px;
+      line-height: 1.55;
+      padding-left: 24px;
+    }
+    .refs li { margin-bottom: 6px; color: #374151; }
+
+    @media print {
+      body { background: #ffffff; font-size: 12px; }
+      .toolbar, .toc-box { display: none !important; }
+      .sheet {
+        max-width: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        box-shadow: none !important;
+        border: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Sticky Reading & Export Toolbar -->
+  <div class="toolbar">
+    <div class="toolbar-left">
+      <span class="pill">OSDI Paper Draft · 中文完整稿</span>
+      <span>VComm: GPU–NIC 协同通信显存虚拟化系统</span>
+    </div>
+    <div class="toolbar-btns">
+      <button class="tbtn active" id="btnSingle" onclick="setLayout('single')">单栏精读排版</button>
+      <button class="tbtn" id="btnTwo" onclick="setLayout('two')">USENIX 双栏论文排版</button>
+      <button class="tbtn" onclick="window.print()">打印 / Safari 导出 PDF</button>
+    </div>
+  </div>
+
+  <article class="sheet">
+
+    <!-- Title Block -->
+    <header class="title-block">
+      <div class="venue-tag">USENIX OSDI Submission Draft (Working Manuscript · Chinese Edition)</div>
+      <h1 class="paper-title">VComm：面向训推一体 MoE 强化学习的 GPU–NIC 协同通信显存虚拟化系统</h1>
+      <div class="paper-subtitle">VComm: Zero-Residual, Millisecond-Scale Communication Memory Virtualization for Colocated MoE RL via GPU–NIC Co-Design</div>
+      <div class="authors">Anonymous Authors (VComm Systems Group)</div>
+      <div class="affil">Target Venue: USENIX OSDI · Artifact Repository: github.com/ziqianliu423/VComm</div>
+    </header>
+
+    <!-- Quick TOC -->
+    <nav class="toc-box">
+      <div class="toc-title">论文目录导航（点击跳转）</div>
+      <div class="toc-links">
+        <a href="#sec-abs">摘要</a>
+        <a href="#sec-1">§1 引言</a>
+        <a href="#sec-2">§2 背景与实证动机</a>
+        <a href="#sec-3">§3 系统总览与虚拟契约</a>
+        <a href="#sec-4">§4 单边 VComm-SymmEP</a>
+        <a href="#sec-5">§5 双边 VComm-NCCL</a>
+        <a href="#sec-6">§6 系统实现</a>
+        <a href="#sec-7">§7 实验评测</a>
+        <a href="#sec-8">§8 讨论与大规模扩展</a>
+        <a href="#sec-9">§9 相关工作</a>
+        <a href="#sec-10">§10 结论与文献</a>
+      </div>
+    </nav>
+
+    <!-- Abstract -->
+    <section class="abstract-box" id="sec-abs">
+      <h2>摘要（Abstract）</h2>
+      <p>
+        在大规模混合专家（MoE）大模型的强化学习后训练（RLHF / RLVR / GRPO）中，<strong>训推一体（Colocated Rollout &amp; Train）</strong>架构通过在同一组 GPU 上每隔数十秒交替运行推理采样引擎（如 vLLM / SGLang）与分布式训练引擎（如 Megatron-LM + DeepEP），避免了跨集群权重同步的高昂网络开销。尽管现有系统已借助 CUDA 虚拟内存管理（CUDA VMM）成熟实现了模型权重、优化器状态与 KV Cache 的原地保活休眠，但多维并行双边通信库（NCCL）与单边专家对称堆（DeepEP / NVSHMEM）仍在休眠期钉死 <strong>12+ GiB/卡</strong> 的物理 HBM 显存，成为制约推理吞吐的“最后一公里”瓶颈。
+      </p>
+      <p>
+        我们在 3 节点全互联 GPUDirect RDMA（3× NVIDIA RTX 6000D 84GB + ConnectX-7 100GbE RoCE v2）真机集群上首次实证揭示了<strong>“局部卸载悬崖效应（The Cliff Effect of Partial Offloading）”</strong>：现有工业界与官方通信休眠方案（如蚂蚁开源 <code>Ant ASystem AMem</code> 与 <code>NVIDIA NCCL 2.32.7</code>）受限于 Linux 内核 <code>ib_umem_dmabuf</code> 锁页引用与单边网卡内存键（<code>RKey</code>）漂移难题，在多机 RDMA 环境下仅能回收 <strong>13.2%–13.8%</strong> 的双边通信缓冲且对单边对称堆束手无策（每卡仍泄露 <strong>11.54+ GiB</strong>）。由于释放出的微量显存无法跨过自回归解码的<strong>波次合并阈值</strong>，其端到端 RL 吞吐反而较“完全不卸载”倒退 <strong>9%–27%</strong>。
+      </p>
+      <p>
+        为此，本文提出 <strong>VComm</strong>——首个面向训推一体 RL 的 <strong>GPU–NIC 协同通信显存虚拟化系统</strong>。VComm 提出<strong>虚拟通信身份契约（VCIC）</strong>抽象，将上层固化 CUDA Graph 所依赖的虚拟地址与远端网络内存键（<code>dptr / symBase / Invariant-RKey</code>）同底层物理显存页与网卡页表彻底解耦：（1）针对单边对称堆，<strong><code>VComm-SymmEP</code></strong> 基于 ConnectX-7 非特权 DEVX 顶层 <code>Indirect MKey</code>、<code>1.48 µs</code> 硬件 <code>Local_Inv</code> 防写围栏与 <code>2.83 µs</code> 本地 <code>UMR</code> 原子重绑，实现 <strong>100% 物理显存回收</strong>、<strong><code>0.000 ms</code> 跨机同步</strong>及 8 GiB 对称堆 <strong><code>2.58 ms</code> 纯本地复活</strong>；（2）针对双边集合通信，<strong><code>VComm-NCCL</code></strong> 结合零拷贝 RDMA <code>Scratch</code> 排空、每通信组 <code>2 GiB</code> 连续虚拟池 <strong><code>SuperSlab</code></strong>、单次伞状 <strong><code>Umbrella DMA-BUF MR</code></strong>（命中全局 <code>mrCache</code>）、有效载荷裁剪单核打包及免 Socket 单屏障融合，将上千次主机侧内核系统调用坍缩为每通信组 1 次。实测表明，在 3 节点 8 通信组（<code>5,792 MB</code>）下，<code>VComm-NCCL</code> 回收 <strong><code>5,790 MB (99.97%)</code></strong>，稳态热切换仅 <strong><code>30.49 ms</code></strong>——在多回收 <strong><code>7.26×</code></strong> 显存的前提下，绝对耗时仍比 <code>Ant AMem</code>（<code>90.58 ms</code>）快 <strong><code>2.97×</code></strong>（同体量 <code>798 MB</code> 公平口径仅 <code>7.43 ms</code>，快 <strong><code>12.19×</code></strong>），归一化切换带宽高出 <strong><code>21.5×</code></strong>；在 3 节点训推共卡 MoE RL 端到端闭环中，VComm 每卡净释放 <strong><code>11.78 GiB</code></strong> 显存，将 Paged KV Cache 池扩增 <strong><code>2.67×</code></strong>（3 波次合并为 1 波次），全栈双向热切换压至 <strong><code>61.0 ms</code></strong>，端到端集群吞吐跃升至 <strong><code>52,583.7 tok/s</code></strong>，较现有各类基线全面提升 <strong><code>2.00×–4.56×</code></strong>。
+      </p>
+    </section>
+
+    <div class="paper-body">
+
+      <!-- Section 1 -->
+      <section id="sec-1">
+        <h2>1. 引言（Introduction）</h2>
+        <p>
+          以 DeepSeek-R1 与 OpenAI o1/o3 为代表的长思维链（Long-CoT）推理范式，使基于可验证奖励的大规模强化学习（RLVR / GRPO）成为前沿大语言模型后训练的核心引擎 [1, 2]。与传统预训练不同，RL 后训练每轮迭代（通常仅持续数十至百余秒）交替执行两个计算与访存特征迥异的阶段：<strong>（1）Rollout 推理采样阶段</strong>，需为每条 Prompt 生成数十条数千 Token 长度的候选轨迹，极度受限于 GPU 显存带宽与 <code>Paged KV Cache</code> 容量；<strong>（2）Train 策略更新阶段</strong>，需利用 Megatron-LM 与 DeepEP 等分布式框架，在多维混合并行（TP/PP/DP/CP/EP）下完成前反向梯度同步与参数更新。
+        </p>
+        <p>
+          为规避分离式（Disaggregated）架构在百秒级高频迭代中跨集群搬运数百 GB 权重的网络拥塞并降低 GPU 采购门槛，当前主流开源 RL 框架（如 veRL [3]、OpenRLHF、slime [4]）普遍采用<strong>训推一体（Colocated Rollout &amp; Train）</strong>架构，即推理引擎与训练引擎分时复用同一组物理 GPU。在此架构下，切换期面临严苛的双重约束：一方面，销毁并重建整个分布式进程组与 CUDA Graph 的冷启动开销高达数秒至数十秒，远超高频切换的容忍上限；另一方面，休眠侧框架占用的 HBM 显存必须近乎无损地归还给激活侧，否则将严重挤压推理 <code>KV Cache</code> 容量或训练微批大小。
+        </p>
+        <p>
+          目前社区已通过 <strong>CUDA 虚拟内存管理（CUDA VMM, <code>cuMemMap/cuMemUnmap</code>）</strong> 较成熟地解决了模型权重、优化器状态乃至部分算子激活值的“保虚拟地址休眠”（如 vLLM <code>sleep/wake_up</code> [5] 与 SGLang <code>torch_memory_saver</code> [4]）。然而，<strong>分布式通信库的显存卸载成为顽固的“最后一公里”</strong>：在 MoE 大模型的多维并行部署中，双边集合通信库（NCCL）的多并行通信组缓冲区与单边专家并行库（DeepEP / NVSHMEM）的跨机对称堆（Symmetric Heap）合计占用每张 GPU <strong>12+ GiB</strong> 的物理 HBM。
+        </p>
+        <p>
+          近年来，工业界与学术界开始尝试对通信显存进行保活卸载。例如，蚂蚁开源的 <code>ASystem AMem</code> [6] 与英伟达官方 <code>NCCL 2.32</code> 引入了基于 CUDA VMM 的 <code>Pause/Suspend</code> 接口；学术界如 <code>FastEEP</code> [7]、<code>Foundry</code> [8] 与 <code>NVIDIA Dynamo Snapshot</code> [9] 亦探索了子组切分与 VMM 池化。然而，当我们将这些前沿方案部署至真实的<strong>多机 GPUDirect RDMA（ConnectX-7 RoCE v2）+ MoE 单边/双边混合通信</strong>环境时，发现了两个被社区长期忽视的根本性困境：
+        </p>
+        <ul>
+          <li><strong>困境一：多机 RDMA 场景下的“局部卸载负优化悬崖”</strong>。现有方案仅能卸载节点内部或未绑定网卡的局部缓冲区：在 3 节点 8 通信组下，实测 <code>Ant AMem</code> 与官方 <code>NCCL 2.32.7</code> 分别仅能释放 <code>13.8% (798 MB)</code> 与 <code>13.2% (766 MB)</code> 的双边通信显存，且对单边对称 EP 堆（<code>8 GiB</code>）释放率为 <code>0%</code>。由于 MoE 自回归解码呈阶梯状<strong>波次执行（Wave-based Execution）</strong>，释放 <code>~0.78 GiB</code> 未能减少解码波次数（仍停留在 3 波次），反因切换延迟导致端到端吞吐倒退 <code>9%–27%</code>！</li>
+          <li><strong>困境二：全量卸载引发的主机侧内核系统调用风暴</strong>。即使打通了双边跨机 RDMA 缓冲区的全量释放（<code>5,790 MB</code>），朴素实现在多通信组（<code>8 comms × ~114 entries</code>）下会触发近千次 <code>cuMemCreate/Map</code>、上千次 <code>ibv_reg_dmabuf_mr</code> 内核锁页与数百次本地代理 Socket RPC，导致总热切换飙升至 <code>1,027 ms</code>，反而比仅卸局部块的 <code>Ant AMem</code>（<code>90.6 ms</code>）慢一个数量级。</li>
+        </ul>
+        <p>
+          <strong>核心洞察与贡献。</strong> 产生上述困境的根源在于：现有系统仅在 GPU VMM 单层做虚拟化，忽略了跨机通信本质上是<strong>GPU 虚拟页表（VMM）与网卡 DMA 地址翻译表（NIC MTT / KLM）的强耦合状态机</strong>。基于此，本文设计并实现了 <strong>VComm</strong>，核心贡献如下：
+        </p>
+        <ol>
+          <li><strong>实证揭示局部卸载悬崖与三大硬件/内核死锁（§2）</strong>：在 3 节点真机上首次同台编译对比 <code>Ant AMem</code> 与 <code>NCCL 2.32.7</code>，从源码级日志与内核行为实锤了 <code>ib_umem_dmabuf</code> 双重钉死、<code>ibv_rereg_mr(dmabuf)</code> 返回 <code>EINVAL</code> 导致的 <code>RKey</code> 漂移，以及 2 MiB VMM 粒度写放大与主机侧内核串行化瓶颈，并建立波次悬崖定量模型。</li>
+          <li><strong>提出面向单边对称堆的 <code>VComm-SymmEP</code>（§4）</strong>：首次在非特权用户态利用 ConnectX-7 <code>mlx5dv</code> 顶层 <code>Indirect MKey</code> 构建 <code>Invariant-RKey</code> 抽象，结合 <code>1.48 µs</code> 硬件 <code>Local_Inv</code> 防写围栏与 <code>2.83 µs</code> 本地 <code>UMR</code> 原子重绑，实现 8 GiB 对称堆 100% 物理回收、<code>2.58 ms</code> 纯本地复活与 <code>0.000 ms</code> 跨机同步，预捕获 32 层 MoE CUDA Graph 零误差重放。</li>
+          <li><strong>深度重构双边通信引擎 <code>VComm-NCCL</code>（§5）</strong>：洞悉双边网络缓冲纯 <code>Scratch</code> 语义与 CTS 握手自动刷新 <code>RKey</code> 机制实现 0 字节 PCIe 搬运卸载；首创<strong>每通信组连续 VA 池 <code>SuperSlab</code> + 单次伞状 <code>Umbrella DMA-BUF MR</code>（<code>O(1)</code> 全局 <code>mrCache</code> 命中）+ 载荷裁剪常驻 Arena 单核打包 + 免 Socket 单屏障批量融合</strong>，将 3 机 8 组 <code>5,790 MB</code> 热切换从 <code>1,027 ms</code> 压降至 <strong><code>30.49 ms</code></strong>（反超 <code>Ant AMem</code> <code>2.97×</code>，同体量快 <code>12.19×</code>）。</li>
+          <li><strong>全栈三节点真机闭环评测与开源实现（§6–§7）</strong>：提供仅 <code>2,782</code> 行补丁的完整 <code>VComm-NCCL</code> 源码及全部评测基准。在 3 节点 84 GB GPU 集群上，VComm 将实测 Paged KV Cache 从 <code>7.06 GiB</code> 扩增 <code>2.67×</code> 至 <code>18.84 GiB</code>，以 <code>61.0 ms</code> 双向热切换实现 <code>52,583.7 tok/s</code> 的端到端吞吐，全面领先现有方案 <code>2.00×–4.56×</code>。</li>
+        </ol>
+      </section>
+
+      <!-- Section 2 -->
+      <section id="sec-2">
+        <h2>2. 背景与实证动机（Background &amp; Empirical Motivation）</h2>
+
+        <h3>2.1 训推一体 MoE RL 中的双栈通信显存足迹</h3>
+        <p>
+          现代 MoE 大模型训练同时依赖两类截然不同的底层通信抽象，二者均需在每张 GPU 上长期驻留大体积物理显存：
+        </p>
+        <ul>
+          <li><strong>双边集合通信栈（NCCL / TCCL）</strong>：承载 TP、PP、DP、CP、Expert-DP 及异步通信重叠流（Multi-Stream Overlap）。在 PyTorch Distributed 中，每次调用 <code>dist.new_group()</code> 均会实例化独立的 <code>ncclComm_t</code> 对象，为其 16–32 个并发通道分配 <code>LL</code>、<code>LL128</code>、<code>SIMPLE</code> 三协议收发缓冲、跨机共享缓冲池（<code>SHARED_DEVMEM</code>）及设备端控制结构（<code>ncclDevComm</code>、<code>workFifo</code>）。在 3 节点多跳 Ring 拓扑下，单通信组（16 通道、<code>NCCL_BUFFSIZE=4MB</code>）占用 <code>724 MB</code> 动态显存，8 个活跃通信组即达 <strong><code>5,792 MB (5.66 GiB)</code></strong>。</li>
+          <li><strong>单边对称内存栈（DeepEP / NVSHMEM）</strong>：面向 MoE 专家并行的低延迟 Token <code>All-to-All Dispatch/Combine</code>。各 EP Rank 需在全集群一致的虚拟地址区间开辟连续对称堆（<code>Symmetric Heap</code>，典型配置 <code>4–8 GiB/卡</code>），并由远端 GPU 或 IBGDA 网卡直接以单边 <code>RDMA Write/Atomic</code> 写入。上层预捕获的 <strong>CUDA Graph</strong> 会将本地 <code>dptr</code>、对称基址 <code>symBase</code> 及远端网卡内存键 <code>rkey</code> 硬编码至设备指令流中——任何地址或键值的变动都将导致计算图失效或内存越界。</li>
+        </ul>
+
+        <h3>2.2 实证诊断：阻碍多机 RDMA 通信卸载的三大软硬件死锁</h3>
+        <p>
+          为定位现有通信卸载方案在多机 GPUDirect RDMA 下的失效机理，我们在 3 节点集群（<code>RTX 6000D + ConnectX-7 100GbE RoCE v2 + Linux 7.0 dma-buf</code>）上实测编译运行了蚂蚁开源 <code>Ant ASystem AMem</code>（<code>NCCL 2.27.5 + libamem_nccl.so</code>）与官方 <code>NVIDIA NCCL 2.32.7</code>，实锤了三大底层耦合死锁：
+        </p>
+        <div class="finding">
+          <strong>实证发现 1（Linux 内核 <code>ib_umem_dmabuf</code> 双重钉死）：</strong>
+          在跨机 GPUDirect RDMA 路径下，NCCL 通过 <code>cuMemGetHandleForAddressRange(DMA_BUF_FD)</code> 将 VMM 显存导出为文件描述符并注册至网卡 <code>ibv_reg_dmabuf_mr</code>。即使 GPU 侧调用 <code>cuMemUnmap + cuMemRelease</code>，只要网卡 <code>ibDev-&gt;mrCache</code> 仍持有 <code>ibv_mr</code> 引用，Linux 内核 <code>ib_umem_dmabuf</code> 就会锁死底层物理显存页，导致 <code>cudaMemGetInfo</code> 物理回收量为零。我们的运行日志直接捕获到 <code>Ant AMem</code> 在 <code>sendProxyConnect</code>、<code>recvProxyConnect</code> 与 <code>sharedNetBuffersInit</code> 中连续打印数百条 <code>"defensive remove"</code> 强制跳过网络缓冲；官方 <code>NCCL 2.32.7</code> 亦漏传 <code>memManager</code> 追踪且未清空 <code>mrCache</code>。随着拓扑从 2 节点扩展至 3 节点真多跳 Ring（左邻与右邻各自独立通道），跨机网络缓冲占比从 <code>80.2%</code> 攀升至 <strong><code>86.7% (5,026 MB / 5,792 MB)</code></strong>，现有方案泄露比例进一步恶化！
+        </div>
+        <div class="finding">
+          <strong>实证发现 2（单边 <code>RKey</code> 漂移与 Verbs 不可原址重绑）：</strong>
+          针对单边对称堆，我们在 ConnectX-7 真机上测试了标准 InfiniBand Verbs 接口 <code>ibv_rereg_mr(..., IBV_REREG_MR_CHANGE_TRANSLATION)</code>，结果 Linux 内核直接返回 <code>rc = -1, errno = 22 (EINVAL)</code>——即标准 Verbs <strong>禁止</strong>在 GPU <code>dma-buf</code> 物理换页后原地更新页表并保留 <code>rkey</code>。若采用“注销旧 MR + 重新 <code>ibv_reg_dmabuf_mr</code>”，新生成的 <code>rkey</code> 会发生漂移（如实测从 <code>0x1d897</code> 变为 <code>0x186f00</code>），不仅击穿预捕获的 CUDA Graph 并迫使所有 EP Rank 阻塞执行全局 <code>AllGather</code> 刷新，更导致休眠期缺乏硬件级远端 DMA 写隔离。
+        </div>
+        <div class="finding">
+          <strong>实证发现 3（2 MiB VMM 写放大与千次内核态系统调用风暴）：</strong>
+          CUDA VMM 的最小物理分配粒度为 <code>2 MiB</code>，导致数十字节至数十 KB 的控制面元数据块（<code>ncclDevComm</code>、<code>channel</code> 状态）被放大至 <code>2 MiB</code>——8 个通信组仅含 <strong><code>436.88 KB</code></strong> 真实有效载荷，却在 <code>AMem</code> 与 <code>NCCL 2.32</code> 中触发了 <strong><code>768–798 MB</code></strong> 的 PCIe 拷贝（写放大高达 <strong><code>1,826×–2,191×</code></strong>）。更严峻的是，若朴素地将 8 通信组的全部 <code>5,792 MB</code> 跨机缓冲逐块休眠与唤醒，主机 CPU 必须串行陷入内核执行 <code>~912</code> 次 VMM 映射、<code>~1,280</code> 次 <code>ibv_reg_dmabuf_mr</code>、<code>528</code> 次本地代理 Socket RPC 与 <code>32</code> 次跨机 TCP 屏障，总耗时高达 <strong><code>1,027.20 ms</code></strong>（其中 GPU 侧数据搬运不足 <code>0.5 ms</code>，<code>99.9%</code> 耗时消耗在主机侧内核排队）。
+        </div>
+
+        <h3>2.3 定量建模：局部卸载悬崖效应（The Cliff Effect of Partial Offloading）</h3>
+        <p>
+          在训推一体 RL 的 Rollout 阶段，设单卡可用显存上限为 <i>M</i><sub>cap</sub>，推理权重与激活工作区占 <i>M</i><sub>roll</sub>，训练态休眠后残留的通信显存为 <i>M</i><sub>leak</sub>，则留给推理 <code>Paged KV Cache</code> 的真实物理池大小为 <i>M</i><sub>KV</sub> = <i>M</i><sub>cap</sub> − <i>M</i><sub>roll</sub> − <i>M</i><sub>leak</sub>。对于单条长轨迹需占 <i>s</i><sub>seq</sub> KV 显存的 <i>N</i><sub>seq</sub> 条 GRPO 采样序列，解码所需的波次数 <i>W</i> 为离散阶梯函数：
+        </p>
+        <div class="formula">
+          <span class="eq-num">(1)</span>
+          <i>W</i>(<i>M</i><sub>leak</sub>) = ⌈ <i>N</i><sub>seq</sub> / ⌊ (<i>M</i><sub>cap</sub> − <i>M</i><sub>roll</sub> − <i>M</i><sub>leak</sub>) / <i>s</i><sub>seq</sub> ⌋ ⌉
+        </div>
+        <p>
+          由于 MoE 自回归解码每生成一个 Token 均需从 HBM 完整流式读取激活专家参数 <i>M</i><sub>active</sub>（Memory-Bandwidth Bound），Rollout 总耗时近似与波次数 <i>W</i> 成正比，即单轮 RL 迭代时间 <i>T</i><sub>iter</sub> ≈ <i>W</i>(<i>M</i><sub>leak</sub>) · <i>T</i><sub>wave</sub> + <i>T</i><sub>switch</sub> + <i>T</i><sub>train</sub>。当局部卸载方案仅能回收 0.78 GiB 使得 <i>M</i><sub>leak</sub> 从 12.32 GiB 微降至 11.54 GiB 时，最大并发仅从 64 条升至 71 条，对于 <i>N</i><sub>seq</sub> = 160 条序列，波次数 <i>W</i> 仍卡死在 ⌈160/71⌉ = 3 阶梯上（Δ<i>W</i> = 0），此时任何正值的切换开销 <i>T</i><sub>switch</sub> &gt; 0 都会直接转化为<strong>端到端吞吐负收益</strong>！唯有将 <i>M</i><sub>leak</sub> 压近于零以跨过波次合并悬崖（如 <i>W</i>: 3 → 1）并同步将 <i>T</i><sub>switch</sub> 压至数十毫秒级，才能释放训推共卡架构的真正红利（见图 1）。
+        </p>
+
+        <!-- Figure 1: HBM Layout & Wave Cliff -->
+        <figure class="span-all">
+          <svg viewBox="0 0 920 250" style="width:100%; height:auto;">
+            <!-- Left: HBM Puzzle -->
+            <text x="10" y="18" font-size="12.5" font-weight="bold" class="svg-txt">(a) 单张 84 GB GPU 切入推理态时的物理显存分布</text>
+            <text x="10" y="54" font-size="11" class="svg-txt">不卸载</text>
+            <rect x="85" y="34" width="215" height="32" rx="4" class="svg-fill-pri"/>
+            <text x="192" y="54" font-size="10.5" text-anchor="middle" class="svg-txt-w">推理权重 58.0G</text>
+            <rect x="303" y="34" width="102" height="32" rx="4" class="svg-fill-bad"/>
+            <text x="354" y="54" font-size="10" text-anchor="middle" class="svg-txt-w">通信残留 12.3G</text>
+            <rect x="408" y="34" width="58" height="32" rx="4" class="svg-fill-good"/>
+            <text x="437" y="54" font-size="10" text-anchor="middle" class="svg-txt-w">7.1G</text>
+
+            <text x="10" y="106" font-size="11" class="svg-txt">Ant AMem</text>
+            <rect x="85" y="86" width="215" height="32" rx="4" class="svg-fill-pri"/>
+            <text x="192" y="106" font-size="10.5" text-anchor="middle" class="svg-txt-w">推理权重 58.0G</text>
+            <rect x="303" y="86" width="95" height="32" rx="4" class="svg-fill-bad"/>
+            <text x="350" y="106" font-size="10" text-anchor="middle" class="svg-txt-w">仍泄露 11.5G</text>
+            <rect x="401" y="86" width="65" height="32" rx="4" class="svg-fill-warn"/>
+            <text x="433" y="106" font-size="10" text-anchor="middle" class="svg-txt-w">7.8G</text>
+
+            <text x="10" y="158" font-size="11" class="svg-txt-good">VComm</text>
+            <rect x="85" y="138" width="215" height="32" rx="4" class="svg-fill-pri"/>
+            <text x="192" y="158" font-size="10.5" text-anchor="middle" class="svg-txt-w">推理权重 58.0G</text>
+            <rect x="303" y="138" width="8" height="32" rx="2" class="svg-fill-gray"/>
+            <rect x="314" y="138" width="152" height="32" rx="4" class="svg-fill-good"/>
+            <text x="390" y="158" font-size="10.5" text-anchor="middle" class="svg-txt-w">KV 池 18.84 GiB (2.67×)</text>
+
+            <text x="85" y="196" font-size="10.5" class="svg-txt-m">• AMem / NCCL 2.32 仅释 ~0.78G，93.7% 跨机缓冲与对称堆锁死</text>
+            <text x="85" y="216" font-size="10.5" class="svg-txt-good">• VComm 净释 11.78 GiB/卡，仅留 0.54G 不可卸载 CUDA 代码段</text>
+
+            <!-- Divider -->
+            <line x1="484" y1="12" x2="484" y2="236" class="svg-ln"/>
+
+            <!-- Right: Wave Cliff -->
+            <text x="502" y="18" font-size="12.5" font-weight="bold" class="svg-txt">(b) 局部卸载波次悬崖（160 条 GRPO 序列）</text>
+            <!-- Axes -->
+            <line x1="540" y1="185" x2="895" y2="185" class="svg-ln"/>
+            <line x1="540" y1="36" x2="540" y2="185" class="svg-ln"/>
+            <text x="532" y="55" font-size="10" text-anchor="end" class="svg-txt-m">3波</text>
+            <text x="532" y="102" font-size="10" text-anchor="end" class="svg-txt-m">2波</text>
+            <text x="532" y="148" font-size="10" text-anchor="end" class="svg-txt-m">1波</text>
+            <text x="720" y="206" font-size="10.5" text-anchor="middle" class="svg-txt-m">每卡净释放通信显存 (GiB) →</text>
+
+            <!-- Step Curve -->
+            <polyline points="540,52 630,52 630,98 785,98 785,144 890,144" class="svg-ln-pri"/>
+            <!-- Points -->
+            <circle cx="545" cy="52" r="5" class="svg-fill-gray"/>
+            <text x="550" y="44" font-size="10" class="svg-txt-m">不卸载(0G)</text>
+
+            <circle cx="578" cy="52" r="5.5" class="svg-fill-bad"/>
+            <text x="580" y="72" font-size="10" class="svg-txt-bad">AMem/NCCL (+0.78G)</text>
+            <text x="580" y="84" font-size="9.5" class="svg-txt-bad">仍卡3波 → 吞吐0.91×↓</text>
+
+            <circle cx="855" cy="144" r="6.5" class="svg-fill-good"/>
+            <text x="795" y="132" font-size="10.5" class="svg-txt-good">VComm (+11.78G)</text>
+            <text x="795" y="164" font-size="10" class="svg-txt-good">跨越悬崖至1波 → 52.6k tok/s</text>
+
+            <text x="502" y="230" font-size="10.5" class="svg-txt-m">离散阶梯效应决定：唯有全量净空才能跨越波次阈值并获得系统级正收益。</text>
+          </svg>
+          <figcaption><strong>图 1：</strong>(a) 3 节点 84 GB GPU 实测训推切换显存拼图；(b) 局部卸载悬崖效应——<code>AMem</code> 与官方 <code>NCCL 2.32</code> 位于 3 波次平台区，付出切换代价却无解码加速，而 <code>VComm</code> 净释 11.78 GiB 直接跨入单波次高速区。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 3 -->
+      <section id="sec-3">
+        <h2>3. 系统总览与虚拟通信契约抽象（System Overview）</h2>
+        <p>
+          <strong>核心设计哲学：虚拟通信身份契约（Virtual Communication Identity Contract, VCIC）。</strong> 上层 RL 训练引擎与预捕获 CUDA Graph 真正依赖的并非底层物理 HBM 帧号或网卡物理页表项，而是三个抽象虚拟标识符构成的契约三元组：
+        </p>
+        <div class="formula">
+          <span class="eq-num">(2)</span>
+          𝒞 = ⟨ <b>VA</b><sub>bilateral</sub> (<i>dptr</i> / <i>devComm</i>), &nbsp; <b>VA</b><sub>symm</sub> (<i>symBase</i>), &nbsp; <b>RKey</b><sub>inv</sub> (<i>Indirect MKey</i>) ⟩
+        </div>
+        <p>
+          VComm 的目标是在整个作业生命周期内<strong>严格冻结契约 𝒞</strong>，而在 <code>Suspend()</code> 期间将其绑定的底层物理资源 𝒫 = ⟨<code>HBM_Pages</code>, <code>ib_umem_dmabuf</code>, <code>Leaf_MTT</code>⟩ <strong>100% 抽离归还操作系统</strong>，并在 <code>Resume()</code> 时以亚百毫秒级延迟无损重绑定至新物理页。
+        </p>
+        <p>
+          进一步观察表明，<strong>单边通信与双边通信的语义不变量存在本质差异，因此 VComm 实施精准的双栈分治架构（见图 2）</strong>：
+        </p>
+        <ul>
+          <li><strong>单边对称堆（<code>VComm-SymmEP</code>）</strong>：通信发起端自主直写远端地址，无接收端动态握手报文，因此<strong>必须通过硬件间接层保证远端 <code>rkey</code> 永久恒定</strong>，并在休眠期由网卡硬件强制拦截越界写。</li>
+          <li><strong>双边集合通信（<code>VComm-NCCL</code>）</strong>：在集合操作排空后网络缓冲区内<strong>不承载任何跨迭代持久状态（纯 Scratch 语义）</strong>，且接收端在每次通信启动时天生通过 CTS（Clear-to-Send）控制包动态通告最新 <code>rkey</code>——因此双边路径<strong>既无需拷贝 1 字节网络缓冲至主机内存，也无需维持固定 <code>rkey</code></strong>，优化焦点在于消除千次 VMM 与网卡 MR 注册的主机侧内核串行化开销。</li>
+        </ul>
+
+        <!-- Figure 2: Overall Architecture -->
+        <figure class="span-all">
+          <svg viewBox="0 0 920 340" style="width:100%; height:auto;">
+            <!-- Upper Engine -->
+            <rect x="14" y="10" width="892" height="58" rx="8" class="svg-bg"/>
+            <text x="30" y="33" font-size="13" font-weight="bold" class="svg-txt">上层训推一体引擎 &amp; 固化 CUDA Graph（vLLM / SGLang Rollout  ⇄  Megatron-LM / DeepEP Train）</text>
+            <text x="30" y="54" font-size="11.5" class="svg-mono svg-txt-pri">虚拟通信契约 VCIC 严格不变:  [1] dptr / devComm 恒定   [2] 全集群对称基址 symBase 恒定   [3] 单边远端 Invariant-RKey 恒定</text>
+
+            <!-- Left Stack: VComm-SymmEP -->
+            <rect x="14" y="88" width="434" height="162" rx="8" class="svg-purp-box"/>
+            <text x="30" y="112" font-size="13" font-weight="bold" class="svg-txt">单边引擎：VComm-SymmEP（点 1 + 点 2）</text>
+            <rect x="30" y="124" width="402" height="34" rx="5" class="svg-card"/>
+            <text x="42" y="145" font-size="11.5" class="svg-txt">① 对称 VA 保留层：全集群协商锁定 symBase，休眠占 0 HBM</text>
+            <rect x="30" y="165" width="402" height="34" rx="5" class="svg-card"/>
+            <text x="42" y="186" font-size="11.5" class="svg-txt">② 顶层 Indirect MKey + 2.83µs 本地 UMR 重绑（0 ms 跨机同步）</text>
+            <rect x="30" y="206" width="402" height="34" rx="5" class="svg-card"/>
+            <text x="42" y="227" font-size="11.5" class="svg-txt">③ 1.48µs ibv_wr_local_inv 硬件围栏：休眠期阻断异常远端 DMA 写</text>
+
+            <!-- Right Stack: VComm-NCCL -->
+            <rect x="468" y="88" width="438" height="162" rx="8" class="svg-pri-box"/>
+            <text x="484" y="112" font-size="13" font-weight="bold" class="svg-txt-pri">双边引擎：VComm-NCCL Turbo（点 3 + 点 4）</text>
+            <rect x="484" y="124" width="406" height="34" rx="5" class="svg-card"/>
+            <text x="496" y="145" font-size="11.5" class="svg-txt">① 零拷贝 RDMA Scratch 追踪：排空 mrCache 解锁内核 dma-buf</text>
+            <rect x="484" y="165" width="406" height="34" rx="5" class="svg-card"/>
+            <text x="496" y="186" font-size="11.5" class="svg-txt">② 2GiB SuperSlab 连续池 + 单次伞状 Umbrella MR（~1280 → 8 次）</text>
+            <rect x="484" y="206" width="406" height="34" rx="5" class="svg-card"/>
+            <text x="496" y="227" font-size="11.5" class="svg-txt">③ 载荷裁剪单核 Arena 打包 + 免 Socket 直调 + 单次跨机批量屏障</text>
+
+            <!-- Bottom Hardware Substrate -->
+            <rect x="14" y="272" width="286" height="56" rx="8" class="svg-good-box"/>
+            <text x="28" y="295" font-size="12" class="svg-txt-good">GPU HBM &amp; CUDA VMM</text>
+            <text x="28" y="315" font-size="11" class="svg-txt-m">每卡净释放 11.78 GiB 物理页</text>
+
+            <rect x="317" y="272" width="286" height="56" rx="8" class="svg-warn-box"/>
+            <text x="331" y="295" font-size="12" class="svg-txt-warn">ConnectX-7 NIC &amp; Linux DMA-BUF</text>
+            <text x="331" y="315" font-size="11" class="svg-txt-m">DEVX Indirect MKey / 全局 mrCache</text>
+
+            <rect x="620" y="272" width="286" height="56" rx="8" class="svg-bg"/>
+            <text x="634" y="295" font-size="12" font-weight="bold" class="svg-txt">常驻 Host Staging Arena</text>
+            <text x="634" y="315" font-size="11" class="svg-txt-m">仅 2 MB 常驻池承接 436.9 KB 有效状态</text>
+
+            <!-- Connectors -->
+            <line x1="230" y1="68" x2="230" y2="88" class="svg-ln-pri"/>
+            <line x1="687" y1="68" x2="687" y2="88" class="svg-ln-pri"/>
+            <line x1="160" y1="250" x2="160" y2="272" class="svg-ln-good"/>
+            <line x1="390" y1="250" x2="430" y2="272" class="svg-ln"/>
+            <line x1="560" y1="250" x2="510" y2="272" class="svg-ln"/>
+            <line x1="760" y1="250" x2="760" y2="272" class="svg-ln"/>
+          </svg>
+          <figcaption><strong>图 2：VComm 系统总体架构。</strong>在统一虚拟通信契约（VCIC）之下，对单边对称堆与双边集合通信实施精准分治，协同虚拟化 GPU VMM 页表与 ConnectX-7 网卡硬件翻译表。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 4 -->
+      <section id="sec-4">
+        <h2>4. 单边对称堆虚拟化：<code>VComm-SymmEP</code>（One-Sided Virtualization）</h2>
+        <p>
+          MoE 专家并行（如 DeepEP Low-Latency 模式与 NVSHMEM）要求各卡在全集群对称虚拟基址 <code>symBase</code> 上维护长达数 GB 的跨机可直写缓冲区，并将远端 <code>(symBase, rkey)</code> 固化进 GPU 计算图。为在不破坏对称地址与远端 <code>rkey</code> 的前提下实现 100% 物理显存卸载，<code>VComm-SymmEP</code> 构建了三层协同机制。
+        </p>
+
+        <h3>4.1 跨节点对称虚拟地址池与零占用休眠</h3>
+        <p>
+          初始化时，所有 EP Rank 通过一次启动期协商，在所有 GPU 上调用 <code>cuMemAddressReserve(&amp;symBase, H, gran, hintAddr, 0)</code> 锁定全集群完全一致的虚拟基址（如 <code>0x200000000000</code>）。该虚拟地址段仅占用 GPU 页表元数据，在无物理映射时不消耗任何 HBM 字节。随后分配初始物理句柄 <code>cuMemCreate</code>（携带 <code>gpuDirectRDMACapable = 1</code>）并映射至 <code>symBase</code>。
+        </p>
+
+        <h3>4.2 ConnectX-7 顶层 <code>Indirect MKey</code> 与本地 <code>UMR</code> 重绑</h3>
+        <p>
+          针对标准 <code>ibv_rereg_mr</code> 在 <code>dma-buf</code> 上返回 <code>EINVAL</code> 的困境，VComm 利用现代 Mellanox/NVIDIA ConnectX-6 DX / ConnectX-7 网卡内置的用户态内存重映射引擎（<strong>UMR, User-mode Memory Registration</strong>），在<strong>无需 Root 权限</strong>的普通用户态下创建二级硬件间接内存键：
+        </p>
+        <ol>
+          <li><strong>零基址顶层 <code>Indirect MKey</code></strong>：启动时通过 <code>mlx5dv_devx_obj_create(MLX5_CMD_OP_CREATE_MKEY)</code> 指定 <code>MLX5_MKC_ACCESS_MODE_KLMS</code> 与最大 KLM 条目数，配合 <code>mlx5dv_create_mkey</code> 生成句柄 <code>imkey</code>，并将其恒定键号（如 <code>rkey = 0x40000000</code>）一次性广播给所有远端 EP Rank。此后整个训练作业期间不再修改远端表项。</li>
+          <li><strong>底层瞬态 <code>Leaf dma-buf MR</code> 与原子切页</strong>：唤醒时，本机重新申请物理 HBM 映射至原 <code>symBase</code>，在本地注册新 <code>leaf_mr = ibv_reg_dmabuf_mr(...)</code>，并将 <code>[symBase, symBase+H)</code> 切分为若干 ≤ 1 GiB 的 KLM <code>ibv_sge</code> 描述符，向本机自环 UMR QP 下发一条内联 <code>mlx5dv_wr_mkey_configure + mlx5dv_wr_set_mkey_layout_list</code> 工作请求（WQE）。网卡硬件在 <strong><code>2.27–3.53 µs</code>（<i>O</i>(1) 常数时间，与 64 MB–8 GB 堆体积无关）</strong>内将顶层 <code>imkey</code> 原子指向新 <code>leaf_mr</code>。</li>
+        </ol>
+
+        <h3>4.3 休眠期微秒级硬件安全围栏与碎片透明聚合</h3>
+        <p>
+          在训推共卡场景下，休眠释放出的物理显存页会立即被分配给推理侧 <code>KV Cache</code>。若远端存在滞留数据包或误触发的单边 RDMA 写，可能造成静默数据污染。<code>VComm-SymmEP</code> 在 <code>Pause()</code> 解映射物理页之前，首先向本地 UMR QP 下发一条 <code>ibv_wr_local_inv(imkey)</code> 指令（实测仅耗时 <strong><code>1.48 µs</code></strong>），在网卡硬件层将 <code>imkey</code> 置为 <code>FREE/INVALID</code> 状态。休眠期间任何抵达网卡的异常远端写请求均会在进入 PCIe 总线前被网卡硬件直接拒收（远端收到 <code>IBV_WC_REM_ACCESS_ERR</code>），确保推理 KV Cache 绝对零污染。此外，由于 <code>KLM</code> 列表天然支持多段物理不连续 <code>Leaf MR</code> 的线性虚拟视图拼接，VComm 还能在极端显存碎片下（如 256 块散落的 2 MB 碎块）透明组装出连续 <code>Invariant-RKey</code>，并支持增量子窗口的无中断弹性扩容（<code>Incremental-UMR</code>）。
+        </p>
+
+        <!-- Algorithm 1 -->
+        <div class="algo-box">
+          <div class="algo-head">算法 1：VComm-SymmEP 单边对称堆零跨机同步休眠与唤醒协议</div>
+          <div><span class="algo-kw">Procedure</span> SymmEP_Suspend(symBase, H, imkey, leaf_mr, physHandle):</div>
+          <div>&nbsp;&nbsp;1. PostLocalInvWQE(umr_qp, imkey-&gt;rkey); PollCQ(umr_cq) &nbsp;<span class="algo-cm">// 1.48 µs 硬件防写围栏</span></div>
+          <div>&nbsp;&nbsp;2. ibv_dereg_mr(leaf_mr) &nbsp;<span class="algo-cm">// 解除 Linux ib_umem_dmabuf 内核锁页引用</span></div>
+          <div>&nbsp;&nbsp;3. cuMemUnmap(symBase, H); cuMemRelease(physHandle) &nbsp;<span class="algo-cm">// 100% 释放 HBM，保留 symBase VA</span></div>
+          <div style="margin-top:6px;"><span class="algo-kw">Procedure</span> SymmEP_Resume(symBase, H, imkey): &nbsp;<span class="algo-cm">// 纯本地执行，跨机同步 = 0.000 ms!</span></div>
+          <div>&nbsp;&nbsp;1. cuMemCreate(&amp;newHandle, H, gdrProp); cuMemMap(symBase, H, newHandle); cuMemSetAccess(RW)</div>
+          <div>&nbsp;&nbsp;2. fd ← cuMemGetHandleForAddressRange(symBase, H, DMA_BUF_FD)</div>
+          <div>&nbsp;&nbsp;3. leaf_mr ← ibv_reg_dmabuf_mr(pd, 0, H, symBase, fd, RW_FLAGS); close(fd)</div>
+          <div>&nbsp;&nbsp;4. sges ← PartitionInto1GiBSges(symBase, H, leaf_mr-&gt;lkey)</div>
+          <div>&nbsp;&nbsp;5. PostUMRConfigureWQE(umr_qp, imkey, sges); PollCQ(umr_cq) &nbsp;<span class="algo-cm">// 2.83 µs 原子切页，rkey 不变!</span></div>
+        </div>
+
+        <!-- Figure 3: Indirect MKey Timeline -->
+        <figure class="span-all">
+          <svg viewBox="0 0 920 195" style="width:100%; height:auto;">
+            <!-- Remote Peer -->
+            <rect x="12" y="24" width="220" height="148" rx="8" class="svg-card"/>
+            <text x="122" y="48" font-size="12" font-weight="bold" text-anchor="middle" class="svg-txt">远端 EP Rank (固化计算图)</text>
+            <rect x="26" y="60" width="192" height="44" rx="5" class="svg-pri-box"/>
+            <text x="122" y="79" font-size="11" text-anchor="middle" class="svg-mono svg-txt-pri">raddr = 0x200000000000</text>
+            <text x="122" y="96" font-size="11" text-anchor="middle" class="svg-mono svg-txt-pri">rkey  = 0x40000000 (恒定)</text>
+            <text x="122" y="130" font-size="11" text-anchor="middle" class="svg-txt-good">休眠/唤醒全程 0 通知</text>
+            <text x="122" y="150" font-size="10.5" text-anchor="middle" class="svg-txt-m">32 层 MoE Graph 免重捕重放</text>
+
+            <line x1="232" y1="82" x2="308" y2="82" class="svg-ln-pri"/>
+            <text x="270" y="73" font-size="10" text-anchor="middle" class="svg-txt-pri">RDMA Write</text>
+
+            <!-- ConnectX-7 Indirect MKey -->
+            <rect x="310" y="12" width="318" height="172" rx="8" class="svg-purp-box"/>
+            <text x="469" y="34" font-size="12" font-weight="bold" text-anchor="middle" class="svg-txt">本机 ConnectX-7 硬件页表层</text>
+            <rect x="328" y="46" width="282" height="42" rx="5" class="svg-card"/>
+            <text x="469" y="64" font-size="11" font-weight="bold" text-anchor="middle" class="svg-txt">顶层 Indirect MKey (0x40000000)</text>
+            <text x="469" y="80" font-size="10" text-anchor="middle" class="svg-txt-m">零基址 MKC_ACCESS_MODE_KLMS</text>
+
+            <rect x="328" y="102" width="134" height="68" rx="5" class="svg-bad-box"/>
+            <text x="395" y="121" font-size="10.5" text-anchor="middle" class="svg-txt-bad">Suspend: 1.48µs</text>
+            <text x="395" y="138" font-size="10" text-anchor="middle" class="svg-txt-m">Local_Inv 反锁</text>
+            <text x="395" y="154" font-size="10" text-anchor="middle" class="svg-txt-bad">异常写 → REM_ACC_ERR</text>
+
+            <rect x="476" y="102" width="134" height="68" rx="5" class="svg-good-box"/>
+            <text x="543" y="121" font-size="10.5" text-anchor="middle" class="svg-txt-good">Resume: 2.83µs</text>
+            <text x="543" y="138" font-size="10" text-anchor="middle" class="svg-txt-m">UMR KLM 原子重绑</text>
+            <text x="543" y="154" font-size="10" text-anchor="middle" class="svg-txt-good">指向新 Leaf MR</text>
+
+            <line x1="628" y1="136" x2="684" y2="136" class="svg-ln-good"/>
+
+            <!-- Local GPU HBM -->
+            <rect x="686" y="24" width="222" height="148" rx="8" class="svg-good-box"/>
+            <text x="797" y="48" font-size="12" font-weight="bold" text-anchor="middle" class="svg-txt">本机 GPU 对称堆 (8 GiB)</text>
+            <rect x="702" y="60" width="190" height="38" rx="5" class="svg-card"/>
+            <text x="797" y="77" font-size="10.5" text-anchor="middle" class="svg-mono svg-txt">VA=0x200000000000</text>
+            <text x="797" y="92" font-size="9.5" text-anchor="middle" class="svg-txt-m">虚拟地址永驻（休眠 0 HBM）</text>
+            <rect x="702" y="110" width="190" height="48" rx="5" class="svg-fill-good"/>
+            <text x="797" y="130" font-size="10.5" text-anchor="middle" class="svg-txt-w">新物理页 + Leaf dmabuf MR</text>
+            <text x="797" y="147" font-size="10" text-anchor="middle" class="svg-txt-w">8 GiB 总唤醒仅 1.79–2.58 ms</text>
+          </svg>
+          <figcaption><strong>图 3：<code>VComm-SymmEP</code> 硬件间接映射与安全围栏机制。</strong>顶层 <code>Indirect MKey</code> 隔离了底层 <code>Leaf dmabuf MR</code> 换页带来的 <code>rkey</code> 漂移，以 <code>1.48 µs</code> 硬件围栏保障休眠隔离，以 <code>2.83 µs</code> UMR 重绑消除跨节点同步。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 5 -->
+      <section id="sec-5">
+        <h2>5. 双边集合通信深度重构：<code>VComm-NCCL</code>（Bilateral Offloading Engine）</h2>
+        <p>
+          对于双边集合通信库（NCCL），在实现近 100% 跨机 RDMA 显存回收的同时，如何将多通信组热切换延迟压至超越仅卸载 13.8% 显存的 <code>Ant AMem</code>，是系统工程的核心挑战。我们在 NVIDIA NCCL <code>v2.32.7</code> 内部构建了四层协同加速引擎。
+        </p>
+
+        <h3>5.1 跨机 RDMA 缓冲的“纯 Scratch 语义”零拷贝卸载</h3>
+        <p>
+          分析 NCCL 传输层（<code>src/transport/net.cc</code>）发现，占 3 节点通信显存 <code>86.7%</code> 的跨机通道缓冲（<code>NCCL_NET_MAP_DEVMEM</code> 与 <code>sharedNetBuffersInit</code>）具有两大优良特性：（1）每次集合操作完成后缓冲区内仅残留废弃的流水线载荷与步进标志，<strong>无需备份至主机内存</strong>（唤醒后仅需异步清零即可归位为纯 <code>ncclMemScratch</code>）；（2）在 <code>net_ib</code> 协议下，接收端每次发起新传输均会通过 CTS（Clear-to-Send）控制包将 <code>resources-&gt;mhandles[p]</code> 的最新 <code>rkey</code> 动态携带给发送端，因此<strong>完全不需要维持旧 <code>rkey</code></strong>。基于此，VComm 将上述缓冲统一纳入 <code>proxyState-&gt;memManager</code> 追踪，并在 <code>Suspend()</code> 期间排空代理进度线程后批量注销所有通道协议 MR，使全局 <code>ibDev-&gt;mrCache</code> 引用归零，瞬间解除 Linux 内核 <code>ib_umem_dmabuf</code> 的物理页锁死。
+        </p>
+
+        <h3>5.2 连续虚拟地址池 <code>SuperSlab</code> 与多线程并行 VMM 合并</h3>
+        <p>
+          即便实现了网络缓冲零拷贝，朴素唤醒 8 个通信组仍需执行约 <code>912</code> 次离散的 <code>cuMemCreate + cuMemMap + cuMemSetAccess</code> 系统调用。VComm 在 <code>ncclCuMemAlloc</code>（<code>src/include/alloc.h</code>）中引入<strong>每通信组连续虚拟地址预留池（<code>vaSlabBase</code>，容量 <code>2 GiB</code>，休眠不占物理显存）</strong>，将该通信组所有非 P2P 导出的动态分配按顺序紧密 bump 排列在同一连续虚拟区间内：
+        </p>
+        <ul>
+          <li><strong>唤醒期 <code>O(1)</code> 物理合并（<code>mapAndCreateSingleComm</code>）</strong>：按虚拟地址排序后，将每通信组 <code>~114</code> 个相邻条目合并为 <strong>1 块整片物理 <code>SuperSlab</code></strong>（如 <code>724 MB</code>），单次调用 <code>cuMemCreate + cuMemMap</code> 覆盖整组；同时将 8 个通信组分配至 <code>min(nComms, 8)</code> 个 CPU 工作线程并行执行。</li>
+          <li><strong>休眠期 <code>O(1)</code> 整块释放（<code>unmapAndReleaseSingleComm</code>）</strong>：后续休眠仅需每通信组 1 次 <code>cuMemUnmap + cuMemRelease</code>，使 VMM 内核调用总数从 <strong><code>~912</code> 次坍缩至 <code>8</code> 次</strong>！同时严格保持机内 P2P 导出条目（<code>numExportedPeers &gt; 0</code>）独立映射，并在 <code>ncclCuMemFree</code> 中使用条目元信息规避 <code>cuMemGetAddressRange</code> 返回 2 GiB 整池大小的陷阱。</li>
+        </ul>
+
+        <h3>5.3 单次伞状 <code>Umbrella DMA-BUF MR</code> 与 <code>O(1)</code> 全局 <code>mrCache</code> 命中</h3>
+        <p>
+          彻底消灭 <code>~1,280</code> 次 <code>cuMemGetHandleForAddressRange + ibv_reg_dmabuf_mr</code> 内核锁页风暴的关键，在于洞察到 <code>net_ib</code> 驱动（<code>transport/net_ib/reg.cc</code>）中同一网卡设备下所有 <code>sendComm / recvComm</code> 共享唯一的 <code>ibDev-&gt;pd</code> 与 <code>ibDev-&gt;mrCache</code>，且缓存查找原生支持<strong>超集区间包含匹配</strong>（<code>addr &gt;= slot.addr &amp;&amp; end &lt;= slot.end</code> 即命中并递增 <code>refs++</code>）。因此，在 <code>Resume()</code> 期间：
+        </p>
+        <ol>
+          <li>当某通信组的首个通道在 <code>sendProxyResumeMr / recvProxyResumeMr</code> 中命中其 <code>SuperSlab</code> 时，VComm 针对整块 <code>(slabBase, slabBytes)</code> 执行<strong>唯一一次</strong> <code>cuMemGetHandleForAddressRange + regMrDmaBuf</code>，生成覆盖该组全部协议缓冲的<strong>伞状 <code>Umbrella MR</code></strong> 并写入 <code>mrCache</code>；</li>
+          <li>随后该通信组剩余上百个通道与协议（<code>LL / LL128 / SIMPLE</code>）直接调用 <code>ncclNet-&gt;regMr(...)</code>，在用户态 <strong><code>~50 ns</code></strong> 内 <code>O(1)</code> 命中全局 <code>mrCache</code>（零内核态陷入、零页表锁页）；</li>
+          <li>全部通道完成引用递增后，VComm 自动调用 <code>ncclVCommDropTempUmbrellaMrs</code> 归还临时的 +1 伞状引用，确保下次 <code>Suspend()</code> 注销完各通道 MR 后 <code>mrCache</code> 引用精确归零、绝不泄露物理显存。</li>
+        </ol>
+
+        <h3>5.4 载荷裁剪、常驻 Arena 单核聚合与 GPU–CPU 流水重叠</h3>
+        <p>
+          针对控制面元数据块的 2 MiB VMM 写放大，VComm 在分配对齐前精确记录真实 <code>payloadSize</code>，并建立进程级常驻锁页暂存池（<code>VCommDeviceStagingPool</code>，采用 <code>cudaHostAllocMapped</code> 零拷贝映射，稳态 0 次锁页系统调用）。休眠时，将所有通信组的 <code>436.88 KB</code> 碎片状态通过单次 GPU 聚合核函数 <code>ncclLaunchMemPack</code> 打包至主机池；唤醒时，在同一异步流 <code>pool.packStream</code> 上<strong>先入队 <code>cudaMemsetAsync(superSlab, 0)</code>，再严格保序入队 <code>ncclLaunchMemUnpack</code></strong>，使 GPU 侧清零与元数据恢复与 CPU 侧伞状 MR 注册<strong>并发流水重叠</strong>。最后，在 <code>ncclCommSuspendBatch / ResumeBatch</code> 中，同进程代理直接调用 <code>pconn-&gt;tcomm-&gt;proxySuspendMr / proxyResumeMr</code> 消除 <code>528</code> 次本地 TCP Socket RPC，并将 8 个同拓扑通信组的 <code>32</code> 次跨机 TCP 屏障合并为 <strong>Suspend 1 次 + Resume 1 次</strong>（见图 4）。
+        </p>
+
+        <!-- Figure 4: VComm-NCCL Turbo Pipeline & Syscall Collapse -->
+        <figure class="span-all">
+          <svg viewBox="0 0 920 205" style="width:100%; height:auto;">
+            <!-- Row 1: Naive Full Offload -->
+            <rect x="12" y="10" width="896" height="68" rx="7" class="svg-bad-box"/>
+            <text x="24" y="30" font-size="11.5" class="svg-txt-bad">朴素全量卸载（1,027.2 ms）：主线程串行执行上千次内核态系统调用</text>
+            <rect x="24" y="40" width="210" height="28" rx="4" class="svg-card"/>
+            <text x="129" y="58" font-size="10.5" text-anchor="middle" class="svg-txt">768MB 逐块锁页拷贝</text>
+            <rect x="242" y="40" width="220" height="28" rx="4" class="svg-card"/>
+            <text x="352" y="58" font-size="10.5" text-anchor="middle" class="svg-txt">~912 次串行 VMM 映射</text>
+            <rect x="470" y="40" width="240" height="28" rx="4" class="svg-card"/>
+            <text x="590" y="58" font-size="10.5" text-anchor="middle" class="svg-txt">~1,280 次 ibv_reg_dmabuf_mr</text>
+            <rect x="718" y="40" width="178" height="28" rx="4" class="svg-card"/>
+            <text x="807" y="58" font-size="10.5" text-anchor="middle" class="svg-txt">528 Socket + 32 屏障</text>
+
+            <!-- Row 2: VComm-NCCL Turbo Pipeline -->
+            <rect x="12" y="92" width="896" height="104" rx="7" class="svg-good-box"/>
+            <text x="24" y="112" font-size="11.5" class="svg-txt-good">VComm-NCCL Turbo（总耗时 30.49 ms，其中 Resume 仅 8.67 ms）：并行坍缩 + GPU/CPU 异步流水重叠</text>
+
+            <!-- CPU Track -->
+            <text x="24" y="142" font-size="10.5" font-weight="bold" class="svg-txt">CPU 轨迹:</text>
+            <rect x="96" y="124" width="215" height="26" rx="4" class="svg-fill-pri"/>
+            <text x="203" y="141" font-size="10" text-anchor="middle" class="svg-txt-w">8 线程并行 SuperSlab VMM (8次)</text>
+            <rect x="319" y="124" width="325" height="26" rx="4" class="svg-fill-good"/>
+            <text x="481" y="141" font-size="10" text-anchor="middle" class="svg-txt-w">免Socket直调: 8次 Umbrella MR + 1272次 50ns mrCache命中</text>
+            <rect x="652" y="124" width="145" height="26" rx="4" class="svg-fill-purp"/>
+            <text x="724" y="141" font-size="10" text-anchor="middle" class="svg-txt-w">1 次跨机批量屏障</text>
+            <text x="850" y="141" font-size="10.5" text-anchor="middle" class="svg-txt-good">总 8.67ms!</text>
+
+            <!-- GPU Track -->
+            <text x="24" y="176" font-size="10.5" font-weight="bold" class="svg-txt">GPU 轨迹:</text>
+            <rect x="319" y="158" width="185" height="26" rx="4" class="svg-fill-warn"/>
+            <text x="411" y="175" font-size="10" text-anchor="middle" class="svg-txt-w">Async Memset (5.79GB 清零)</text>
+            <rect x="510" y="158" width="134" height="26" rx="4" class="svg-card"/>
+            <text x="577" y="175" font-size="10" text-anchor="middle" class="svg-txt-pri">单核 Unpack (436KB)</text>
+            <text x="724" y="175" font-size="10" text-anchor="middle" class="svg-txt-m">← 与 CPU MR 注册完全重叠 →</text>
+          </svg>
+          <figcaption><strong>图 4：<code>VComm-NCCL Turbo</code> 的主机侧调用坍缩与异步流水线。</strong>将 <code>~912</code> 次 VMM 与 <code>~1,280</code> 次 RDMA 注册坍缩为每通信组 1 次，且 GPU 侧清零与 <code>436.9 KB</code> 解包与 CPU 伞状 MR 注册完全并发执行，使 3 机 8 组 <code>5.79 GB</code> 唤醒仅需 <code>8.67 ms</code>。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 6 -->
+      <section id="sec-6">
+        <h2>6. 系统实现（Implementation）</h2>
+        <p>
+          VComm 的双边与单边子系统均以非侵入、免 Root 特权的方式实现并已开源：
+        </p>
+        <ul>
+          <li><strong><code>VComm-NCCL</code></strong>：基于官方 NVIDIA NCCL <code>v2.32.7</code> 实现，全部改动浓缩为一个干净的 <code>2,782</code> 行 <code>git apply</code> 补丁（<code>patches/vcomm_nccl_v2.32.7.patch</code>），核心修改覆盖：<code>src/include/alloc.h</code>（连续 VA 预留与安全释放）、<code>src/include/mem_manager.h</code> 与 <code>src/mem_manager.cc</code>（SuperSlab 合并、多线程并行 VMM、常驻 Arena、直调与批量 API）、<code>src/transport/net.cc</code>（零拷贝 RDMA 追踪与伞状 <code>Umbrella MR</code>）、<code>src/device/mem_pack.cu</code>（128-bit 向量化单核打包/解包）以及 <code>src/nccl.h.in</code>（新增公开 API <code>ncclCommSuspendBatch</code>、<code>ncclCommResumeBatch</code> 与统计枚举）。全部优化可通过环境变量（<code>NCCL_VCOMM_NET_OFFLOAD_ENABLE</code>、<code>NCCL_VCOMM_ARENA_ENABLE</code>、<code>NCCL_VCOMM_SUPERSLAB_ENABLE</code>）独立开关以支持严格消融评测。</li>
+          <li><strong><code>VComm-SymmEP</code></strong>：基于标准 <code>rdma-core</code>（<code>libibverbs</code> + <code>libmlx5</code>）与 CUDA Driver API（<code>cuMem*</code>）实现，包含约 <code>1,800</code> 行 C++/CUDA 核心引擎与评测基准（<code>vcomm_invariant_rkey_bench.cpp</code>、<code>vcomm_symm_ep_bench.cu</code> 及 3 节点全栈 RL 评测器 <code>vcomm_colocated_rl_e2e.cu</code>），完整验证了 <code>Indirect MKey</code>、<code>Local_Inv</code> 围栏、<code>UMR</code> 重绑与预捕获 32 层 MoE CUDA Graph 的协同执行。</li>
+        </ul>
+      </section>
+
+      <!-- Section 7 -->
+      <section id="sec-7">
+        <h2>7. 实验评测（Evaluation）</h2>
+
+        <h3>7.1 实验环境、对比系统与工作负载配置</h3>
+        <p>
+          <strong>硬件平台。</strong> 全部实验均在由 3 台物理 GPU 服务器组成的全互联 GPUDirect RDMA 测试床（<code>Node 0–2</code>）上实测完成：每台节点配备 1 张 <strong>NVIDIA RTX 6000D（Blackwell <code>sm_120</code>，84 GiB HBM）</strong> 与 1 张 <strong>NVIDIA BlueField-3 / ConnectX-7 100GbE RoCE v2 网卡</strong>（<code>GID_INDEX=3</code>，直连 100GbE 交换网，实测 256 MB 跨机双向 P2P 带宽达 <code>21.0–22.2 GB/s</code>，AllReduce BusBW 达 <code>11.52 GB/s</code>），操作系统为 Linux 7.0（支持 <code>ib_umem_dmabuf</code>）+ CUDA 12.8 / 13.5 驱动，<code>ulimit -l unlimited</code>。
+        </p>
+        <p>
+          <strong>对比基线。</strong> 我们在同一硬件平台上编译部署了 4 类代表性真实系统：（1）<code>No_Comm_Offload</code>（通信常驻不卸载）；（2）<code>Destroy/Recreate</code>（如 veRL/slime 彻底销毁通信组、对称堆与计算图并重建）；（3）<code>Ant ASystem AMem</code>（真机源码编译蚂蚁开源 <code>inclusionAI/asystem-amem</code>：<code>NCCL v2.27.5-1 + libamem_nccl.so</code>，启用 <code>AMEM_ENABLE=1</code>）；（4）<code>Upstream NCCL 2.32.7</code>（官方原生 <code>ncclCommSuspend/Resume</code>）。
+        </p>
+        <p>
+          <strong>关于通信组数量梯度（<code>K = 1, 4, 8</code>）的严谨说明。</strong> 在生产级 MoE RL 训练框架（如 Megatron-LM / veRL）中，每张 GPU 通常同时隶属于 <code>5–10</code> 个独立的 <code>ncclComm_t</code> 实例（涵盖正交并行维度 TP/PP/DP/CP/EP 以及多流计算通信重叠组、Actor/Critic 组与权重重分片组）。受限于 3 台单卡物理机器，我们系统性地扫描了 <code>K = 1</code>（纯粹 3 卡单组原生开销，<code>724 MB</code>）、<code>K = 4</code>（<code>2,896 MB</code>）与 <code>K = 8</code>（在单卡视角等效复刻生产级多组密度、<code>5,792 MB</code> 显存与近千次内核调用压力），所有延迟均取 <code>8</code> 轮稳态周期的中位数，物理显存由 <code>cudaMemGetInfo</code> 真实前后差值严格校验。
+        </p>
+
+        <h3>7.2 端到端 3 节点训推一体 MoE RL（Rollout ⇄ Train）评测</h3>
+        <p>
+          我们构建了真实物理显存分配的 3 节点训推共卡 MoE-30B-A3B RL 闭环基准（<code>vcomm_colocated_rl_e2e.cu</code>）：训练侧常驻 8 组 3 节点跨机 NCCL 通信组与 <code>8.00 GiB</code> 单边对称 EP 堆（实测共占 <code>12.32 GiB/卡</code>）；切入 Rollout 阶段时唤醒 <code>58.00 GiB</code> 推理权重并实时调用 <code>cudaMemGetInfo</code> 将剩余可用 HBM（安全上限 <code>78.00 GiB</code>）全部物理分配为 <code>Paged KV Cache</code> 池，执行 <code>160</code> 条 GRPO 序列的自回归解码波次（每步流式读取 <code>6.0 GiB</code> 激活专家权重与当前波次 KV Cache），随后切回训练态执行 4 微批单边 EP <code>All-to-All</code> 写、预捕图计算与 <code>64 MB</code> 梯度 AllReduce。
+        </p>
+
+        <!-- Table 1: RL E2E -->
+        <div class="table-wrap span-all">
+          <div class="table-cap"><strong>表 1：3 节点训推共卡 MoE RL（Rollout ⇄ Train）五系统端到端实测对比（3× RTX 6000D 84GB）。</strong></div>
+          <table>
+            <thead>
+              <tr>
+                <th>端到端系统方案</th>
+                <th class="num">休眠泄露通信 (GiB)</th>
+                <th class="num">实测 KV 池 (GiB)</th>
+                <th class="ctr">单波并发 / 波次</th>
+                <th class="num">Rollout (s)</th>
+                <th class="num">双向切换 (ms)</th>
+                <th class="num">Train (s)</th>
+                <th class="num">单轮耗时 (s)</th>
+                <th class="num">集群吞吐 (tok/s)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1. <code>No_Comm_Offload</code>（通信常驻）</td>
+                <td class="num c-bad">12.32</td><td class="num">7.06</td><td class="ctr">64 / 3 波次</td>
+                <td class="num">2.288</td><td class="num">0.2</td><td class="num">0.046</td><td class="num">2.335</td><td class="num">26,316.7 (1.00×)</td>
+              </tr>
+              <tr>
+                <td>2. <code>Ant ASystem AMem</code> (2.27.5)</td>
+                <td class="num c-bad">11.54</td><td class="num">7.84</td><td class="ctr c-warn">71 / 3 波次</td>
+                <td class="num">2.288</td><td class="num">230.3</td><td class="num">0.046</td><td class="num c-warn">2.564</td><td class="num c-warn">23,962.0 (0.91×↓)</td>
+              </tr>
+              <tr>
+                <td>3. <code>Upstream NCCL 2.32.7</code></td>
+                <td class="num c-bad">11.57</td><td class="num">7.81</td><td class="ctr c-warn">71 / 3 波次</td>
+                <td class="num">2.288</td><td class="num">864.3</td><td class="num">0.047</td><td class="num c-bad">3.199</td><td class="num c-bad">19,206.4 (0.73×↓)</td>
+              </tr>
+              <tr>
+                <td>4. <code>Destroy_Recreate</code>（销毁重建）</td>
+                <td class="num c-good">0.54</td><td class="num c-good">18.84 (2.67×)</td><td class="ctr c-good">172 / 1 波次</td>
+                <td class="num c-good">1.061</td><td class="num c-bad">4,210.0</td><td class="num">0.053</td><td class="num c-bad">5.324</td><td class="num c-bad">11,539.9 (0.44×↓)</td>
+              </tr>
+              <tr class="hi">
+                <td class="c-pri">5. <code>VComm_Unified</code>（我方全栈）</td>
+                <td class="num c-good">0.54</td><td class="num c-good">18.84 (2.67×)</td><td class="ctr c-good">172 / 1 波次</td>
+                <td class="num c-good">1.061</td><td class="num c-pri">61.0</td><td class="num">0.047</td><td class="num c-good">1.168</td><td class="num c-good">52,583.7 (2.00×–4.56×↑)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          表 1 的结果完美印证了 §2.3 的理论模型：<code>Ant AMem</code> 与官方 <code>NCCL 2.32.7</code> 因泄露 <code>11.54–11.57 GiB</code> 跨机与单边通信显存，仍被困在 3 波次解码中（Rollout 维持 <code>2.288 s</code>），白白支付 <code>230.3–864.3 ms</code> 切换延迟，吞吐跌至基线的 <code>0.91×</code> 与 <code>0.73×</code>；<code>Destroy_Recreate</code> 虽将解码压缩至 1 波次（<code>1.061 s</code>），但长达 <code>4.210 s</code> 的重建与图重捕将其吞吐拖垮至 <code>0.44×</code>。唯有 <strong><code>VComm_Unified</code></strong> 同时打破容量与延迟死锁：全栈双向热切换仅 <strong><code>61.0 ms</code></strong>（<code>Train→Rollout 25.8 ms + Rollout→Train 35.2 ms</code>，仅占单轮迭代的 <code>5.2%</code>，较 <code>Destroy</code> 快 <code>69.0×</code>，较 <code>AMem</code> 快 <code>3.78×</code>），推动端到端集群吞吐达到 <strong><code>52,583.7 tok/s</code></strong>，分别领先不卸载、<code>AMem</code>、<code>NCCL 2.32</code> 与销毁重建 <strong><code>2.00×</code>、<code>2.19×</code>、<code>2.74×</code> 与 <code>4.56×</code></strong>。
+        </p>
+
+        <h3>7.3 双边通信 2 节点与 3 节点对比及逐步消融分析</h3>
+
+        <!-- Table 2: Multi-Node Bilateral 4-System Comparison -->
+        <div class="table-wrap span-all">
+          <div class="table-cap"><strong>表 2：双边通信四系统跨规模实测对比（含同体量 798 MB 公平口径及归一化显存切换带宽）。</strong> *(注：各方案在 <code>libnccl.so</code> 首次初始化后均存在约 <code>540–556 MB</code> 静态 CUDA Fatbin 代码段；下表“动态通信缓冲”与“回收率”针对全部动态通信缓冲区计算。)*</div>
+          <table>
+            <thead>
+              <tr>
+                <th>拓扑 × 组数</th>
+                <th>对比系统</th>
+                <th class="num">动态缓冲</th>
+                <th class="num">物理回收 (回收率)</th>
+                <th class="num">稳态 Suspend</th>
+                <th class="num">稳态 Resume</th>
+                <th class="num">总切换耗时</th>
+                <th class="num">切换带宽</th>
+                <th class="ctr">预捕图重放</th>
+                <th class="num">AR / P2P (GB/s)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>3N × 1 组</td><td><code>Destroy/Recreate</code></td><td class="num">724 MB</td><td class="num">724 MB (100%)</td><td class="num">269.12 ms</td><td class="num">238.73 ms</td><td class="num">507.86 ms</td><td class="num">1.39 GiB/s</td><td class="ctr">10/10*</td><td class="num">11.52 / 20.95</td></tr>
+              <tr><td>3N × 1 组</td><td><code>Ant AMem (2.27.5)</code></td><td class="num">724 MB</td><td class="num c-warn">100 MB (13.8%)</td><td class="num">5.42 ms</td><td class="num">5.95 ms</td><td class="num">11.37 ms</td><td class="num">8.59 GiB/s</td><td class="ctr">25/25</td><td class="num">11.52 / 22.21</td></tr>
+              <tr><td>3N × 1 组</td><td><code>NCCL 2.32.7</code></td><td class="num">724 MB</td><td class="num c-warn">96 MB (13.3%)</td><td class="num">61.75 ms</td><td class="num">27.01 ms</td><td class="num">88.76 ms</td><td class="num">1.06 GiB/s</td><td class="ctr">25/25</td><td class="num">11.51 / 21.17</td></tr>
+              <tr class="hi"><td>3N × 1 组</td><td class="c-pri"><code>VComm-NCCL</code> (Ours)</td><td class="num">724 MB</td><td class="num c-good">724 MB (100%)</td><td class="num c-good">1.30 ms</td><td class="num c-good">2.39 ms</td><td class="num c-good">3.69 ms (3.08×↑)</td><td class="num c-good">191.7 GiB/s</td><td class="ctr c-good">25/25</td><td class="num">11.52 / 20.94</td></tr>
+
+              <tr><td>2N × 8 组</td><td><code>Ant AMem (2.27.5)</code></td><td class="num">3,872 MB</td><td class="num c-warn">798 MB (20.6%)</td><td class="num">43.66 ms</td><td class="num">47.10 ms</td><td class="num">90.76 ms</td><td class="num">8.59 GiB/s</td><td class="ctr">33/33</td><td class="num">11.50 / 22.24</td></tr>
+              <tr><td>2N × 8 组</td><td><code>NCCL 2.32.7</code></td><td class="num">3,872 MB</td><td class="num c-warn">768 MB (19.8%)</td><td class="num">503.64 ms</td><td class="num">217.02 ms</td><td class="num">720.67 ms</td><td class="num">1.04 GiB/s</td><td class="ctr">33/33</td><td class="num">11.50 / 21.48</td></tr>
+              <tr class="hi"><td>2N × 8 组</td><td class="c-pri"><code>VComm-NCCL</code> (Ours)</td><td class="num">3,872 MB</td><td class="num c-good">3,870 MB (99.95%)</td><td class="num c-good">14.19 ms</td><td class="num c-good">6.15 ms</td><td class="num c-good">20.33 ms (4.46×↑)</td><td class="num c-good">185.9 GiB/s</td><td class="ctr c-good">33/33</td><td class="num">11.50 / 21.41</td></tr>
+
+              <tr><td>3N × 4 组</td><td><code>NCCL 2.32.7</code></td><td class="num">2,896 MB</td><td class="num c-warn">384 MB (13.3%)</td><td class="num">255.55 ms</td><td class="num">110.99 ms</td><td class="num">366.54 ms</td><td class="num">1.02 GiB/s</td><td class="ctr">33/33</td><td class="num">11.52 / 20.95</td></tr>
+              <tr class="hi"><td>3N × 4 组</td><td class="c-pri"><code>VComm-NCCL</code> (Ours)</td><td class="num">2,896 MB</td><td class="num c-good">2,896 MB (100%)</td><td class="num c-good">8.52 ms</td><td class="num c-good">4.98 ms</td><td class="num c-good">13.50 ms (27.1×↑)</td><td class="num c-good">209.5 GiB/s</td><td class="ctr c-good">33/33</td><td class="num">11.52 / 21.17</td></tr>
+
+              <tr><td>3N × 8 组</td><td><code>Destroy/Recreate</code></td><td class="num">5,792 MB</td><td class="num">5,792 MB (100%)</td><td class="num">2,060.68 ms</td><td class="num">2,195.13 ms</td><td class="num c-bad">4,255.81 ms</td><td class="num">1.33 GiB/s</td><td class="ctr">9/9*</td><td class="num">11.52 / 20.92</td></tr>
+              <tr><td>3N × 8 组</td><td><code>Ant AMem (2.27.5)</code></td><td class="num">5,792 MB</td><td class="num c-warn">798 MB (13.8%)</td><td class="num">43.66 ms</td><td class="num">46.92 ms</td><td class="num">90.58 ms</td><td class="num">8.60 GiB/s</td><td class="ctr">33/33</td><td class="num">11.52 / 22.20</td></tr>
+              <tr><td>3N × 8 组</td><td><code>NCCL 2.32.7</code></td><td class="num">5,792 MB</td><td class="num c-warn">766 MB (13.2%)</td><td class="num">510.62 ms</td><td class="num">224.64 ms</td><td class="num">735.26 ms</td><td class="num">1.02 GiB/s</td><td class="ctr">33/33</td><td class="num">11.52 / 21.03</td></tr>
+              <tr class="hi"><td>3N × 8 组</td><td class="c-pri"><code>VComm</code> (同体量 798M)</td><td class="num">5,792 MB</td><td class="num">798 MB (对照)</td><td class="num c-good">4.26 ms</td><td class="num c-good">3.17 ms</td><td class="num c-good">7.43 ms (快12.2×)</td><td class="num c-good">104.9 GiB/s</td><td class="ctr c-good">33/33</td><td class="num">11.51 / 20.97</td></tr>
+              <tr class="hi"><td>3N × 8 组</td><td class="c-pri"><code>VComm-NCCL</code> (全量)</td><td class="num">5,792 MB</td><td class="num c-good">5,790 MB (99.97%)</td><td class="num c-good">21.82 ms</td><td class="num c-good">8.67 ms</td><td class="num c-good">30.49 ms (快2.97×)</td><td class="num c-good">185.4 GiB/s</td><td class="ctr c-good">33/33</td><td class="num">11.52 / 20.92</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          从表 2 可得三项关键观察：（1）<strong>全规模双维度统治</strong>：从 <code>3N × 1 组</code> 到 <code>3N × 8 组</code>，<code>VComm-NCCL</code> 均回收 <code>99.95%–100%</code> 动态通信显存，并在未归一化的绝对毫秒数上全面快于 <code>Ant AMem</code>（<code>3.08×–4.46×</code>）、<code>NCCL 2.32</code>（<code>24.1×–35.4×</code>）与销毁重建（<code>137.7×–155.4×</code>），有效切换带宽稳定维持在 <strong><code>185–209 GiB/s</code></strong>；（2）<strong>公平同体量实测</strong>：关闭网络缓冲卸载仅回收与 <code>Ant AMem</code> 完全相同的 <code>798 MB</code> 本地块时，<code>VComm-NCCL</code> 仅需 <strong><code>7.43 ms</code></strong>（较 <code>AMem</code> 快 <strong><code>12.19×</code></strong>，较 <code>NCCL 2.32</code> 快 <strong><code>98.97×</code></strong>）；（3）<strong>数据面零衰减</strong>：所有 <code>33/33</code> 预捕获多协议 CUDA Graph（LL/LL128/SIMPLE + Ring P2P）均 <code>max_err = 0.00e+00</code> 通过，唤醒后 AllReduce 维持满速 <code>11.52 GB/s</code>。
+        </p>
+
+        <!-- Table 3: Step-by-step Ablation -->
+        <div class="table-wrap">
+          <div class="table-cap"><strong>表 3：<code>VComm-NCCL</code> 各项核心技术在 3 节点 × 8 通信组（<code>5,792 MB</code>）上的逐步消融分析。</strong></div>
+          <table>
+            <thead>
+              <tr>
+                <th>消融配置</th>
+                <th class="num">回收 HBM</th>
+                <th class="num">Suspend (ms)</th>
+                <th class="num">Resume (ms)</th>
+                <th class="num">总耗时 (ms)</th>
+                <th class="num">加速比</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>Upstream NCCL 2.32.7</code></td><td class="num c-warn">766 MB (13.2%)</td><td class="num">510.62</td><td class="num">224.64</td><td class="num">735.26</td><td class="num">—</td></tr>
+              <tr><td><code>+ 仅点 3 GDRDMA 零拷贝卸载</code></td><td class="num c-good">5,790 MB (99.97%)</td><td class="num">638.96</td><td class="num">388.24</td><td class="num">1,027.20</td><td class="num">1.00×</td></tr>
+              <tr><td><code>+ 点 4 Arena/Pack + 直调 + 单屏障</code></td><td class="num c-good">5,790 MB (99.97%)</td><td class="num">143.19</td><td class="num">217.22</td><td class="num">360.41</td><td class="num c-pri">2.85×</td></tr>
+              <tr class="hi"><td class="c-pri"><code>+ SuperSlab 合并 + 伞状 MR + 并行 VMM</code></td><td class="num c-good">5,790 MB (99.97%)</td><td class="num c-good">21.82</td><td class="num c-good">8.67</td><td class="num c-good">30.49</td><td class="num c-good">33.69×</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          表 3 清晰量化了每项设计的收益贡献：开启 GDRDMA 全量卸载后，由于新增 <code>5,024 MB</code> 跨机缓冲的系统调用压力，总耗时由 <code>735.26 ms</code> 升至 <code>1,027.20 ms</code>；引入常驻 Arena 单核打包、直调与单屏障后降至 <code>360.41 ms</code>（<code>2.85×</code>）；最终叠加 <code>SuperSlab</code> 连续 VMM 合并、单次伞状 <code>Umbrella MR</code> 与多线程并行后，总切换断崖式降至 <strong><code>30.49 ms</code></strong>（额外再提速 <strong><code>11.82×</code></strong>，总计提速 <strong><code>33.69×</code></strong>），充分证明了主机侧内核系统调用坍缩的关键价值。
+        </p>
+
+        <h3>7.4 单边 <code>VComm-SymmEP</code> 与 <code>Invariant-RKey</code> 微基准评测</h3>
+        <p>
+          <strong>数据面零损耗与硬件安全围栏。</strong> 在 <code>Node 0 → Node 1</code> 单边 <code>IBV_WR_RDMA_WRITE</code> 实测中，顶层 <code>Indirect MKey (0x40000000)</code> 对比原生直连 <code>Direct dmabuf MR</code>，4 KB 写延迟仅为 <code>6.17 µs</code> vs <code>6.15 µs</code>（差异仅 <code>0.02 µs = +0.3%</code>），即使底层由 16 块物理碎片 KLM 拼接，64 MB 吞吐仍跑满 <strong><code>92.48 Gbps</code></strong>（100GbE 线速）。在休眠隔离实验中，下发 <code>1.48 µs</code> <code>Local_Inv</code> 围栏并将旧物理页重分配给模拟推理 KV Cache（写入金丝雀 <code>0xCAFEBABE</code>）后，远端异常单边写被网卡硬件当场拒收（<code>WC status = 10, REM_ACCESS_ERR</code>），KV Cache 保持 100% 零污染。
+        </p>
+
+        <!-- Table 4: VComm-SymmEP Multi-Node & Scale -->
+        <div class="table-wrap span-all">
+          <div class="table-cap"><strong>表 4：单边 <code>VComm-SymmEP</code> 在 <code>EP=2</code> 与 <code>EP=3</code> 下跨堆体积（512 MB – 8 GiB）的 32 层 MoE 预捕图实测表现。</strong></div>
+          <table>
+            <thead>
+              <tr>
+                <th>EP 规模 × 对称堆</th>
+                <th>对比方案</th>
+                <th class="ctr">物理回收</th>
+                <th class="num">Suspend (ms)</th>
+                <th class="num">本地 Resume (ms)</th>
+                <th class="num">跨机同步 (ms)</th>
+                <th class="num">总耗时 (ms)</th>
+                <th class="ctr">32 层预捕图 + Combine</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>EP=2 · 1,024 MB</td><td><code>DestroyRecreate</code> / <code>VMM_RKeySync</code></td><td class="ctr">100%</td><td class="num">2.352 / 1.660</td><td class="num">2.328 / 2.167</td><td class="num">0.059 / 0.034</td><td class="num">4.680 / 3.827</td><td class="ctr">需重捕图 / 需刷 RKey</td></tr>
+              <tr class="hi"><td>EP=2 · 1,024 MB</td><td class="c-pri"><code>VComm-SymmEP</code> (Ours)</td><td class="ctr c-good">100%</td><td class="num c-good">1.024</td><td class="num c-good">2.121</td><td class="num c-pri">0.000</td><td class="num c-good">3.145</td><td class="ctr c-good">6/6 PASS (0.0e+00)</td></tr>
+              <tr><td>EP=2 · 8,192 MB</td><td><code>DestroyRecreate</code> / <code>VMM_RKeySync</code></td><td class="ctr">100%</td><td class="num">7.107 / 8.315</td><td class="num">2.751 / 2.558</td><td class="num">1.018 / 0.025</td><td class="num">9.858 / 10.873</td><td class="ctr">需重捕图 / 需刷 RKey</td></tr>
+              <tr class="hi"><td>EP=2 · 8,192 MB</td><td class="c-pri"><code>VComm-SymmEP</code> (Ours)</td><td class="ctr c-good">100%</td><td class="num c-good">6.206</td><td class="num c-good">1.791</td><td class="num c-pri">0.000</td><td class="num c-good">7.997</td><td class="ctr c-good">6/6 PASS (0.0e+00)</td></tr>
+              <tr><td>EP=3 · 4,096 MB</td><td><code>DestroyRecreate</code> / <code>VMM_RKeySync</code></td><td class="ctr">100%</td><td class="num">3.870 / 3.720</td><td class="num">3.374 / 3.307</td><td class="num">0.065 / 0.274</td><td class="num">7.244 / 7.027</td><td class="ctr">需重捕图 / 需刷 RKey</td></tr>
+              <tr class="hi"><td>EP=3 · 4,096 MB</td><td class="c-pri"><code>VComm-SymmEP</code> (Ours)</td><td class="ctr c-good">100%</td><td class="num c-good">3.939</td><td class="num c-good">2.717</td><td class="num c-pri">0.000</td><td class="num c-good">6.656</td><td class="ctr c-good">6/6 PASS (0.0e+00)</td></tr>
+              <tr><td>EP=3 · 8,192 MB</td><td><code>DestroyRecreate</code> / <code>VMM_RKeySync</code></td><td class="ctr">100%</td><td class="num">6.379 / 8.467</td><td class="num">2.781 / 2.685</td><td class="num">0.066 / 0.134</td><td class="num">9.159 / 11.152</td><td class="ctr">需重捕图 / 需刷 RKey</td></tr>
+              <tr class="hi"><td>EP=3 · 8,192 MB</td><td class="c-pri"><code>VComm-SymmEP</code> (Ours)</td><td class="ctr c-good">100%</td><td class="num c-good">6.514</td><td class="num c-good">2.580</td><td class="num c-pri">0.000</td><td class="num c-good">9.094</td><td class="ctr c-good">6/6 PASS (0.0e+00)</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <p>
+          <strong>批量窗口、增量扩容与极限碎片压测。</strong> 在单机 32 层独立对称窗口（<code>32 × 64 MB = 2 GiB</code>）批量切换测试中，<code>VComm-SymmEP</code> 的 32 窗口批量 UMR 仅耗时 <strong><code>14.49 µs</code></strong>（平均 <code>0.45 µs/窗口</code>），总唤醒 <code>3.331 ms</code> 且 32 层预捕图直接重放 100% 精确通过；增量弹性扩容（<code>2048 → 2560 MB</code>）仅需注册 <code>+512 MB</code> 增量块（<code>0.056 ms</code>）并以 <code>1.87 µs</code> 3-SGE UMR 无缝拼接；即便将 <code>512 MB</code> 故意打碎至 <strong><code>256</code> 个散落的 <code>2 MiB</code> 物理碎块</strong>，仍可在 <code>20.5 ms</code>（UMR 仅 <code>11.20 µs</code>）内重绑为连续 <code>Invariant-RKey</code>，跨碎块边界单边写 0 误差通过。
+        </p>
+
+        <!-- Figure 5: Resume Latency Breakdown SVG -->
+        <figure class="span-all">
+          <svg viewBox="0 0 920 205" style="width:100%; height:auto;">
+            <!-- Left Chart: Bilateral Ablation -->
+            <text x="16" y="18" font-size="12" font-weight="bold" class="svg-txt">(a) 3N×8组双边热切换逐步消融耗时 (ms, 越低越好)</text>
+            <line x1="62" y1="162" x2="435" y2="162" class="svg-ln"/>
+            <line x1="62" y1="32" x2="62" y2="162" class="svg-ln"/>
+            <text x="56" y="38" font-size="9.5" text-anchor="end" class="svg-txt-m">1100</text>
+            <text x="56" y="100" font-size="9.5" text-anchor="end" class="svg-txt-m">550</text>
+            <text x="56" y="164" font-size="9.5" text-anchor="end" class="svg-txt-m">0</text>
+
+            <!-- Bar 1: Upstream 735.3 -->
+            <rect x="82" y="75" width="46" height="87" rx="2" class="svg-fill-gray"/>
+            <text x="105" y="69" font-size="10" text-anchor="middle" class="svg-mono svg-txt">735.3</text>
+            <text x="105" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">NCCL 2.32</text>
+            <text x="105" y="191" font-size="9" text-anchor="middle" class="svg-txt-bad">(仅卸13%)</text>
+
+            <!-- Bar 2: Pt3Only 1027.2 -->
+            <rect x="158" y="40" width="46" height="122" rx="2" class="svg-fill-bad"/>
+            <text x="181" y="34" font-size="10" text-anchor="middle" class="svg-mono svg-txt-bad">1027.2</text>
+            <text x="181" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">+仅点3 GDR</text>
+            <text x="181" y="191" font-size="9" text-anchor="middle" class="svg-txt-m">(全卸5.8G)</text>
+
+            <!-- Bar 3: ArenaDirect 360.4 -->
+            <rect x="234" y="119" width="46" height="43" rx="2" class="svg-fill-warn"/>
+            <text x="257" y="113" font-size="10" text-anchor="middle" class="svg-mono svg-txt-warn">360.4</text>
+            <text x="257" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">+Arena/直调</text>
+
+            <!-- Bar 4: Ant AMem 90.6 -->
+            <rect x="310" y="151" width="46" height="11" rx="2" class="svg-fill-purp"/>
+            <text x="333" y="145" font-size="10" text-anchor="middle" class="svg-mono svg-txt">90.6</text>
+            <text x="333" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">Ant AMem</text>
+            <text x="333" y="191" font-size="9" text-anchor="middle" class="svg-txt-bad">(仅卸13.8%)</text>
+
+            <!-- Bar 5: VComm Full 30.5 -->
+            <rect x="382" y="158" width="46" height="4" rx="1" class="svg-fill-good"/>
+            <text x="405" y="150" font-size="10.5" text-anchor="middle" class="svg-mono svg-txt-good">30.5</text>
+            <text x="405" y="178" font-size="10" text-anchor="middle" class="svg-txt-good">VComm全量</text>
+            <text x="405" y="191" font-size="9" text-anchor="middle" class="svg-txt-good">(快AMem 3×)</text>
+
+            <!-- Divider -->
+            <line x1="460" y1="14" x2="460" y2="194" class="svg-ln"/>
+
+            <!-- Right Chart: RL E2E Throughput -->
+            <text x="480" y="18" font-size="12" font-weight="bold" class="svg-txt">(b) 3 节点 MoE RL 端到端吞吐对比 (tok/s, 越高越好)</text>
+            <line x1="532" y1="162" x2="900" y2="162" class="svg-ln"/>
+            <line x1="532" y1="32" x2="532" y2="162" class="svg-ln"/>
+            <text x="526" y="38" font-size="9.5" text-anchor="end" class="svg-txt-m">60k</text>
+            <text x="526" y="100" font-size="9.5" text-anchor="end" class="svg-txt-m">30k</text>
+            <text x="526" y="164" font-size="9.5" text-anchor="end" class="svg-txt-m">0</text>
+
+            <!-- RL Bars (scale: 130px = 60000) -->
+            <rect x="548" y="105" width="46" height="57" rx="2" class="svg-fill-gray"/>
+            <text x="571" y="99" font-size="10" text-anchor="middle" class="svg-mono svg-txt">26.3k</text>
+            <text x="571" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">不卸载</text>
+
+            <rect x="618" y="110" width="46" height="52" rx="2" class="svg-fill-warn"/>
+            <text x="641" y="104" font-size="10" text-anchor="middle" class="svg-mono svg-txt-warn">24.0k</text>
+            <text x="641" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">Ant AMem</text>
+            <text x="641" y="191" font-size="9" text-anchor="middle" class="svg-txt-bad">0.91×</text>
+
+            <rect x="688" y="120" width="46" height="42" rx="2" class="svg-fill-bad"/>
+            <text x="711" y="114" font-size="10" text-anchor="middle" class="svg-mono svg-txt-bad">19.2k</text>
+            <text x="711" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">NCCL 2.32</text>
+            <text x="711" y="191" font-size="9" text-anchor="middle" class="svg-txt-bad">0.73×</text>
+
+            <rect x="758" y="137" width="46" height="25" rx="2" class="svg-fill-bad"/>
+            <text x="781" y="131" font-size="10" text-anchor="middle" class="svg-mono svg-txt-bad">11.5k</text>
+            <text x="781" y="178" font-size="10" text-anchor="middle" class="svg-txt-m">销毁重建</text>
+            <text x="781" y="191" font-size="9" text-anchor="middle" class="svg-txt-bad">0.44×</text>
+
+            <rect x="830" y="48" width="50" height="114" rx="2" class="svg-fill-good"/>
+            <text x="855" y="41" font-size="10.5" text-anchor="middle" class="svg-mono svg-txt-good">52.6k</text>
+            <text x="855" y="178" font-size="10" text-anchor="middle" class="svg-txt-good">VComm全栈</text>
+            <text x="855" y="191" font-size="9.5" text-anchor="middle" class="svg-txt-good">2.00×–4.56×</text>
+          </svg>
+          <figcaption><strong>图 5：核心量化结果汇总。</strong>(a) <code>VComm-NCCL</code> 在 3 节点 8 组上的逐步消融及反超 <code>Ant AMem</code> 的绝对耗时对比；(b) 3 节点 MoE RL 端到端五系统吞吐对比。</figcaption>
+        </figure>
+      </section>
+
+      <!-- Section 8 -->
+      <section id="sec-8">
+        <h2>8. 讨论与大规模集群扩展性分析（Discussion &amp; Scale-Out）</h2>
+        <p>
+          <strong>从 3 节点单卡测试床扩展至 64–1,024 卡多机多卡集群。</strong> 本文原型已在 3 节点真实 GPUDirect RDMA 集群上验证了全部硬件原语与端到端闭环；面向更大规模集群（例如 8 机 × 8 卡 H200/B200），我们分析两项关键扩展性质：
+        </p>
+        <ul>
+          <li><strong>机内 NVLink P2P 与跨机 RDMA 混合拓扑</strong>：在 8 卡/机节点中，TP 通信组主要使用机内 NVLink P2P IPC，而 PP/DP/EP/CP 跨机使用 RDMA。<code>VComm-NCCL</code> 在 <code>mapAndCreateSingleComm</code> 中自动将 <code>numExportedPeers &gt; 0</code> 的机内导出块排除出 <code>SuperSlab</code> 以保留原生 P2P IPC 语义，而将跨机 RDMA 与本地块全部合并，天然兼容混合拓扑；同时当多卡共享多张网卡（8× ConnectX-7 Rail-Optimized）时，各 GPU 独立执行本地 <code>SuperSlab + Umbrella MR</code>，扩展延迟近似呈 <strong><i>O</i>(1) 常数时间</strong>。</li>
+          <li><strong>非一致子组拓扑的并发屏障</strong>：在 3 节点同构测试床上，8 个通信组成员一致，因而 <code>SuspendBatch/ResumeBatch</code> 将跨机屏障坍缩为 1 次。在正交子群（TP/PP/DP/EP 各子组 Peer 集合不同）的大集群中，仅需将各正交子组的 <code>bootstrapBarrier</code> 派发至多线程并行执行，总同步延迟仍为单个网络 RTT（<code>~0.1 ms</code>）。</li>
+          <li><strong>硬件普适性</strong>：<code>VComm-NCCL</code> 仅依赖标准 CUDA VMM（Ampere/Hopper/Blackwell 全系支持）与 Linux <code>dma-buf</code>，可无缝运行于任意 RDMA 网卡（含 RoCE v2、InfiniBand 及 AWS EFA）；<code>VComm-SymmEP</code> 的 <code>Indirect MKey + UMR</code> 原语原生支持全部 ConnectX-6 DX / ConnectX-7 / ConnectX-8 / BlueField-3 网卡。</li>
+        </ul>
+      </section>
+
+      <!-- Section 9 -->
+      <section id="sec-9">
+        <h2>9. 相关工作（Related Work）</h2>
+        <p>
+          <strong>RL 训推一体与通用显存休眠。</strong> HybridFlow / veRL [3] 提出 3D-HybridEngine 实现高效权重重分片，但未处理底层通信库残留显存。vLLM <code>sleep/wake_up</code> [5]、SGLang <code>torch_memory_saver</code> [4] 与 GMLake [10] 利用 CUDA VMM 休眠权重与 KV Cache，但无法触及绕过 PyTorch 分配器且绑定网卡驱动页表的通信缓冲区。NVIDIA Dynamo Snapshot [9] 结合 CRIU 与 VMM 加速冷启动，但跨机 RDMA MR 在恢复后仍需销毁重建。
+        </p>
+        <p>
+          <strong>通信显存保活卸载与弹性通信。</strong> 蚂蚁 <code>ASystem AMem</code> [6] 率先提出基于 VMM + UDS 的 NCCL 休眠插件并在 Ring-1T 验证，但如本文 §2.2 与 §7.3 实测所示，其跳过跨机 <code>dma-buf</code> 网络缓冲且不支持单边对称堆。<code>FastEEP</code> [7] 面向 MoE 推理扩缩容采用父组派生与 NIXL 路由掩码，扩容仍需重走 RDMA 内存注册。<code>Foundry</code> [8] 与 <code>Rollplex</code> [11] 聚焦计算图模板物化与 VLM 空间共享，未解决单边 NVSHMEM 对称堆的免重注册原地保活。表 5 总结了 VComm 与现有 SOTA 工作的系统级差异。
+        </p>
+
+        <!-- Table 5: Related Work Matrix -->
+        <div class="table-wrap span-all">
+          <div class="table-cap"><strong>表 5：VComm 与学术界及工业界代表性方案的全景能力对比。</strong></div>
+          <table>
+            <thead>
+              <tr>
+                <th>系统方案</th>
+                <th class="ctr">双边跨机 RDMA 全卸</th>
+                <th class="ctr">单边对称堆原地保活</th>
+                <th class="ctr">单边免重同步 <code>RKey</code></th>
+                <th class="ctr">休眠硬件防写围栏</th>
+                <th class="ctr">零散控制面写放大消除</th>
+                <th class="ctr">主机侧 MR 坍缩 (<code>O(1)</code>)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>veRL [3] / slime [4]</td><td class="ctr c-warn">仅销毁重建</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-warn">销毁 QP</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td></tr>
+              <tr><td>Ant AMem [6]</td><td class="ctr c-bad">✗ (泄露 86.7%)</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗ (2MB 空洞)</td><td class="ctr c-bad">✗</td></tr>
+              <tr><td>Upstream NCCL 2.32</td><td class="ctr c-bad">✗ (泄露 86.8%)</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td></tr>
+              <tr><td>FastEEP [7] / Foundry [8]</td><td class="ctr c-warn">子组派生</td><td class="ctr c-warn">需重注册</td><td class="ctr c-bad">✗</td><td class="ctr c-warn">软件掩码</td><td class="ctr c-bad">✗</td><td class="ctr c-bad">✗</td></tr>
+              <tr class="hi"><td class="c-pri"><strong>VComm (Ours)</strong></td><td class="ctr c-good">✓ (99.97%)</td><td class="ctr c-good">✓ (100%)</td><td class="ctr c-good">✓ (UMR 2.8µs)</td><td class="ctr c-good">✓ (1.48µs)</td><td class="ctr c-good">✓ (压缩 1,826×)</td><td class="ctr c-good">✓ (SuperSlab+伞状MR)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section 10 -->
+      <section id="sec-10">
+        <h2>10. 结论（Conclusion）</h2>
+        <p>
+          本文针对训推一体 MoE 强化学习中的通信显存“最后一公里”难题，在三节点真机上实证揭示了局部卸载反而导致端到端吞吐倒退的<strong>局部卸载悬崖效应</strong>，并设计实现了 GPU–NIC 协同通信显存虚拟化系统 <strong>VComm</strong>。通过单边 <code>VComm-SymmEP</code> 的硬件 <code>Indirect MKey + UMR + Local_Inv</code> 围栏与双边 <code>VComm-NCCL</code> 的零拷贝 <code>SuperSlab + Umbrella DMA-BUF MR</code> 融合加速，VComm 在保持全部预捕获 CUDA Graph 与对称网络凭证零变更的前提下，实现了 <code>99.97%–100%</code> 的动态通信显存回收、<code>30.49 ms</code> 极速双边热切换（较仅回收 13.8% 的 <code>Ant AMem</code> 反超 <code>2.97×</code>）及 <code>2.00×–4.56×</code> 的端到端 MoE RL 集群吞吐提升，为下一代超高密度训推共卡集群奠定了坚实的底层通信虚拟化基石。
+        </p>
+
+        <h2>参考文献（References）</h2>
+        <ol class="refs">
+          <li>DeepSeek-AI. <em>DeepSeek-R1: Incentivizing Reasoning Capability in LLMs via Reinforcement Learning</em>. arXiv:2501.12948, 2025.</li>
+          <li>Z. Shao et al. <em>DeepSeekMath: Pushing the Limits of Mathematical Reasoning in Open Language Models (GRPO)</em>. arXiv:2402.03300, 2024.</li>
+          <li>G. Sheng et al. <em>HybridFlow: A Flexible and Efficient RLHF Framework (veRL)</em>. In Proc. EuroSys, 2025.</li>
+          <li>SGLang &amp; Zhipu AI. <em>torch_memory_saver &amp; slime: Colocated RL Post-Training Framework</em>. Open-Source Systems, 2025–2026.</li>
+          <li>W. Kwon et al. <em>Efficient Memory Management for Large Language Model Serving with PagedAttention (vLLM)</em>. In Proc. SOSP, 2023.</li>
+          <li>Ant Group (inclusionAI). <em>ASystem AMem: Zero-Overhead NCCL Memory Offloading for Trillion-Parameter RL Training</em>. GitHub, Nov. 2025.</li>
+          <li><em>FastEEP: Elastic Expert Parallelism Scaling for MoE Inference</em>. arXiv:2610.18451, Oct. 2026.</li>
+          <li><em>Foundry: Template-Based Fast CUDA Graph Materialization for Elastic LLM Systems</em>. arXiv:2604.06664, Apr. 2026.</li>
+          <li>NVIDIA Corporation. <em>NVIDIA Dynamo Snapshot: Fast Quiesce &amp; Resume for Distributed Inference</em>. Technical Report, May 2026.</li>
+          <li>C. Guo et al. <em>GMLake: Efficient and Transparent GPU Memory Defragmentation for Large-scale DNN Training with Virtual Memory Stitching</em>. In Proc. ASPLOS, 2024.</li>
+          <li><em>Rollplex: Cross-Stage GPU Spatial Sharing for Vision-Language Reinforcement Learning</em>. arXiv:2608.14498, Aug. 2026.</li>
+          <li>DeepSeek-AI. <em>DeepEP: An Efficient Expert-Parallel Communication Library for MoE Models</em>. GitHub, 2025.</li>
+        </ol>
+      </section>
+
+    </div><!-- /.paper-body -->
+  </article>
+
+  <script>
+    function setLayout(mode) {
+      const bSingle = document.getElementById('btnSingle');
+      const bTwo = document.getElementById('btnTwo');
+      if (mode === 'two') {
+        document.body.classList.add('two-col');
+        bTwo.classList.add('active');
+        bSingle.classList.remove('active');
+      } else {
+        document.body.classList.remove('two-col');
+        bSingle.classList.add('active');
+        bTwo.classList.remove('active');
+      }
+    }
+  </script>
+</body>
+</html>

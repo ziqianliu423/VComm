@@ -1,0 +1,8 @@
+suite,case_name,topology,metric_primary,suspend_or_offload_ms,resume_or_onload_ms,total_ms,reclaimed_mb,extra_metric,verify_status
+HeteroOrtho_GDR,HeteroParallelBarrier_worldNull,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.79,4.80,7.67,280.0,deadlock=NONE;graph_max_err=0,PASS
+HeteroOrtho_GDR,HeteroSingleGlobalBarrier_worldComm,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.68,4.54,7.22,280.0,deadlock=NONE;graph_max_err=0,PASS
+HeteroOrtho_HostStage,HeteroParallelBarrier_worldNull,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.20,2.51,4.71,80.0,deadlock=NONE;graph_max_err=0,PASS
+HeteroOrtho_HostStage,HeteroSingleGlobalBarrier_worldComm,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,1.87,1.77,3.58,80.0,deadlock=NONE;graph_max_err=0,PASS
+P2P_IPC_Parallel,POSIX_FD_UDS_64handles_256MB,1N_MultiProc_1vs8Threads,1.89x_Speedup,28.82,15.22,15.22,256.0,serial_ms=28.82;parallel_8t_ms=15.22,PASS
+P2P_IPC_Parallel,POSIX_FD_UDS_128handles_512MB,1N_MultiProc_1vs8Threads,1.93x_Speedup,59.81,30.97,30.97,512.0,serial_ms=59.81;parallel_8t_ms=30.97,PASS
+PyTorch_DeepEP_veRL,Colocated_Offload_Onload_E2E,3N_PyTorch2.8_3PGs_256MB_EP_CUDAGraph,10.44ms_Switch_0B_RKeySync,3.62,6.82,10.44,456.0,ep_fence_us=2.08-4.99;ep_umr_us=4.23-4.53;graph_recapture=0;max_err=0,PASS

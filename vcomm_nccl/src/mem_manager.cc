@@ -364,16 +364,79 @@ static bool commNeedsIntraNodeP2pExchange(struct ncclComm* comm) {
   return false;
 }
 
-static bool batchSharesUniformTopology(struct ncclComm** comms, int nComms) {
-  if (nComms <= 1) return true;
-  int r0 = comms[0]->rank;
-  int n0 = comms[0]->nRanks;
-  for (int k = 1; k < nComms; k++) {
-    if (comms[k]->rank != r0 || comms[k]->nRanks != n0 || comms[k]->bootstrap == nullptr) {
+// Strict physical peer-set equivalence check across two communicators.
+// Avoids false positives on orthogonal subgroups with equal size (e.g. TP=4 vs DP=4 on 64 GPUs).
+static bool commPeerSetEquals(struct ncclComm* a, struct ncclComm* b) {
+  if (a == b) return true;
+  if (a == nullptr || b == nullptr) return false;
+  if (a->nRanks != b->nRanks || a->rank != b->rank) return false;
+  if (!a->peerInfoValid || !b->peerInfoValid || a->peerInfo == nullptr || b->peerInfo == nullptr) {
+    return false;
+  }
+  for (int r = 0; r < a->nRanks; r++) {
+    if (a->peerInfo[r].hostHash != b->peerInfo[r].hostHash ||
+        a->peerInfo[r].pidHash != b->peerInfo[r].pidHash ||
+        a->peerInfo[r].cudaDev != b->peerInfo[r].cudaDev) {
       return false;
     }
   }
-  return comms[0]->bootstrap != nullptr;
+  return true;
+}
+
+// Deadlock-free O(1)-RTT batch barrier across arbitrary homogeneous OR heterogeneous orthogonal subgroups.
+// 1. If `worldComm != nullptr`, collapses all subgroups into 1 global world barrier.
+// 2. Otherwise deduplicates identical peer sets deterministically via min(commHash), then executes
+//    all distinct orthogonal subgroup barriers concurrently across threads (zero deadlock even if
+//    ranks pass `comms[]` in different orders!).
+static ncclResult_t ncclVCommBatchBarrier(struct ncclComm** comms, int nComms, struct ncclComm* worldComm, int tag) {
+  if (nComms <= 0) return ncclSuccess;
+
+  if (worldComm != nullptr && worldComm->bootstrap != nullptr) {
+    return bootstrapBarrier(worldComm->bootstrap, worldComm->rank, worldComm->nRanks, tag);
+  }
+
+  // Group communicators by exact physical peer-set equivalence and pick canonical min(commHash) per class
+  std::vector<struct ncclComm*> canonComms;
+  canonComms.reserve((size_t)nComms);
+  for (int k = 0; k < nComms; k++) {
+    struct ncclComm* c = comms[k];
+    if (c == nullptr || c->bootstrap == nullptr) continue;
+    int matched = -1;
+    for (size_t i = 0; i < canonComms.size(); i++) {
+      if (commPeerSetEquals(canonComms[i], c)) {
+        matched = (int)i;
+        break;
+      }
+    }
+    if (matched >= 0) {
+      if (c->commHash < canonComms[matched]->commHash) {
+        canonComms[matched] = c;
+      }
+    } else {
+      canonComms.push_back(c);
+    }
+  }
+
+  if (canonComms.empty()) return ncclSuccess;
+  if (canonComms.size() == 1) {
+    return bootstrapBarrier(canonComms[0]->bootstrap, canonComms[0]->rank, canonComms[0]->nRanks, tag);
+  }
+
+  // Execute all distinct orthogonal subgroup barriers concurrently -> deadlock-free + 1 RTT!
+  std::vector<ncclResult_t> results(canonComms.size(), ncclSuccess);
+  std::vector<std::thread> threads;
+  threads.reserve(canonComms.size());
+  for (size_t i = 0; i < canonComms.size(); i++) {
+    threads.emplace_back([&, i]() {
+      struct ncclComm* c = canonComms[i];
+      results[i] = bootstrapBarrier(c->bootstrap, c->rank, c->nRanks, tag);
+    });
+  }
+  for (auto& th : threads) th.join();
+  for (size_t i = 0; i < results.size(); i++) {
+    if (results[i] != ncclSuccess) return results[i];
+  }
+  return ncclSuccess;
 }
 
 } // namespace
@@ -871,7 +934,8 @@ static void unmapAndReleaseSingleComm(struct ncclComm* comm, int cudaDev) {
 /*
  * Batched internal implementation of Suspend across 1..K communicators on the same device.
  */
-static ncclResult_t ncclCommMemSuspendBatchOnDev(struct ncclComm** comms, int nComms) {
+static ncclResult_t ncclCommMemSuspendBatchOnDev(struct ncclComm** comms, int nComms,
+                                                 struct ncclComm* worldComm = nullptr) {
   if (nComms <= 0) return ncclSuccess;
   int cudaDev = comms[0]->cudaDev;
   ncclResult_t ret = ncclSuccess;
@@ -881,9 +945,9 @@ static ncclResult_t ncclCommMemSuspendBatchOnDev(struct ncclComm** comms, int nC
   CUDACHECK(cudaDeviceSynchronize());
   NCCLCHECK(ncclVCommDrainProxyProgress(comms, nComms));
 
-  // Coalesce N bootstrap barriers into 1 single cross-node barrier when uniform!
-  if (useFastBatch && batchSharesUniformTopology(comms, nComms)) {
-    NCCLCHECKGOTO(bootstrapBarrier(comms[0]->bootstrap, comms[0]->rank, comms[0]->nRanks, 0xBEEF), ret, fail);
+  // Coalesce N homogeneous or heterogeneous orthogonal subgroup barriers into 1 O(1)-RTT barrier
+  if (useFastBatch) {
+    NCCLCHECKGOTO(ncclVCommBatchBarrier(comms, nComms, worldComm, 0xBEEF), ret, fail);
   } else {
     for (int k = 0; k < nComms; k++) {
       if (comms[k]->bootstrap != nullptr) {
@@ -1356,10 +1420,208 @@ static ncclResult_t mapAndCreateSingleComm(struct ncclComm* comm, int cudaDev, C
   return ncclSuccess;
 }
 
+// Metadata + work item for multi-comm parallel intra-node P2P IPC (POSIX FD & FABRIC) re-import
+struct VCommP2pImportTask {
+  struct ncclComm* comm;
+  ncclDynMemEntry* entry;
+  ncclDynMemP2pHandleInfo info;
+};
+
+// Exchange P2P handle metadata for a single communicator and append matched import tasks
+static ncclResult_t ncclVCommCollectP2pImportTasks(struct ncclComm* comm, std::vector<VCommP2pImportTask>* outTasks) {
+  ncclMemManager* manager = comm->memManager;
+  ncclResult_t ret = ncclSuccess;
+
+  int localBroadcastCount = 0;
+  for (ncclDynMemEntry* e = manager->entries; e != nullptr; e = e->next) {
+    if (!e->isImportedFromPeer && e->desc.local.numExportedPeers > 0 && e->state == ncclDynMemStateActive) {
+      localBroadcastCount++;
+    }
+  }
+
+  std::vector<ncclDynMemP2pHandleInfo> allInfos;
+  if (comm->bootstrap != nullptr && comm->nRanks > 1) {
+    std::vector<int> allCounts(comm->nRanks, 0);
+    allCounts[comm->rank] = localBroadcastCount;
+    ret = bootstrapAllGather(comm->bootstrap, allCounts.data(), sizeof(int));
+    if (ret != ncclSuccess) return ret;
+
+    std::vector<int> offsets(comm->nRanks, 0);
+    int totalInfoCount = 0;
+    for (int r = 0; r < comm->nRanks; r++) {
+      offsets[r] = totalInfoCount;
+      totalInfoCount += allCounts[r];
+    }
+
+    if (totalInfoCount > 0) {
+      std::vector<ncclDynMemP2pHandleInfo> localInfos((size_t)std::max(localBroadcastCount, 1));
+      int idx = 0;
+      for (ncclDynMemEntry* e = manager->entries; e != nullptr && idx < localBroadcastCount; e = e->next) {
+        if (!e->isImportedFromPeer && e->desc.local.numExportedPeers > 0 && e->state == ncclDynMemStateActive) {
+          localInfos[idx].ptr = e->ptr;
+          localInfos[idx].ownerRank = comm->rank;
+          localInfos[idx].ownerDev = e->cudaDev;
+          localInfos[idx].size = e->size;
+          localInfos[idx].handleType = e->handleType;
+          if (e->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
+            if (e->desc.local.shareableHandleValid) {
+              memcpy(&localInfos[idx].fabricHandle, &e->desc.local.shareableHandle.fabricHandle,
+                     sizeof(CUmemFabricHandle));
+            }
+          } else {
+            memcpy(&localInfos[idx].handleData, &e->handle, sizeof(CUmemGenericAllocationHandle));
+          }
+          idx++;
+        }
+      }
+
+      allInfos.resize((size_t)totalInfoCount);
+      if (localBroadcastCount > 0) {
+        memcpy(allInfos.data() + offsets[comm->rank], localInfos.data(),
+               (size_t)localBroadcastCount * sizeof(ncclDynMemP2pHandleInfo));
+      }
+
+      for (int r = 0; r < comm->nRanks; r++) {
+        if (r != comm->rank && localBroadcastCount > 0) {
+          ret = bootstrapSend(comm->bootstrap, r, 0xFEED, localInfos.data(),
+                              (size_t)localBroadcastCount * sizeof(ncclDynMemP2pHandleInfo));
+          if (ret != ncclSuccess) return ret;
+        }
+      }
+      for (int r = 0; r < comm->nRanks; r++) {
+        if (r != comm->rank && allCounts[r] > 0) {
+          ret = bootstrapRecv(comm->bootstrap, r, 0xFEED, allInfos.data() + offsets[r],
+                              (size_t)allCounts[r] * sizeof(ncclDynMemP2pHandleInfo));
+          if (ret != ncclSuccess) return ret;
+        }
+      }
+    }
+  }
+
+  for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
+    if (!entry->isImportedFromPeer || entry->state != ncclDynMemStateReleased) continue;
+    for (size_t i = 0; i < allInfos.size(); i++) {
+      if (allInfos[i].ownerRank == entry->desc.imported.ownerRank &&
+          allInfos[i].ptr == entry->desc.imported.ownerPtr && allInfos[i].size == entry->size) {
+        if (allInfos[i].handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && comm->peerInfo &&
+            comm->peerInfoValid &&
+            comm->peerInfo[entry->desc.imported.ownerRank].hostHash != comm->peerInfo[comm->rank].hostHash) {
+          break;
+        }
+        VCommP2pImportTask t;
+        t.comm = comm;
+        t.entry = entry;
+        t.info = allInfos[i];
+        outTasks->push_back(t);
+        break;
+      }
+    }
+  }
+  return ncclSuccess;
+}
+
+// Multi-comm & multi-entry parallel intra-node NVLink P2P IPC (POSIX FD & FABRIC) re-import engine
+static ncclResult_t ncclCommMemResumeP2pBatchParallel(struct ncclComm** p2pComms, int nP2pComms, int cudaDev) {
+  if (nP2pComms <= 0) return ncclSuccess;
+
+  // Phase 1: Exchange handle metadata concurrently across all P2P-bearing communicators
+  std::vector<std::vector<VCommP2pImportTask>> perCommTasks((size_t)nP2pComms);
+  std::vector<ncclResult_t> metaErrs((size_t)nP2pComms, ncclSuccess);
+  if (nP2pComms == 1) {
+    metaErrs[0] = ncclVCommCollectP2pImportTasks(p2pComms[0], &perCommTasks[0]);
+  } else {
+    int nMetaWorkers = std::min(nP2pComms, 8);
+    std::vector<std::thread> workers;
+    workers.reserve(nMetaWorkers);
+    for (int w = 0; w < nMetaWorkers; w++) {
+      workers.emplace_back([&, w, nMetaWorkers]() {
+        for (int i = w; i < nP2pComms; i += nMetaWorkers) {
+          metaErrs[i] = ncclVCommCollectP2pImportTasks(p2pComms[i], &perCommTasks[i]);
+        }
+      });
+    }
+    for (auto& th : workers) th.join();
+  }
+  for (int i = 0; i < nP2pComms; i++) {
+    if (metaErrs[i] != ncclSuccess) return metaErrs[i];
+  }
+
+  // Flatten all matched import tasks across all intra-node P2P communicators
+  std::vector<VCommP2pImportTask> allTasks;
+  for (int i = 0; i < nP2pComms; i++) {
+    allTasks.insert(allTasks.end(), perCommTasks[i].begin(), perCommTasks[i].end());
+  }
+  if (allTasks.empty()) return ncclSuccess;
+
+  // Phase 2: Pre-initialize any lazy UDS gproxyConn entries serially so concurrent
+  // ncclProxyClientGetFdBlocking() calls (which each open a private stack ncclIpcSocket) are 100% lock-free!
+  for (size_t i = 0; i < allTasks.size(); i++) {
+    const VCommP2pImportTask& t = allTasks[i];
+    if (t.info.handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+      int ownerRank = t.entry->desc.imported.ownerRank;
+      if (t.comm->gproxyConn && !t.comm->gproxyConn[ownerRank].initialized) {
+        NCCLCHECK(ncclProxyConnect(t.comm, TRANSPORT_P2P, 1, ownerRank, &t.comm->gproxyConn[ownerRank]));
+      }
+    }
+  }
+
+  // Phase 3: Parallel UDS POSIX FD fetch / FABRIC import + cuMemImportFromShareableHandle + cuMemMap
+  auto runImportTask = [&](const VCommP2pImportTask& t) {
+    ncclDynMemEntry* entry = t.entry;
+    CUmemGenericAllocationHandle newHandle = 0;
+    CUresult curet = CUDA_ERROR_NOT_SUPPORTED;
+    if (t.info.handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+      ncclIpcFd fd = NCCL_INVALID_IPC_FD;
+      uint64_t handleDataCopy = t.info.handleData;
+      ncclResult_t fRes =
+        ncclProxyClientGetFdBlocking(t.comm, entry->desc.imported.ownerRank, &handleDataCopy, &fd);
+      if (fRes != ncclSuccess || fd < 0) return;
+      curet = CUPFN(cuMemImportFromShareableHandle(&newHandle, (void*)(uintptr_t)fd,
+                                                   CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+      ncclIpcFdClose(fd);
+    } else if (t.info.handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
+      CUmemFabricHandle fhCopy = t.info.fabricHandle;
+      curet = CUPFN(cuMemImportFromShareableHandle(&newHandle, &fhCopy, CU_MEM_HANDLE_TYPE_FABRIC));
+    } else {
+      return;
+    }
+
+    if (curet != CUDA_SUCCESS) return;
+    ncclResult_t mapRes = ncclCuMemMapAndSetAccess(entry->ptr, entry->size, newHandle, cudaDev);
+    if (mapRes != ncclSuccess) {
+      CUCHECKIGNORE(cuMemRelease(newHandle));
+      entry->handle = 0;
+      return;
+    }
+    entry->handle = newHandle;
+    entry->state = ncclDynMemStateActive;
+  };
+
+  int nImportWorkers = std::min<int>((int)allTasks.size(), 8);
+  if (nImportWorkers <= 1) {
+    (void)cudaSetDevice(cudaDev);
+    for (size_t i = 0; i < allTasks.size(); i++) runImportTask(allTasks[i]);
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(nImportWorkers);
+    for (int w = 0; w < nImportWorkers; w++) {
+      workers.emplace_back([&, w, nImportWorkers]() {
+        (void)cudaSetDevice(cudaDev);
+        for (size_t i = (size_t)w; i < allTasks.size(); i += (size_t)nImportWorkers) {
+          runImportTask(allTasks[i]);
+        }
+      });
+    }
+    for (auto& th : workers) th.join();
+  }
+  return ncclSuccess;
+}
+
 /*
  * Batched internal implementation of Resume across 1..K communicators on the same device.
  */
-static ncclResult_t ncclCommMemResumeBatchOnDev(struct ncclComm** comms, int nComms) {
+static ncclResult_t ncclCommMemResumeBatchOnDev(struct ncclComm** comms, int nComms,
+                                                struct ncclComm* worldComm = nullptr) {
   if (nComms <= 0) return ncclSuccess;
   int cudaDev = comms[0]->cudaDev;
   ncclResult_t ret = ncclSuccess;
@@ -1542,21 +1804,27 @@ static ncclResult_t ncclCommMemResumeBatchOnDev(struct ncclComm** comms, int nCo
   }
 
 step5_sync:
-  // Step 5: Coalesced Synchronization (1 single barrier instead of 24 when no intra-node P2P imports exist!)
+  // Step 5: Deadlock-free O(1)-RTT Batch Barrier + Parallel Multi-Comm Intra-Node P2P IPC Re-Import
   {
-    bool anyNeedsP2p = false;
+    std::vector<struct ncclComm*> p2pComms;
+    p2pComms.reserve((size_t)nComms);
     for (int k = 0; k < nComms; k++) {
       if (commNeedsIntraNodeP2pExchange(comms[k])) {
-        anyNeedsP2p = true;
-        break;
+        p2pComms.push_back(comms[k]);
       }
     }
 
-    if (useArena && !anyNeedsP2p && batchSharesUniformTopology(comms, nComms)) {
-      for (int k = 0; k < nComms; k++) comms[k]->memManager->released = 0;
-      if (comms[0]->bootstrap != nullptr) {
-        NCCLCHECKGOTO(bootstrapBarrier(comms[0]->bootstrap, comms[0]->rank, comms[0]->nRanks, 0xCAFE), ret, fail);
+    if (useArena) {
+      if (!p2pComms.empty()) {
+        // 1 coalesced pre-P2P barrier scoped strictly to P2P-bearing comms ensures all P2P peers
+        // finished Step 1 local VMM allocation without risking tag mismatch on non-P2P ranks.
+        NCCLCHECKGOTO(ncclVCommBatchBarrier(p2pComms.data(), (int)p2pComms.size(), nullptr, 0xBEEF), ret, fail);
+        // Parallel multi-comm metadata exchange + parallel POSIX FD / FABRIC handle import & cuMemMap
+        NCCLCHECKGOTO(ncclCommMemResumeP2pBatchParallel(p2pComms.data(), (int)p2pComms.size(), cudaDev), ret, fail);
       }
+      for (int k = 0; k < nComms; k++) comms[k]->memManager->released = 0;
+      // 1 coalesced post-resume barrier (worldComm single barrier OR concurrent heterogeneous barriers)
+      NCCLCHECKGOTO(ncclVCommBatchBarrier(comms, nComms, worldComm, 0xCAFE), ret, fail);
     } else {
       for (int k = 0; k < nComms; k++) {
         struct ncclComm* comm = comms[k];
@@ -1583,13 +1851,13 @@ fail:
 ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
   if (ncclParamMemManagerDisable()) return ncclInvalidUsage;
   if (comm == nullptr || comm->memManager == nullptr || comm->memManager->released) return ncclInvalidUsage;
-  return ncclCommMemSuspendBatchOnDev(&comm, 1);
+  return ncclCommMemSuspendBatchOnDev(&comm, 1, nullptr);
 }
 
 ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
   if (ncclParamMemManagerDisable()) return ncclInvalidUsage;
   if (comm == nullptr || comm->memManager == nullptr || !comm->memManager->released) return ncclInvalidUsage;
-  return ncclCommMemResumeBatchOnDev(&comm, 1);
+  return ncclCommMemResumeBatchOnDev(&comm, 1, nullptr);
 }
 
 /*
@@ -1732,19 +2000,28 @@ fail:
   goto exit;
 }
 
-NCCL_API(ncclResult_t, ncclCommSuspendBatch, ncclComm_t* comms, int nComms, int flags);
-ncclResult_t ncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags) {
+NCCL_API(ncclResult_t, ncclCommSuspendBatchWithWorld, ncclComm_t* comms, int nComms, ncclComm_t worldComm, int flags);
+ncclResult_t ncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm, int flags) {
   NCCL_NVTX3_FUNC_RANGE;
   if (nComms <= 0) return ncclSuccess;
   if (comms == nullptr) return ncclInvalidArgument;
   if (!(flags & NCCL_SUSPEND_MEM)) return ncclSuccess;
   if (ncclParamMemManagerDisable()) return ncclInvalidUsage;
 
+  if (worldComm != nullptr) {
+    NCCLCHECK(CommCheck(worldComm, "ncclCommSuspendBatchWithWorld", "worldComm"));
+    NCCLCHECK(ncclCommEnsureReady(worldComm));
+  }
+  std::vector<struct ncclComm*> uniqComms;
+  uniqComms.reserve((size_t)nComms);
   for (int k = 0; k < nComms; k++) {
-    NCCLCHECK(CommCheck(comms[k], "ncclCommSuspendBatch", "comms[k]"));
+    NCCLCHECK(CommCheck(comms[k], "ncclCommSuspendBatchWithWorld", "comms[k]"));
     NCCLCHECK(ncclCommEnsureReady(comms[k]));
     if (comms[k]->memManager == nullptr || comms[k]->memManager->released || comms[k]->memManager->refCount > 1) {
       return ncclInvalidUsage;
+    }
+    if (std::find(uniqComms.begin(), uniqComms.end(), (struct ncclComm*)comms[k]) == uniqComms.end()) {
+      uniqComms.push_back((struct ncclComm*)comms[k]);
     }
   }
 
@@ -1753,18 +2030,18 @@ ncclResult_t ncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags) {
   ncclResult_t ret = ncclSuccess;
 
   bool sameDev = true;
-  for (int k = 1; k < nComms; k++) {
-    if (comms[k]->cudaDev != comms[0]->cudaDev) {
+  for (size_t k = 1; k < uniqComms.size(); k++) {
+    if (uniqComms[k]->cudaDev != uniqComms[0]->cudaDev) {
       sameDev = false;
       break;
     }
   }
 
   if (sameDev) {
-    ret = ncclCommMemSuspendBatchOnDev((struct ncclComm**)comms, nComms);
+    ret = ncclCommMemSuspendBatchOnDev(uniqComms.data(), (int)uniqComms.size(), (struct ncclComm*)worldComm);
   } else {
-    for (int k = 0; k < nComms; k++) {
-      ret = ncclCommMemSuspend(comms[k]);
+    for (size_t k = 0; k < uniqComms.size(); k++) {
+      ret = ncclCommMemSuspend(uniqComms[k]);
       if (ret != ncclSuccess) break;
     }
   }
@@ -1773,18 +2050,27 @@ ncclResult_t ncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags) {
   return ret;
 }
 
-NCCL_API(ncclResult_t, ncclCommResumeBatch, ncclComm_t* comms, int nComms);
-ncclResult_t ncclCommResumeBatch(ncclComm_t* comms, int nComms) {
+NCCL_API(ncclResult_t, ncclCommResumeBatchWithWorld, ncclComm_t* comms, int nComms, ncclComm_t worldComm);
+ncclResult_t ncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm) {
   NCCL_NVTX3_FUNC_RANGE;
   if (nComms <= 0) return ncclSuccess;
   if (comms == nullptr) return ncclInvalidArgument;
   if (ncclParamMemManagerDisable()) return ncclInvalidUsage;
 
+  if (worldComm != nullptr) {
+    NCCLCHECK(CommCheck(worldComm, "ncclCommResumeBatchWithWorld", "worldComm"));
+    NCCLCHECK(ncclCommEnsureReady(worldComm));
+  }
+  std::vector<struct ncclComm*> uniqComms;
+  uniqComms.reserve((size_t)nComms);
   for (int k = 0; k < nComms; k++) {
-    NCCLCHECK(CommCheck(comms[k], "ncclCommResumeBatch", "comms[k]"));
+    NCCLCHECK(CommCheck(comms[k], "ncclCommResumeBatchWithWorld", "comms[k]"));
     NCCLCHECK(ncclCommEnsureReady(comms[k]));
     if (comms[k]->memManager == nullptr || !comms[k]->memManager->released || comms[k]->memManager->refCount > 1) {
       return ncclInvalidUsage;
+    }
+    if (std::find(uniqComms.begin(), uniqComms.end(), (struct ncclComm*)comms[k]) == uniqComms.end()) {
+      uniqComms.push_back((struct ncclComm*)comms[k]);
     }
   }
 
@@ -1793,24 +2079,34 @@ ncclResult_t ncclCommResumeBatch(ncclComm_t* comms, int nComms) {
   ncclResult_t ret = ncclSuccess;
 
   bool sameDev = true;
-  for (int k = 1; k < nComms; k++) {
-    if (comms[k]->cudaDev != comms[0]->cudaDev) {
+  for (size_t k = 1; k < uniqComms.size(); k++) {
+    if (uniqComms[k]->cudaDev != uniqComms[0]->cudaDev) {
       sameDev = false;
       break;
     }
   }
 
   if (sameDev) {
-    ret = ncclCommMemResumeBatchOnDev((struct ncclComm**)comms, nComms);
+    ret = ncclCommMemResumeBatchOnDev(uniqComms.data(), (int)uniqComms.size(), (struct ncclComm*)worldComm);
   } else {
-    for (int k = 0; k < nComms; k++) {
-      ret = ncclCommMemResume(comms[k]);
+    for (size_t k = 0; k < uniqComms.size(); k++) {
+      ret = ncclCommMemResume(uniqComms[k]);
       if (ret != ncclSuccess) break;
     }
   }
 
   CUDACHECK(cudaSetDevice(saveDev));
   return ret;
+}
+
+NCCL_API(ncclResult_t, ncclCommSuspendBatch, ncclComm_t* comms, int nComms, int flags);
+ncclResult_t ncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags) {
+  return ncclCommSuspendBatchWithWorld(comms, nComms, nullptr, flags);
+}
+
+NCCL_API(ncclResult_t, ncclCommResumeBatch, ncclComm_t* comms, int nComms);
+ncclResult_t ncclCommResumeBatch(ncclComm_t* comms, int nComms) {
+  return ncclCommResumeBatchWithWorld(comms, nComms, nullptr);
 }
 
 NCCL_API(ncclResult_t, ncclCommMemStats, ncclComm_t comm, ncclCommMemStat_t stat, uint64_t* value);

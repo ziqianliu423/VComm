@@ -1,0 +1,115 @@
+diff --git a/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp b/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp
+index 11111111111..22222222222 100644
+--- a/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp
++++ b/torch/csrc/distributed/c10d/ProcessGroupNCCL.hpp
+@@ -160,6 +160,21 @@ class TORCH_API ProcessGroupNCCL : public Backend {
+   // Suspend / resume dynamic NCCL communicator HBM across heterogeneous subgroups
+   // (TP / PP / DP / CP / EP) via VComm-NCCL SuperSlab + Umbrella DMA-BUF MR.
++  static void suspendBatch(
++      const std::vector<c10::intrusive_ptr<ProcessGroupNCCL>>& groups,
++      const c10::intrusive_ptr<ProcessGroupNCCL>& worldGroup = nullptr,
++      int flags = 1 /* NCCL_SUSPEND_MEM */);
++
++  static void resumeBatch(
++      const std::vector<c10::intrusive_ptr<ProcessGroupNCCL>>& groups,
++      const c10::intrusive_ptr<ProcessGroupNCCL>& worldGroup = nullptr);
++
++  // Collect all underlying ncclComm_t handles owned by this ProcessGroup on `device`.
++  void collectRawNcclComms(std::vector<ncclComm_t>& outComms) const;
++
+   const std::string getBackendName() const override {
+     return std::string(NCCL_BACKEND_NAME);
+   }
+diff --git a/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp b/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp
+index 33333333333..44444444444 100644
+--- a/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp
++++ b/torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp
+@@ -1800,6 +1800,56 @@ void ProcessGroupNCCL::shutdown(std::optional<std::string> reason) {
+   // ... existing shutdown logic ...
+ }
+ 
++void ProcessGroupNCCL::collectRawNcclComms(std::vector<ncclComm_t>& outComms) const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  for (const auto& entry : devNCCLCommMap_) {
++    if (entry.second != nullptr && entry.second->getNcclComm() != nullptr) {
++      outComms.push_back(entry.second->getNcclComm());
++    }
++  }
++}
++
++void ProcessGroupNCCL::suspendBatch(
++    const std::vector<c10::intrusive_ptr<ProcessGroupNCCL>>& groups,
++    const c10::intrusive_ptr<ProcessGroupNCCL>& worldGroup,
++    int flags) {
++  std::vector<ncclComm_t> comms;
++  comms.reserve(groups.size());
++  for (const auto& pg : groups) {
++    if (pg != nullptr) {
++      pg->collectRawNcclComms(comms);
++    }
++  }
++  if (comms.empty()) {
++    return;
++  }
++  ncclComm_t worldComm = nullptr;
++  if (worldGroup != nullptr) {
++    std::vector<ncclComm_t> wcs;
++    worldGroup->collectRawNcclComms(wcs);
++    if (!wcs.empty()) {
++      worldComm = wcs.front();
++    }
++  }
++  C10D_NCCL_CHECK(
++      ncclCommSuspendBatchWithWorld(comms.data(), static_cast<int>(comms.size()), worldComm, flags),
++      std::nullopt);
++}
++
++void ProcessGroupNCCL::resumeBatch(
++    const std::vector<c10::intrusive_ptr<ProcessGroupNCCL>>& groups,
++    const c10::intrusive_ptr<ProcessGroupNCCL>& worldGroup) {
++  std::vector<ncclComm_t> comms;
++  comms.reserve(groups.size());
++  for (const auto& pg : groups) {
++    if (pg != nullptr) {
++      pg->collectRawNcclComms(comms);
++    }
++  }
++  if (comms.empty()) {
++    return;
++  }
++  ncclComm_t worldComm = nullptr;
++  if (worldGroup != nullptr) {
++    std::vector<ncclComm_t> wcs;
++    worldGroup->collectRawNcclComms(wcs);
++    if (!wcs.empty()) {
++      worldComm = wcs.front();
++    }
++  }
++  C10D_NCCL_CHECK(
++      ncclCommResumeBatchWithWorld(comms.data(), static_cast<int>(comms.size()), worldComm),
++      std::nullopt);
++}
++
+ } // namespace c10d
+diff --git a/torch/csrc/distributed/c10d/init.cpp b/torch/csrc/distributed/c10d/init.cpp
+index 55555555555..66666666666 100644
+--- a/torch/csrc/distributed/c10d/init.cpp
++++ b/torch/csrc/distributed/c10d/init.cpp
+@@ -2640,6 +2640,18 @@ PyObject* c10d_init(PyObject* _unused, PyObject* _unused2) {
+           py::arg("timeout") = std::chrono::milliseconds(kProcessGroupDefaultTimeout),
+           py::call_guard<py::gil_scoped_release>())
++      .def_static(
++          "suspend_batch",
++          &::c10d::ProcessGroupNCCL::suspendBatch,
++          py::arg("groups"),
++          py::arg("world_group") = nullptr,
++          py::arg("flags") = 1 /* NCCL_SUSPEND_MEM */,
++          py::call_guard<py::gil_scoped_release>())
++      .def_static(
++          "resume_batch",
++          &::c10d::ProcessGroupNCCL::resumeBatch,
++          py::arg("groups"),
++          py::arg("world_group") = nullptr,
++          py::call_guard<py::gil_scoped_release>())
+       .def("_shutdown", &::c10d::ProcessGroupNCCL::shutdown, py::call_guard<py::gil_scoped_release>());
+ }

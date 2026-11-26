@@ -112,3 +112,30 @@ python3 scripts/run_colocated_rl_e2e.py \
   --ib-gid-index 3
 ```
 Outputs [`results/colocated_rl_e2e_results.csv`](../results/colocated_rl_e2e_results.csv), measuring live `cudaMemGetInfo` Paged KV Cache expansion (`7.06 → 18.84 GiB`), wave consolidation (`3 → 1` wave), bidirectional switching (`61.0 ms`), and end-to-end cluster throughput (`52,583.7 tok/s`).
+
+### Experiment 5: 64-GPU Scale-Out Verification (Heterogeneous Barriers, Parallel P2P IPC & PyTorch + DeepEP + veRL E2E)
+
+1. **Heterogeneous Orthogonal Subgroup Adversarial Deadlock & `WithWorld` Barrier Test (3 Nodes)**:
+   ```bash
+   # Launch rank 0, 1, 2 on node0, node1, node2 with NCCL_NET_GDR_LEVEL=SYS NCCL_CUMEM_ENABLE=1:
+   ./benchmarks/vcomm_hetero_ortho_bench --rank <R> --nranks 3 --master-ip 192.168.2.5 --port 29922 --iters 5
+   ```
+   Passes 5 heterogeneous communicators (`World`, `World_DP`, `World_EP`, `Pair_01`, `Pair_12`, `Pair_02`) in cyclically-inverted order per rank, verifying zero deadlock (`7.67 ms` parallel barriers / `7.22 ms` `worldComm` barrier), `100.00%` HBM reclamation, and `graph_max_err = 0`.
+
+2. **Intra-Node Parallel P2P IPC (`POSIX_FILE_DESCRIPTOR` UDS + `cuMemImport`) Microbenchmark**:
+   ```bash
+   ./benchmarks/vcomm_p2p_ipc_bench --handles 64 --buf-mb 4 --threads 8 --iters 5
+   ./benchmarks/vcomm_p2p_ipc_bench --handles 128 --buf-mb 4 --threads 8 --iters 5
+   ```
+   Verifies `1.89×–1.93×` multi-threaded speedup (`28.82 → 15.22 ms` / `59.81 → 30.97 ms`) with 100% cross-process GPU memory coherence.
+
+3. **Real 3-Node PyTorch + `VCommDeepEPBuffer` + `VCommColocatedManager` (`veRL` / `slime`) E2E Test**:
+   ```bash
+   # Launch rank 0, 1, 2 across node0, node1, node2:
+   LD_PRELOAD="python/vcomm/lib/libvcomm_pg_hook.so:vcomm_nccl/build/lib/libnccl.so.2.32.7" \
+   PYTHONPATH="python:$PYTHONPATH" \
+   NCCL_CUMEM_ENABLE=1 NCCL_NET_GDR_LEVEL=SYS NCCL_IB_GID_INDEX=3 \
+   python3 benchmarks/test_pytorch_vcomm_e2e.py \
+     --rank <R> --world-size 3 --master-addr 192.168.2.5 --ep-mb 256 --kv-mb 2048 --iters 3
+   ```
+   Verifies transparent tracking of heterogeneous `ProcessGroupNCCL` communicators, `3.62 ms` `offload_actor()` + `6.82 ms` `onload_actor()` (`10.44 ms` total), invariant ConnectX-7 `rkey` (`0 B` RKey AllGather), zero `torch.cuda.CUDAGraph` re-capture, and `max_err = 0.0`. Results are archived in [`results/scaleout_64gpu_readiness_results.csv`](../results/scaleout_64gpu_readiness_results.csv).

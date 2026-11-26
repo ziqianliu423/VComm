@@ -438,14 +438,29 @@ ncclResult_t pncclCommResume(ncclComm_t comm);
  * VComm Multi-Communicator Batched Suspend & Resume APIs
  *
  * Coalesces device synchronization, GPU gather-pack/scatter-unpack kernels,
- * persistent pinned host arena transfers, and RDMA MR unpin/re-bind across
- * multiple communicators on the same CUDA device (e.g. TP/PP/DP/EP/CP groups).
+ * persistent pinned host arena transfers, SuperSlab VMM + Umbrella DMA-BUF MR,
+ * and deadlock-free heterogeneous orthogonal subgroup barriers across multiple
+ * communicators on the same CUDA device (e.g. TP/PP/DP/EP/CP groups).
  */
 ncclResult_t  ncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags);
 ncclResult_t pncclCommSuspendBatch(ncclComm_t* comms, int nComms, int flags);
 
 ncclResult_t  ncclCommResumeBatch(ncclComm_t* comms, int nComms);
 ncclResult_t pncclCommResumeBatch(ncclComm_t* comms, int nComms);
+
+/*
+ * VComm Heterogeneous Orthogonal Multi-Communicator APIs with Optional World Barrier
+ *
+ * Passing a superset `worldComm` collapses all heterogeneous subgroup barriers into
+ * a single O(1)-RTT global barrier. When `worldComm == NULL`, all distinct peer-set
+ * subgroup barriers execute concurrently across threads (deadlock-free regardless of
+ * per-rank communicator ordering).
+ */
+ncclResult_t  ncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm, int flags);
+ncclResult_t pncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm, int flags);
+
+ncclResult_t  ncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm);
+ncclResult_t pncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm);
 
 /* Communicator memory statistics */
 typedef enum {

@@ -1,0 +1,312 @@
+"""PyTorch ProcessGroupNCCL hook backed by VComm-NCCL SuperSlab + Heterogeneous World Barrier."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+NCCL_SUSPEND_MEM = 1
+
+
+class _VCommTrackedCommInfo(ctypes.Structure):
+    _fields_ = [
+        ("handle", ctypes.c_uint64),
+        ("cuda_dev", ctypes.c_int32),
+        ("n_ranks", ctypes.c_int32),
+        ("rank", ctypes.c_int32),
+        ("suspended", ctypes.c_int32),
+        ("mem_total", ctypes.c_uint64),
+        ("mem_suspend", ctypes.c_uint64),
+        ("mem_persist", ctypes.c_uint64),
+    ]
+
+
+@dataclass
+class TrackedCommInfo:
+    handle: int
+    cuda_dev: int
+    n_ranks: int
+    rank: int
+    suspended: bool
+    mem_total: int
+    mem_suspend: int
+    mem_persist: int
+
+
+def _load_pg_hook_lib() -> ctypes.CDLL:
+    # Prefer symbols already preloaded via LD_PRELOAD so we share the exact C++ registry
+    proc_lib = ctypes.CDLL(None)
+    if hasattr(proc_lib, "vcomm_pg_suspend_all"):
+        lib = proc_lib
+    else:
+        candidates = []
+        env_path = os.environ.get("VCOMM_PG_HOOK_LIB")
+        if env_path:
+            candidates.append(Path(env_path))
+        pkg_dir = Path(__file__).resolve().parent
+        candidates.append(pkg_dir / "lib" / "libvcomm_pg_hook.so")
+        lib = None
+        for path in candidates:
+            if path.is_file():
+                lib = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                break
+        if lib is None:
+            raise RuntimeError(
+                "libvcomm_pg_hook.so not found. Build python/vcomm with `make -C python/vcomm` "
+                "and launch with LD_PRELOAD='/path/to/libvcomm_pg_hook.so:/path/to/libnccl.so.2.32.7'."
+            )
+
+    lib.vcomm_pg_register_comm.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.vcomm_pg_register_comm.restype = ctypes.c_int
+
+    lib.vcomm_pg_set_world_comm.argtypes = [ctypes.c_uint64]
+    lib.vcomm_pg_set_world_comm.restype = ctypes.c_int
+
+    lib.vcomm_pg_get_comm_count.argtypes = [ctypes.c_int]
+    lib.vcomm_pg_get_comm_count.restype = ctypes.c_int
+
+    lib.vcomm_pg_list_comms.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(_VCommTrackedCommInfo),
+        ctypes.c_int,
+    ]
+    lib.vcomm_pg_list_comms.restype = ctypes.c_int
+
+    lib.vcomm_pg_suspend_handles.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_int,
+    ]
+    lib.vcomm_pg_suspend_handles.restype = ctypes.c_int
+
+    lib.vcomm_pg_resume_handles.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int,
+        ctypes.c_uint64,
+    ]
+    lib.vcomm_pg_resume_handles.restype = ctypes.c_int
+
+    lib.vcomm_pg_suspend_all.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.vcomm_pg_suspend_all.restype = ctypes.c_int
+
+    lib.vcomm_pg_resume_all.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.vcomm_pg_resume_all.restype = ctypes.c_int
+
+    lib.vcomm_pg_get_stats.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.vcomm_pg_get_stats.restype = ctypes.c_int
+    return lib
+
+
+class VCommProcessGroupHook:
+    """High-level controller exposing VComm-NCCL suspend_batch / resume_batch to PyTorch."""
+
+    def __init__(self, device_id: Optional[int] = None) -> None:
+        self._lib = _load_pg_hook_lib()
+        self.device_id = -1 if device_id is None else int(device_id)
+
+    def _effective_device(self) -> int:
+        if self.device_id >= 0:
+            return self.device_id
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return int(torch.cuda.current_device())
+        except Exception:
+            pass
+        return -1
+
+    def comm_count(self) -> int:
+        return int(self._lib.vcomm_pg_get_comm_count(self._effective_device()))
+
+    def list_comms(self) -> List[TrackedCommInfo]:
+        dev = self._effective_device()
+        n = max(self._lib.vcomm_pg_get_comm_count(dev), 1)
+        buf = (_VCommTrackedCommInfo * n)()
+        written = int(self._lib.vcomm_pg_list_comms(dev, buf, n))
+        out: List[TrackedCommInfo] = []
+        for i in range(written):
+            c = buf[i]
+            out.append(
+                TrackedCommInfo(
+                    handle=int(c.handle),
+                    cuda_dev=int(c.cuda_dev),
+                    n_ranks=int(c.n_ranks),
+                    rank=int(c.rank),
+                    suspended=bool(c.suspended),
+                    mem_total=int(c.mem_total),
+                    mem_suspend=int(c.mem_suspend),
+                    mem_persist=int(c.mem_persist),
+                )
+            )
+        return out
+
+    def set_world_comm(self, handle: int) -> None:
+        self._lib.vcomm_pg_set_world_comm(ctypes.c_uint64(handle))
+
+    def get_mem_stats(self) -> Dict[str, Any]:
+        dev = self._effective_device()
+        tot = ctypes.c_uint64(0)
+        susp = ctypes.c_uint64(0)
+        pers = ctypes.c_uint64(0)
+        pay = ctypes.c_uint64(0)
+        arena = ctypes.c_uint64(0)
+        n_act = ctypes.c_int(0)
+        n_susp = ctypes.c_int(0)
+        self._lib.vcomm_pg_get_stats(
+            dev,
+            ctypes.byref(tot),
+            ctypes.byref(susp),
+            ctypes.byref(pers),
+            ctypes.byref(pay),
+            ctypes.byref(arena),
+            ctypes.byref(n_act),
+            ctypes.byref(n_susp),
+        )
+        return {
+            "total_bytes": int(tot.value),
+            "suspendable_bytes": int(susp.value),
+            "persist_bytes": int(pers.value),
+            "offload_payload_bytes": int(pay.value),
+            "host_arena_bytes": int(arena.value),
+            "active_comms": int(n_act.value),
+            "suspended_comms": int(n_susp.value),
+        }
+
+    def suspend_batch(
+        self,
+        groups: Optional[Sequence[Any]] = None,
+        world_group: Optional[Any] = None,
+        use_world_barrier: bool = True,
+        flags: int = NCCL_SUSPEND_MEM,
+    ) -> Dict[str, Any]:
+        """Suspend NCCL dynamic HBM across tracked ProcessGroups in one coalesced batch."""
+        t0 = time.perf_counter()
+
+        # If PyTorch was built with patches/pytorch_pg_nccl_vcomm.patch and explicit groups are passed, use it directly
+        if groups is not None:
+            try:
+                from torch.distributed import ProcessGroupNCCL  # type: ignore
+
+                native_fn = getattr(ProcessGroupNCCL, "suspend_batch", None)
+                if native_fn is not None and not isinstance(native_fn, _PatchedMethodMarker):
+                    native_fn(list(groups), world_group, flags)
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                    return {"elapsed_ms": dt_ms, "mode": "native_pybind", "stats": self.get_mem_stats()}
+            except Exception:
+                pass
+
+        dev = self._effective_device()
+        rc = int(self._lib.vcomm_pg_suspend_all(dev, 1 if use_world_barrier else 0, int(flags)))
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        if rc != 0:
+            raise RuntimeError(f"vcomm_pg_suspend_all failed with ncclResult_t={rc}")
+        return {
+            "elapsed_ms": dt_ms,
+            "mode": "world_barrier" if use_world_barrier else "parallel_subgroup_barrier",
+            "stats": self.get_mem_stats(),
+        }
+
+    def resume_batch(
+        self,
+        groups: Optional[Sequence[Any]] = None,
+        world_group: Optional[Any] = None,
+        use_world_barrier: bool = True,
+    ) -> Dict[str, Any]:
+        """Resume suspended NCCL ProcessGroups with SuperSlab VMM + Umbrella DMA-BUF MR."""
+        t0 = time.perf_counter()
+
+        if groups is not None:
+            try:
+                from torch.distributed import ProcessGroupNCCL  # type: ignore
+
+                native_fn = getattr(ProcessGroupNCCL, "resume_batch", None)
+                if native_fn is not None and not isinstance(native_fn, _PatchedMethodMarker):
+                    native_fn(list(groups), world_group)
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                    return {"elapsed_ms": dt_ms, "mode": "native_pybind", "stats": self.get_mem_stats()}
+            except Exception:
+                pass
+
+        dev = self._effective_device()
+        rc = int(self._lib.vcomm_pg_resume_all(dev, 1 if use_world_barrier else 0))
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        if rc != 0:
+            raise RuntimeError(f"vcomm_pg_resume_all failed with ncclResult_t={rc}")
+        return {
+            "elapsed_ms": dt_ms,
+            "mode": "world_barrier" if use_world_barrier else "parallel_subgroup_barrier",
+            "stats": self.get_mem_stats(),
+        }
+
+
+class _PatchedMethodMarker:
+    def __init__(self, fn: Any) -> None:
+        self._fn = fn
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._fn(*args, **kwargs)
+
+
+_DEFAULT_HOOK: Optional[VCommProcessGroupHook] = None
+
+
+def _get_default_hook() -> VCommProcessGroupHook:
+    global _DEFAULT_HOOK
+    if _DEFAULT_HOOK is None:
+        _DEFAULT_HOOK = VCommProcessGroupHook()
+    return _DEFAULT_HOOK
+
+
+def suspend_process_groups(
+    groups: Optional[Sequence[Any]] = None,
+    world_group: Optional[Any] = None,
+    use_world_barrier: bool = True,
+) -> Dict[str, Any]:
+    return _get_default_hook().suspend_batch(
+        groups=groups, world_group=world_group, use_world_barrier=use_world_barrier
+    )
+
+
+def resume_process_groups(
+    groups: Optional[Sequence[Any]] = None,
+    world_group: Optional[Any] = None,
+    use_world_barrier: bool = True,
+) -> Dict[str, Any]:
+    return _get_default_hook().resume_batch(
+        groups=groups, world_group=world_group, use_world_barrier=use_world_barrier
+    )
+
+
+def monkey_patch_torch_distributed() -> VCommProcessGroupHook:
+    """Bind `suspend_batch` / `resume_batch` directly onto `torch.distributed` and `ProcessGroupNCCL`."""
+    import torch.distributed as dist
+
+    hook = _get_default_hook()
+    dist.suspend_batch = _PatchedMethodMarker(hook.suspend_batch)  # type: ignore[attr-defined]
+    dist.resume_batch = _PatchedMethodMarker(hook.resume_batch)  # type: ignore[attr-defined]
+    pg_cls = getattr(dist, "ProcessGroupNCCL", None)
+    if pg_cls is not None:
+        try:
+            if not hasattr(pg_cls, "suspend_batch"):
+                setattr(pg_cls, "suspend_batch", staticmethod(_PatchedMethodMarker(hook.suspend_batch)))
+            if not hasattr(pg_cls, "resume_batch"):
+                setattr(pg_cls, "resume_batch", staticmethod(_PatchedMethodMarker(hook.resume_batch)))
+        except TypeError:
+            # C++ pybind11 extension types reject setattr unless compiled with patches/pytorch_pg_nccl_vcomm.patch
+            pass
+    return hook

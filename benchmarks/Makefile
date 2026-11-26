@@ -20,7 +20,9 @@ LIB_FLAGS := -L$(NCCL_HOME)/lib -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
 BINS := vcomm_invariant_rkey_bench \
         vcomm_symm_ep_bench \
         vcomm_nccl_e2e_bench \
-        vcomm_colocated_rl_e2e
+        vcomm_colocated_rl_e2e \
+        vcomm_hetero_ortho_bench \
+        vcomm_p2p_ipc_bench
 
 .PHONY: all clean
 
@@ -41,6 +43,14 @@ vcomm_nccl_e2e_bench: vcomm_nccl_e2e_bench.cpp
 vcomm_colocated_rl_e2e: vcomm_colocated_rl_e2e.cu
 	$(NVCC) $(NVCCFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
 		-lnccl -lcuda -lcudart -libverbs -lmlx5 -ldl -lpthread -o $@
+
+vcomm_hetero_ortho_bench: vcomm_hetero_ortho_bench.cpp
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
+		-lnccl -lcudart -ldl -lpthread -o $@
+
+vcomm_p2p_ipc_bench: vcomm_p2p_ipc_bench.cpp
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
+		-lcuda -lcudart -lpthread -o $@
 
 clean:
 	rm -f $(BINS)

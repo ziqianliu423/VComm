@@ -1,0 +1,28 @@
+# Builds VComm Python runtime shared libraries:
+#   - lib/libvcomm_pg_hook.so   (LD_PRELOAD PyTorch ProcessGroupNCCL interceptor)
+#   - lib/libvcomm_symm_ep.so   (ConnectX-7 mlx5dv Indirect MKey + CUDA VMM DeepEP backend)
+
+CUDA_HOME ?= /usr/local/cuda
+NCCL_HOME ?= ../../vcomm_nccl/build
+CXX       ?= g++
+
+CXXFLAGS  := -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function
+INC_FLAGS := -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
+LIB_FLAGS := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
+
+LIBS := lib/libvcomm_pg_hook.so lib/libvcomm_symm_ep.so
+
+.PHONY: all clean
+
+all: $(LIBS)
+
+lib/libvcomm_pg_hook.so: csrc/vcomm_pg_hook.cpp
+	@mkdir -p lib
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -lcudart -ldl -lpthread -o $@
+
+lib/libvcomm_symm_ep.so: csrc/vcomm_symm_ep_lib.cpp
+	@mkdir -p lib
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -lcuda -lcudart -libverbs -lmlx5 -lpthread -o $@
+
+clean:
+	rm -rf lib

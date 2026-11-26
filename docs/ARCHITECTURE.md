@@ -62,3 +62,27 @@ Implemented in [`vcomm_nccl/`](../vcomm_nccl/) (clean patch in [`patches/vcomm_n
 - Tracks true `requestedSize` (`payloadSize`) prior to 2 MiB VMM alignment (`436.88 KB` total across 8 communicators vs `768 MB` padded), packing/unpacking all small `ncclMemOffload` blocks into a persistent per-device `cudaHostAllocMapped` arena (`VCommDeviceStagingPool`) in a **single GPU kernel launch (`ncclLaunchMemPack` / `ncclLaunchMemUnpack`)**.
 - Enqueues `cudaMemsetAsync(superSlab, 0)` strictly before `ncclLaunchMemUnpack` on `pool.packStream` so GPU flag scrubbing + metadata restoration **overlap concurrently** with CPU Umbrella MR registration.
 - Bypasses loopback proxy TCP sockets via direct in-process `pconn->tcomm->proxySuspendMr / proxyResumeMr` dispatch (`sameProcess == 1`), and coalesces `32` per-communicator TCP bootstrap barriers into **1 Suspend barrier + 1 Resume barrier** in `ncclCommSuspendBatch` / `ncclCommResumeBatch`.
+
+---
+
+## 4. 64-GPU (8 GPU/Node) Scale-Out Architecture & Production Framework Hooks
+
+### 4.1 Deadlock-Free Heterogeneous Orthogonal Subgroup Barriers (`WithWorld` + Concurrent Threads)
+- **Files**: [`vcomm_nccl/src/nccl.h.in`](../vcomm_nccl/src/nccl.h.in), [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc) (`commPeerSetEquals`, `ncclVCommBatchBarrier`, `ncclCommSuspendBatchWithWorld`, `ncclCommResumeBatchWithWorld`)
+- On multi-node hybrid-parallel clusters (`TP/PP/DP/CP/EP`), subgroups differ in membership and may be passed in conflicting orders across ranks.
+- `commPeerSetEquals()` performs exact physical membership equivalence checks across `(nRanks, rank, hostHash, pidHash, cudaDev)` for every peer (eliminating false matches between equal-size orthogonal groups such as `TP=4` and `DP=4`).
+- When a superset `worldComm` is supplied via `ncclCommSuspendBatchWithWorld` / `ncclCommResumeBatchWithWorld`, all heterogeneous subgroups collapse into **1 global `O(1)`-RTT barrier**. When `worldComm == NULL`, identical peer-set equivalence classes are deterministically deduplicated via `argmin(commHash)` and all distinct orthogonal barriers run **concurrently on worker threads**, preventing Dining-Philosophers cyclic deadlocks regardless of per-rank communicator ordering.
+
+### 4.2 Multi-Comm & Multi-Entry Parallel Intra-Node NVLink P2P IPC Re-Import
+- **Files**: [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc) (`ncclVCommCollectP2pImportTasks`, `ncclCommMemResumeP2pBatchParallel`)
+- On 8-GPU nodes (NVLink / NVSwitch / MNNVL), TP groups export intra-node peer buffers via `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` (UDS `SCM_RIGHTS`) or `CU_MEM_HANDLE_TYPE_FABRIC`.
+- Rather than serially exchanging and importing handles one communicator and one buffer at a time, VComm:
+  1. Executes a single P2P-scoped pre-barrier (`0xBEEF`) strictly over P2P-bearing communicators (preventing cross-group tag mismatches on non-P2P ranks);
+  2. Exchanges P2P metadata concurrently across all P2P communicators;
+  3. Serially pre-initializes lazy `comm->gproxyConn[ownerRank]` connections so concurrent `ncclProxyClientGetFdBlocking()` calls (each using a private stack `ncclIpcSocket`) are 100% lock-free;
+  4. Runs `std::thread` workers (`min(numTasks, 8)`) concurrently across all `(comm, peer_entry)` pairs to perform UDS FD retrieval / FABRIC import, `cuMemImportFromShareableHandle`, and `ncclCuMemMapAndSetAccess`.
+
+### 4.3 PyTorch `ProcessGroupNCCL`, DeepEP & `veRL` / `slime` Production Integration
+- **Zero-Recompile PyTorch Interceptor**: [`python/vcomm/csrc/vcomm_pg_hook.cpp`](../python/vcomm/csrc/vcomm_pg_hook.cpp) (`libvcomm_pg_hook.so`) interposes `ncclCommInitRank*`, `ncclCommSplit`, `ncclCommShrink`, `ncclCommGrow`, and `ncclCommDestroy` via `LD_PRELOAD`, exposing `VCommProcessGroupHook.suspend_batch()` / `resume_batch()` (`dist.suspend_batch` / `dist.resume_batch`) directly on stock PyTorch wheels. For source builds, [`patches/pytorch_pg_nccl_vcomm.patch`](../patches/pytorch_pg_nccl_vcomm.patch) provides the native pybind11 bindings on `c10d::ProcessGroupNCCL`.
+- **DeepEP Symmetric Heap Adapter**: [`python/vcomm/csrc/vcomm_symm_ep_lib.cpp`](../python/vcomm/csrc/vcomm_symm_ep_lib.cpp) (`libvcomm_symm_ep.so`) + [`python/vcomm/deepep_hook.py`](../python/vcomm/deepep_hook.py) (`VCommDeepEPBuffer`) wraps ConnectX-7 `mlx5dv` `Indirect MKey + Local_Inv + UMR + CUDA VMM` and exposes zero-copy PyTorch CUDA tensors over invariant `symBase` via `__cuda_array_interface__`.
+- **Colocated RL Lifecycle**: [`python/vcomm/rl_lifecycle.py`](../python/vcomm/rl_lifecycle.py) (`VCommColocatedManager`, `VerlActorHookMixin`, `SlimeEngineHookMixin`) orchestrates atomic `offload_actor()` and `onload_actor()` transitions across both NCCL ProcessGroups and DeepEP Buffers.

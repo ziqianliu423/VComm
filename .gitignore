@@ -6,6 +6,9 @@ benchmarks/vcomm_invariant_rkey_bench
 benchmarks/vcomm_symm_ep_bench
 benchmarks/vcomm_nccl_e2e_bench
 benchmarks/vcomm_colocated_rl_e2e
+benchmarks/vcomm_hetero_ortho_bench
+benchmarks/vcomm_p2p_ipc_bench
+python/vcomm/lib/
 *.o
 *.a
 *.so

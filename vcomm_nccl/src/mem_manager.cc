@@ -1141,10 +1141,11 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
   case ncclStatGpuMemTotal:
     *value = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed) +
              COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
-             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes;
+             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes +
+             vs.total_ctrl_compacted_bytes;
     return ncclSuccess;
   case ncclStatGpuMemPersist:
-    *value = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed);
+    *value = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed) + vs.total_ctrl_compacted_bytes;
     return ncclSuccess;
   case ncclStatGpuMemSuspend:
     *value = COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
@@ -1154,7 +1155,7 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
     *value = manager->released ? 1 : 0;
     return ncclSuccess;
   case ncclStatOffloadPayload:
-    *value = vs.total_live_payload;
+    *value = vs.total_live_payload + vs.total_ctrl_compacted_payload;
     return ncclSuccess;
   case ncclStatHostArenaPoolBytes:
     *value = vs.host_arena_bytes;

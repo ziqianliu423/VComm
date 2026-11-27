@@ -10,12 +10,13 @@
  *      + `VCOMM_MR_MODE_INVARIANT_MKEY` + 1.48 us hardware sleep fence +
  *      2.83 us UMR KLM rebind + pre-captured 32-layer MoE CUDA Graph!)
  *
- * Cleanly isolates Layer-1 Mechanism vs Layer-2 Opt1/Opt2/Opt3/Opt4:
- *   - Config 0: VCommPool-Base       (Mechanism ONLY: Opt1=0, Opt2=0, Opt3=0, Opt4=0)
- *   - Config 1: +Opt1                (Live payload trimming + Host Arena + uint4 kernel)
- *   - Config 2: +Opt1+Opt2           (+ SuperSlab VMM coalescing)
- *   - Config 3: +Opt1+Opt2+Opt3      (+ Umbrella DMA-BUF MR + GPU/CPU stream overlap)
- *   - Config 4: VCommPool-Full       (+ Opt4 multi-thread parallel batch)
+ * Cleanly isolates Layer-1 Mechanism vs Layer-2 Opt1a/Opt1b/Opt2/Opt3/Opt4:
+ *   - Config 0:  VCommPool-Base       (Mechanism ONLY: Opt1a=0, Opt1b=0, Opt2=0, Opt3=0, Opt4=0)
+ *   - Config 1a: +Opt1a_PayloadArena  (Live payload trimming + Host Arena + uint4 kernel)
+ *   - Config 1b: +Opt1b_CtrlCompact   (+ 2 MiB persistent Control-Plane Compaction Pool: 0 B PCIe + active HBM saved!)
+ *   - Config 2:  +Opt2_SuperSlabVMM   (+ SuperSlab VMM coalescing)
+ *   - Config 3:  +Opt3_UmbrellaOvlp   (+ Umbrella DMA-BUF MR + GPU/CPU stream overlap)
+ *   - Config 4:  VCommPool-Full       (+ Opt4 multi-thread parallel batch)
  *
  * Can run single-node (local ConnectX-7 loopback verification of HBM/VA/MR/
  * CUDA Graph/Ablation!) OR 2-node cross-node RDMA verification!
@@ -78,11 +79,129 @@ __global__ void verifyStatefulAndGraphKernel(const uint32_t* ctrlBuf, float* sym
 
 struct AblationCase {
   const char* name;
-  int opt1_arena;
+  int opt1a_arena;
+  int opt1b_ctrl_compact;
   int opt2_superslab;
   int opt3_umbrella;
   int opt4_batch;
 };
+
+static void runCtrlCompactionSelfTests(cudaStream_t stream) {
+  printf("\n============================================================================================================================\n");
+  printf(" [Opt 1b Self-Tests] 2 MiB Persistent Control-Plane Compaction + >256KB Hybrid Fallback + Churn Reuse + Zero-Leak\n");
+  printf("============================================================================================================================\n");
+  CHECK_CUDA(cudaDeviceSynchronize());
+  size_t hbm0 = usedHbmBytes();
+
+  vcommPoolConfig_t cfg;
+  vcommPoolDefaultConfig(&cfg, 0);
+  cfg.enable_offload = 1;
+  cfg.enable_opt_payload_arena = 1;
+  cfg.enable_opt_ctrl_compaction = 1;
+  cfg.enable_opt_superslab_vmm = 1;
+  cfg.enable_opt_umbrella_mr = 1;
+  cfg.enable_opt_parallel_batch = 1;
+
+  vcommPool_t p1 = nullptr, p2 = nullptr;
+  CHECK_VCOMM(vcommPoolCreate(&cfg, &p1));
+  CHECK_VCOMM(vcommPoolCreate(&cfg, &p2));
+
+  // Test 1: 64 small STATEFUL allocs across 2 pools pack into ONE 2 MiB slab (instead of 128 MiB!)
+  std::vector<void*> p1_small, p2_small;
+  for (int i = 0; i < 32; i++) {
+    void* ptr = nullptr;
+    size_t aligned = 0;
+    CHECK_VCOMM(vcommPoolAlloc(p1, 4096 + (size_t)i * 256, VCOMM_ALLOC_STATEFUL, &ptr, &aligned, nullptr));
+    p1_small.push_back(ptr);
+    uint32_t pat = 0xCAFE0000u + (uint32_t)i;
+    CHECK_CUDA(cudaMemcpy(ptr, &pat, sizeof(pat), cudaMemcpyHostToDevice));
+  }
+  for (int i = 0; i < 32; i++) {
+    void* ptr = nullptr;
+    CHECK_VCOMM(vcommPoolAlloc(p2, 4096 + (size_t)i * 256, VCOMM_ALLOC_STATEFUL, &ptr, nullptr, nullptr));
+    p2_small.push_back(ptr);
+    uint32_t pat = 0xBEEF0000u + (uint32_t)i;
+    CHECK_CUDA(cudaMemcpy(ptr, &pat, sizeof(pat), cudaMemcpyHostToDevice));
+  }
+
+  vcommPoolStats_t s1 = {}, s2 = {};
+  CHECK_VCOMM(vcommPoolGetStats(p1, &s1));
+  CHECK_VCOMM(vcommPoolGetStats(p2, &s2));
+  if (s1.ctrl_pool_slab_bytes != (2ULL << 20) || s1.num_ctrl_compacted_allocs != 32 || s1.num_allocs != 0) {
+    fprintf(stderr, "FAIL Test 1: slab=%zu compact_allocs=%d dyn_allocs=%d\n",
+            s1.ctrl_pool_slab_bytes, s1.num_ctrl_compacted_allocs, s1.num_allocs);
+    exit(1);
+  }
+  // Suspend & Resume with 0 dynamic stateful allocs -> MUST use 0 B Host Arena!
+  vcommPool_t pair[2] = {p1, p2};
+  CHECK_VCOMM(vcommPoolSuspendBatch(pair, 2));
+  CHECK_VCOMM(vcommPoolGetStats(p1, &s1));
+  if (s1.host_arena_bytes != 0) {
+    fprintf(stderr, "FAIL Test 1: expected 0 B Host Arena when all STATEFUL compacted, got %zu\n", s1.host_arena_bytes);
+    exit(1);
+  }
+  CHECK_VCOMM(vcommPoolResumeBatch(pair, 2));
+  for (int i = 0; i < 32; i++) {
+    uint32_t v1 = 0, v2 = 0;
+    CHECK_CUDA(cudaMemcpy(&v1, p1_small[i], sizeof(v1), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&v2, p2_small[i], sizeof(v2), cudaMemcpyDeviceToHost));
+    if (v1 != 0xCAFE0000u + (uint32_t)i || v2 != 0xBEEF0000u + (uint32_t)i) {
+      fprintf(stderr, "FAIL Test 1 data mismatch at %d: v1=0x%x v2=0x%x\n", i, v1, v2);
+      exit(1);
+    }
+  }
+  printf("  [PASS] Test 1 (Shared 2 MiB Compaction): 64 structs (2 pools) -> 1x 2.0 MiB slab (vs 128 MiB), 0 B Host Arena, 0 B PCIe\n");
+
+  // Test 2: Free-list churn reuse (allocate & free 200x 64KB = 12.8 MB while keeping p1_small[0] live -> MUST stay 2 MiB!)
+  for (int r = 0; r < 200; r++) {
+    void* tmp = nullptr;
+    CHECK_VCOMM(vcommPoolAlloc(p2, 65536, VCOMM_ALLOC_STATEFUL, &tmp, nullptr, nullptr));
+    CHECK_VCOMM(vcommPoolTryFree(tmp));
+  }
+  CHECK_VCOMM(vcommPoolGetStats(p2, &s2));
+  if (s2.ctrl_pool_slab_bytes != (2ULL << 20)) {
+    fprintf(stderr, "FAIL Test 2: churn leaked beyond 2 MiB slab -> %zu\n", s2.ctrl_pool_slab_bytes);
+    exit(1);
+  }
+  printf("  [PASS] Test 2 (Free-Range Reuse Churn): 200x 64 KB alloc/free stayed strictly within 2.0 MiB slab\n");
+
+  // Test 3: Hybrid coexistence (>256 KB STATEFUL falls through to Opt 1a Host Arena while <=256 KB stays in Opt 1b!)
+  void* large_stateful = nullptr;
+  CHECK_VCOMM(vcommPoolAlloc(p1, 512 * 1024, VCOMM_ALLOC_STATEFUL, &large_stateful, nullptr, nullptr));
+  std::vector<uint32_t> h_large(1024);
+  for (int i = 0; i < 1024; i++) h_large[i] = 0x12340000u + (uint32_t)i;
+  CHECK_CUDA(cudaMemcpy(large_stateful, h_large.data(), h_large.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  CHECK_VCOMM(vcommPoolSuspendBatch(pair, 2));
+  CHECK_VCOMM(vcommPoolResumeBatch(pair, 2));
+  std::vector<uint32_t> h_check(1024, 0);
+  CHECK_CUDA(cudaMemcpy(h_check.data(), large_stateful, h_check.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+  for (int i = 0; i < 1024; i++) {
+    if (h_check[i] != h_large[i]) {
+      fprintf(stderr, "FAIL Test 3: >256KB STATEFUL fallback mismatch at %d\n", i);
+      exit(1);
+    }
+  }
+  printf("  [PASS] Test 3 (Hybrid Opt1b+Opt1a): <=256 KB compacted (0B PCIe) + 512 KB STATEFUL offloaded via Opt1a Arena\n");
+
+  // Test 4: Zero-leak teardown (destroy pools without manually freeing p1_small/p2_small -> 2 MiB slab MUST unmap!)
+  CHECK_VCOMM(vcommPoolDestroy(p1));
+  CHECK_VCOMM(vcommPoolDestroy(p2));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  size_t hbm1 = usedHbmBytes();
+  double delta_mb = (hbm1 > hbm0) ? ((double)(hbm1 - hbm0) / 1048576.0) : 0.0;
+  // Probe slab bytes via a fresh empty pool
+  vcommPool_t probe = nullptr;
+  CHECK_VCOMM(vcommPoolCreate(&cfg, &probe));
+  vcommPoolStats_t sp = {};
+  CHECK_VCOMM(vcommPoolGetStats(probe, &sp));
+  CHECK_VCOMM(vcommPoolDestroy(probe));
+  if (sp.ctrl_pool_slab_bytes != 0) {
+    fprintf(stderr, "FAIL Test 4: ctrl_pool_slab_bytes leaked %zu bytes after destroy!\n", sp.ctrl_pool_slab_bytes);
+    exit(1);
+  }
+  printf("  [PASS] Test 4 (Zero-Leak Ref-Counted Teardown): ctrl_pool_slab_bytes=0 B, HBM delta=%.2f MB\n", delta_mb);
+}
 
 int main(int argc, char** argv) {
   int n_bilateral_pools = 8;
@@ -122,21 +241,24 @@ int main(int argc, char** argv) {
   uint32_t* d_err = nullptr;
   CHECK_CUDA(cudaMalloc(&d_err, sizeof(uint32_t)));
 
+  runCtrlCompactionSelfTests(stream);
+
   AblationCase cases[] = {
-      {"0_Base_MechanismOnly (0,0,0,0)", 0, 0, 0, 0},
-      {"1_+Opt1_PayloadArena (1,0,0,0)", 1, 0, 0, 0},
-      {"2_+Opt2_SuperSlabVMM (1,1,0,0)", 1, 1, 0, 0},
-      {"3_+Opt3_UmbrellaOvlp (1,1,1,0)", 1, 1, 1, 0},
-      {"4_Full_ParallelBatch (1,1,1,1)", 1, 1, 1, 1},
+      {"0_Base_MechanismOnly  (0,0,0,0,0)", 0, 0, 0, 0, 0},
+      {"1a_+Opt1a_PayloadArena(1,0,0,0,0)", 1, 0, 0, 0, 0},
+      {"1b_+Opt1b_CtrlCompact (1,1,0,0,0)", 1, 1, 0, 0, 0},
+      {"2_+Opt2_SuperSlabVMM  (1,1,1,0,0)", 1, 1, 1, 0, 0},
+      {"3_+Opt3_UmbrellaOvlp  (1,1,1,1,0)", 1, 1, 1, 1, 0},
+      {"4_Full_ParallelBatch  (1,1,1,1,1)", 1, 1, 1, 1, 1},
   };
 
-  printf("\n============================================================================================================================\n");
+  printf("\n=========================================================================================================================================\n");
   printf(" [Unified libvcomm_pool Isolation Benchmark] %d Bilateral Pools (%d Ch) + 1 SymmEP Pool (%zu MB) = ONE Memory Pool\n",
          n_bilateral_pools, channels_per_pool, symm_heap_mb);
-  printf("============================================================================================================================\n");
-  printf("%-32s | %-9s | %-9s | %-9s | %-9s | %-9s | %-9s | %-8s | %-12s\n",
-         "Configuration", "ReclaimMB", "Reclaim%", "Susp(ms)", "Res(ms)", "Total(ms)", "MR_Res_ms", "LeafMRs", "Contracts");
-  printf("----------------------------------------------------------------------------------------------------------------------------\n");
+  printf("=========================================================================================================================================\n");
+  printf("%-34s | %-9s | %-9s | %-9s | %-9s | %-9s | %-9s | %-8s | %-8s | %-10s\n",
+         "Configuration", "ActiveMB", "ReclaimMB", "Reclaim%", "Susp(ms)", "Res(ms)", "Total(ms)", "CtrlSlab", "LeafMRs", "Contracts");
+  printf("-----------------------------------------------------------------------------------------------------------------------------------------\n");
 
   for (const auto& tc : cases) {
     CHECK_CUDA(cudaDeviceSynchronize());
@@ -147,12 +269,13 @@ int main(int argc, char** argv) {
     std::vector<uint32_t*> ctrl_ptrs;
 
     // 1. Create N Bilateral Pools (mirroring real NCCL 8 comms × 16 channels:
-    //    ~6 small STATEFUL control structs + 32 SCRATCH channel GDRDMA buffers + 2 shared 32MB buffers!)
+    //    ~6 small STATEFUL control structs + 32 SCRATCH channel GDRDMA buffers)
     for (int k = 0; k < n_bilateral_pools; k++) {
       vcommPoolConfig_t cfg;
       vcommPoolDefaultConfig(&cfg, 0);
       cfg.enable_offload = 1;
-      cfg.enable_opt_payload_arena = tc.opt1_arena;
+      cfg.enable_opt_payload_arena = tc.opt1a_arena;
+      cfg.enable_opt_ctrl_compaction = tc.opt1b_ctrl_compact;
       cfg.enable_opt_superslab_vmm = tc.opt2_superslab;
       cfg.enable_opt_umbrella_mr = tc.opt3_umbrella;
       cfg.enable_opt_parallel_batch = tc.opt4_batch;
@@ -161,7 +284,7 @@ int main(int argc, char** argv) {
       CHECK_VCOMM(vcommPoolCreate(&cfg, &pool));
       all_pools.push_back(pool);
 
-      // 6 small STATEFUL control blocks (4 KB..16 KB live payload each, padded to 2 MiB by VMM)
+      // 6 small STATEFUL control blocks (4 KB..14 KB live payload each, padded to 2 MiB without Opt 1b)
       for (int m = 0; m < 6; m++) {
         void* p = nullptr;
         CHECK_VCOMM(vcommPoolAlloc(pool, 4096 + m * 2048, VCOMM_ALLOC_STATEFUL, &p, nullptr, nullptr));
@@ -172,12 +295,12 @@ int main(int argc, char** argv) {
           ctrl_ptrs.push_back((uint32_t*)p);
         }
       }
-      // Per-channel Send + Recv GDRDMA SCRATCH buffers (10 MB each -> 320 MB + 64 MB shared = ~384-720 MB/pool)
+      // Per-channel Send + Recv GDRDMA SCRATCH buffers (10 MB each -> 320 MB/pool)
       for (int ch = 0; ch < channels_per_pool; ch++) {
         for (int dir = 0; dir < 2; dir++) {
           void* buf = nullptr;
           CHECK_VCOMM(vcommPoolAlloc(pool, 10ULL << 20, VCOMM_ALLOC_SCRATCH, &buf, nullptr, nullptr));
-          // Register 3 protocol sub-ranges via AUTO-LOOKUP `vcommPoolTryRegMr` (exact NCCL net_ib/reg.cc hook!)
+          // Register protocol sub-range via AUTO-LOOKUP `vcommPoolTryRegMr` (exact NCCL net_ib/reg.cc hook!)
           struct ibv_mr* mr = nullptr;
           CHECK_VCOMM(vcommPoolTryRegMr(pd, buf, 4ULL << 20, mr_flags, VCOMM_MR_MODE_UMBRELLA_VALID, &mr));
           bilateral_mrs.push_back(mr);
@@ -189,7 +312,8 @@ int main(int argc, char** argv) {
     vcommPoolConfig_t symm_cfg;
     vcommPoolDefaultConfig(&symm_cfg, 0);
     symm_cfg.enable_offload = 1;
-    symm_cfg.enable_opt_payload_arena = tc.opt1_arena;
+    symm_cfg.enable_opt_payload_arena = tc.opt1a_arena;
+    symm_cfg.enable_opt_ctrl_compaction = tc.opt1b_ctrl_compact;
     symm_cfg.enable_opt_superslab_vmm = tc.opt2_superslab;
     symm_cfg.enable_opt_umbrella_mr = tc.opt3_umbrella;
     symm_cfg.enable_opt_parallel_batch = tc.opt4_batch;
@@ -292,14 +416,17 @@ int main(int argc, char** argv) {
       }
     }
 
+    double active_mb = (double)active_bytes / 1048576.0;
     double reclaimed_mb = (hbm_active > hbm_sleep) ? ((double)(hbm_active - hbm_sleep) / 1048576.0) : 0.0;
     double reclaim_pct = active_bytes > 0 ? (100.0 * (double)(hbm_active - hbm_sleep) / (double)active_bytes) : 0.0;
     double ms_s = medianOf(susp_ms);
     double ms_r = medianOf(res_ms);
-    double ms_mr = medianOf(mr_res_ms);
+    vcommPoolStats_t st0_end = {};
+    CHECK_VCOMM(vcommPoolGetStats(all_pools[0], &st0_end));
+    double ctrl_slab_mb = (double)st0_end.ctrl_pool_slab_bytes / 1048576.0;
 
-    printf("%-32s | %8.1fM | %8.2f%% | %9.3f | %9.3f | %9.3f | %9.3f | %8d | %s\n",
-           tc.name, reclaimed_mb, reclaim_pct, ms_s, ms_r, ms_s + ms_r, ms_mr, total_leaf_mrs,
+    printf("%-34s | %8.1fM | %8.1fM | %8.2f%% | %9.3f | %9.3f | %9.3f | %7.1fM | %8d | %s\n",
+           tc.name, active_mb, reclaimed_mb, reclaim_pct, ms_s, ms_r, ms_s + ms_r, ctrl_slab_mb, total_leaf_mrs,
            contracts_ok ? "ALL PASS" : "FAIL!");
 
     CHECK_CUDA(cudaGraphExecDestroy(graph_exec));
@@ -308,7 +435,7 @@ int main(int argc, char** argv) {
     CHECK_VCOMM(vcommPoolDeregMr(symm_mr));
     for (auto p : all_pools) CHECK_VCOMM(vcommPoolDestroy(p));
   }
-  printf("============================================================================================================================\n");
+  printf("=========================================================================================================================================\n");
 
   CHECK_CUDA(cudaFree(d_err));
   CHECK_CUDA(cudaStreamDestroy(stream));

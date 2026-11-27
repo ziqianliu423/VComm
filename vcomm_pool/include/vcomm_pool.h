@@ -66,11 +66,10 @@ typedef struct vcommPoolConfig {
   int enable_offload;            // Default 1: VMM unmap + dma-buf unpin + MR rebind
 
   // Layer-2 Suspend/Resume Speedup & Active-Memory Optimizations (independently toggleable for ablation!)
-  int enable_opt_payload_arena;   // Opt 1a: Live payload trimming + persistent mapped Host Arena + uint4 pack kernel
-  int enable_opt_superslab_vmm;   // Opt 2:  Contiguous VA -> O(1) physical SuperSlab coalescing + parallel VMM
-  int enable_opt_umbrella_mr;     // Opt 3:  Single Umbrella leaf dma-buf MR per SuperSlab + GPU/CPU stream overlap
-  int enable_opt_parallel_batch;  // Opt 4:  Multi-thread parallel batch execution across pools
-  int enable_opt_ctrl_compaction; // Opt 1b: 2 MiB persistent Control-Plane Compaction Pool (0 B PCIe + saves active HBM)
+  int enable_opt_ctrl_compaction; // Opt 1: 2 MiB persistent Control-Plane Compaction Pool (0 B PCIe + saves active HBM)
+  int enable_opt_superslab_vmm;   // Opt 2: Contiguous VA -> O(1) physical SuperSlab coalescing + parallel VMM
+  int enable_opt_umbrella_mr;     // Opt 3: Single Umbrella leaf dma-buf MR per SuperSlab + GPU/CPU stream overlap
+  int enable_opt_parallel_batch;  // Opt 4: Multi-thread parallel batch execution across pools
 } vcommPoolConfig_t;
 
 // Detailed per-cycle telemetry for isolating Mechanism vs Speedup costs
@@ -78,8 +77,8 @@ typedef struct vcommPoolStats {
   size_t total_aligned_bytes;    // Total suspendable VMM granularity-aligned bytes managed
   size_t total_scratch_bytes;    // Zero-copy scratch bytes
   size_t total_stateful_bytes;   // VMM-aligned non-compacted stateful bytes
-  size_t total_live_payload;     // Actual requestedSize bytes of non-compacted stateful allocs backed up to Host Arena
-  size_t host_arena_bytes;       // Persistent pinned host staging pool size on this GPU
+  size_t total_live_payload;     // Actual requestedSize bytes of non-compacted stateful allocs backed up to host
+  size_t host_arena_bytes;       // Active pinned host backup bytes held during suspend (0 B when Opt 1 compacts control plane)
   int num_allocs;                // Number of active dynamic VMM sub-allocations
   int num_superslabs;            // Number of coalesced physical SuperSlabs
   int num_registered_mrs;        // Number of upper-layer MR handles issued
@@ -100,7 +99,7 @@ typedef struct vcommPoolStats {
   double last_res_gpu_sync_us;
   double last_res_total_us;
 
-  // Opt 1b: Control-Plane Compaction Pool telemetry
+  // Opt 1: Control-Plane Compaction Pool telemetry
   size_t total_ctrl_compacted_bytes;   // 256B-aligned persistent control-plane bytes owned by this pool
   size_t total_ctrl_compacted_payload; // Exact requestedSize payload bytes compacted for this pool
   size_t ctrl_pool_slab_bytes;         // Total shared 2 MiB persistent control-plane slab bytes on this GPU

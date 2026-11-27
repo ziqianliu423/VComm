@@ -27,17 +27,6 @@
 #include <unordered_map>
 #include <vector>
 
-extern "C" {
-struct vcommPackSlice {
-  void* gpu_ptr;
-  void* host_dev_ptr;
-  uint32_t bytes;
-  uint32_t pad;
-};
-cudaError_t vcommLaunchPackKernel(const struct vcommPackSlice* slices_dev, int num_slices, cudaStream_t stream);
-cudaError_t vcommLaunchUnpackKernel(const struct vcommPackSlice* slices_dev, int num_slices, cudaStream_t stream);
-}
-
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -56,10 +45,6 @@ static int readEnvInt(const char* name, int defVal) {
 }
 
 static constexpr size_t VCOMM_MAX_DEVS = 16;
-static constexpr size_t VCOMM_ARENA_MIN_SLAB = 256 * 1024;
-static constexpr size_t VCOMM_ARENA_ALIGN = 65536;
-static constexpr size_t VCOMM_PACK_SLICE_BYTES = 16 * 1024;
-static constexpr size_t VCOMM_PACK_KERNEL_THRESHOLD = 256 * 1024;
 static constexpr size_t VCOMM_CTRL_CHUNK_BYTES = 2ULL << 20;      // 2 MiB shared persistent control-plane slab
 static constexpr size_t VCOMM_CTRL_ALIGN = 256;                   // 256 B CUDA struct alignment
 static constexpr size_t VCOMM_CTRL_COMPACT_MAX_OBJ = 256 * 1024;  // <= 256 KB local STATEFUL objects compacted
@@ -67,13 +52,14 @@ static constexpr size_t VCOMM_DEFAULT_VA_SLAB_CAP = 2ULL << 30;
 static constexpr size_t VCOMM_DEFAULT_MAX_SUPERSLAB = 2ULL << 30;
 
 // =========================================================================
-// Persistent Per-Device 2 MiB Control-Plane Compaction Pool (Opt 1b)
+// Persistent Per-Device 2 MiB Control-Plane Compaction Pool (Opt 1)
 //
-// Compacts small local non-shareable VCOMM_ALLOC_STATEFUL objects (<= 256 KB)
-// across ALL pools on a GPU into a shared, ref-counted 2 MiB persistent VMM
-// slab. Eliminates 2 MiB VMM padding bloat during active training (~0.8-1.5 GiB
-// saved at scale) AND achieves true 0-byte PCIe copy / 0 KB Host Arena during
-// suspend/resume while preserving permanent VA invariance for CUDA Graphs.
+// Pure C++ (zero custom CUDA kernels): compacts all small local non-shareable
+// VCOMM_ALLOC_STATEFUL objects (<= 256 KB) across ALL pools on a GPU into a
+// shared, ref-counted 2 MiB persistent CUDA VMM slab. Eliminates 2 MiB VMM
+// padding bloat during active training (~0.8-1.5 GiB saved at scale) AND
+// achieves true 0-byte PCIe copy / 0 KB pinned host RAM during suspend/resume
+// while preserving permanent VA invariance for CUDA Graphs.
 // =========================================================================
 struct CtrlFreeRange {
   size_t offset = 0;
@@ -253,149 +239,39 @@ static inline DeviceCtrlCompactionPool& getCtrlPool(int cuda_dev) {
 }
 
 // =========================================================================
-// Persistent Per-Device Mapped Host Staging Pool (Opt 1a)
+// Lightweight Per-Device Non-Blocking Stream (for async SCRATCH zero-scrub
+// overlapping with CPU Umbrella MR registration, plus rare >256 KB STATEFUL
+// async fallback — 0 B pinned host RAM allocated!)
 // =========================================================================
-struct ArenaSlot {
-  void* host_ptr = nullptr;
-  void* dev_ptr = nullptr;
-  size_t capacity = 0;
-  bool in_use = false;
-};
-
-struct DeviceStagingPool {
+struct DeviceScrubStream {
   std::mutex mtx;
-  bool stream_ready = false;
-  cudaStream_t pack_stream = nullptr;
-  vcommPackSlice* slices_host = nullptr;
-  vcommPackSlice* slices_dev = nullptr;
-  int slices_cap = 0;
-  size_t total_pooled_bytes = 0;
-  std::vector<ArenaSlot> slots;
+  bool ready = false;
+  cudaStream_t stream = nullptr;
 
-  vcommResult_t ensureResourcesLocked(int cuda_dev, int min_slices) {
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    vcommResult_t ret = VCOMM_SUCCESS;
-
-    if (!stream_ready) {
+  vcommResult_t get(int cuda_dev, cudaStream_t* out_stream) {
+    std::lock_guard<std::mutex> lk(mtx);
+    if (!ready) {
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+      cudaThreadExchangeStreamCaptureMode(&mode);
+      vcommResult_t ret = VCOMM_SUCCESS;
       if (cudaSetDevice(cuda_dev) != cudaSuccess ||
-          cudaStreamCreateWithFlags(&pack_stream, cudaStreamNonBlocking) != cudaSuccess) {
+          cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
         ret = VCOMM_ERR_CUDA;
-        goto out;
+      } else {
+        ready = true;
       }
-      stream_ready = true;
+      cudaThreadExchangeStreamCaptureMode(&mode);
+      if (ret != VCOMM_SUCCESS) return ret;
     }
-
-    if (min_slices > slices_cap) {
-      int new_cap = (slices_cap == 0) ? 4096 : slices_cap;
-      while (new_cap < min_slices) new_cap *= 2;
-      if (cudaSetDevice(cuda_dev) != cudaSuccess) {
-        ret = VCOMM_ERR_CUDA;
-        goto out;
-      }
-      if (slices_host) {
-        cudaFreeHost(slices_host);
-        slices_host = nullptr;
-        slices_dev = nullptr;
-      }
-      if (cudaHostAlloc((void**)&slices_host, (size_t)new_cap * sizeof(vcommPackSlice),
-                        cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-          cudaHostGetDevicePointer((void**)&slices_dev, slices_host, 0) != cudaSuccess) {
-        ret = VCOMM_ERR_CUDA;
-        goto out;
-      }
-      slices_cap = new_cap;
-    }
-
-  out:
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    return ret;
-  }
-
-  vcommResult_t acquireSlot(int cuda_dev, size_t needed, int* out_idx, void** out_host, void** out_dev) {
-    if (needed == 0) {
-      *out_idx = -1;
-      *out_host = nullptr;
-      *out_dev = nullptr;
-      return VCOMM_SUCCESS;
-    }
-    size_t cap = alignUp(std::max(needed, VCOMM_ARENA_MIN_SLAB), VCOMM_ARENA_ALIGN);
-    std::lock_guard<std::mutex> lk(mtx);
-
-    int best = -1;
-    for (size_t i = 0; i < slots.size(); i++) {
-      if (!slots[i].in_use && slots[i].capacity >= cap) {
-        if (best < 0 || slots[i].capacity < slots[best].capacity) best = (int)i;
-      }
-    }
-    if (best >= 0) {
-      slots[best].in_use = true;
-      *out_idx = best;
-      *out_host = slots[best].host_ptr;
-      *out_dev = slots[best].dev_ptr;
-      return VCOMM_SUCCESS;
-    }
-
-    int reuse = -1;
-    for (size_t i = 0; i < slots.size(); i++) {
-      if (!slots[i].in_use) {
-        reuse = (int)i;
-        break;
-      }
-    }
-
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    vcommResult_t ret = VCOMM_SUCCESS;
-    void *new_h = nullptr, *new_d = nullptr;
-
-    if (cudaSetDevice(cuda_dev) != cudaSuccess) {
-      ret = VCOMM_ERR_CUDA;
-      goto finish;
-    }
-    if (reuse >= 0 && slots[reuse].host_ptr) {
-      total_pooled_bytes -= slots[reuse].capacity;
-      cudaFreeHost(slots[reuse].host_ptr);
-      slots[reuse] = {};
-    }
-    if (cudaHostAlloc(&new_h, cap, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-        cudaHostGetDevicePointer(&new_d, new_h, 0) != cudaSuccess) {
-      if (new_h) cudaFreeHost(new_h);
-      ret = VCOMM_ERR_CUDA;
-      goto finish;
-    }
-    total_pooled_bytes += cap;
-    if (reuse >= 0) {
-      slots[reuse] = {new_h, new_d, cap, true};
-      *out_idx = reuse;
-    } else {
-      slots.push_back({new_h, new_d, cap, true});
-      *out_idx = (int)slots.size() - 1;
-    }
-    *out_host = new_h;
-    *out_dev = new_d;
-
-  finish:
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    return ret;
-  }
-
-  void releaseSlot(int idx) {
-    if (idx < 0) return;
-    std::lock_guard<std::mutex> lk(mtx);
-    if ((size_t)idx < slots.size()) slots[idx].in_use = false;
-  }
-
-  size_t pooledBytes() {
-    std::lock_guard<std::mutex> lk(mtx);
-    return total_pooled_bytes;
+    *out_stream = stream;
+    return VCOMM_SUCCESS;
   }
 };
 
-static DeviceStagingPool g_staging_pools[VCOMM_MAX_DEVS];
-static inline DeviceStagingPool& getStagingPool(int cuda_dev) {
+static DeviceScrubStream g_scrub_streams[VCOMM_MAX_DEVS];
+static inline DeviceScrubStream& getScrubStream(int cuda_dev) {
   int idx = (cuda_dev >= 0 && (size_t)cuda_dev < VCOMM_MAX_DEVS) ? cuda_dev : 0;
-  return g_staging_pools[idx];
+  return g_scrub_streams[idx];
 }
 
 // Persistent worker pool for Opt 4 (avoids per-cycle std::thread spawn + CUDA TLS init)
@@ -681,9 +557,9 @@ struct AllocEntry {
   bool ipc_exported = false;
   bool active = true;
 
-  // CPU backup during suspend (either inside Host Arena or standalone cudaHostAlloc when Opt 1 OFF)
+  // CPU backup during suspend (only for rare >256 KB / shareable STATEFUL fallback, or when Opt 1 is OFF)
   void* cpu_backup = nullptr;
-  bool backup_from_arena = false;
+  size_t cpu_backup_bytes = 0;
 };
 
 struct PhysicalSuperSlab {
@@ -738,7 +614,7 @@ struct vcommPool {
   std::vector<std::unique_ptr<AllocEntry>> allocs;
   std::vector<PhysicalSuperSlab> superslabs;
 
-  // Tracked Opt 1b compacted small control-plane allocations owned by this pool
+  // Tracked Opt 1 compacted small control-plane allocations owned by this pool
   std::unordered_map<void*, CtrlOwnedMeta> ctrl_allocs;
   size_t ctrl_compacted_aligned_bytes = 0;
   size_t ctrl_compacted_payload_bytes = 0;
@@ -747,7 +623,6 @@ struct vcommPool {
   std::vector<std::unique_ptr<RegisteredMrSlot>> mr_slots;
   std::vector<UmbrellaBackingMr> umbrella_mrs;
 
-  int active_arena_slot = -1;
   bool is_suspended = false;
   vcommPoolStats_t stats = {};
 };
@@ -1007,13 +882,17 @@ void vcommPoolDefaultConfig(vcommPoolConfig_t* cfg, int cuda_dev) {
   cfg->fixed_va_exact = 0;
 
   cfg->enable_offload = readEnvInt("VCOMM_POOL_ENABLE_OFFLOAD", 1);
-  cfg->enable_opt_payload_arena = readEnvInt("VCOMM_POOL_OPT_ARENA", 1);
+  // Opt 1: 2 MiB Control-Plane Compaction Pool (env: VCOMM_POOL_OPT_CTRL_COMPACT; aliases: OPT_COMPACT / OPT_ARENA)
+  if (getenv("VCOMM_POOL_OPT_CTRL_COMPACT")) {
+    cfg->enable_opt_ctrl_compaction = readEnvInt("VCOMM_POOL_OPT_CTRL_COMPACT", 1);
+  } else if (getenv("VCOMM_POOL_OPT_COMPACT")) {
+    cfg->enable_opt_ctrl_compaction = readEnvInt("VCOMM_POOL_OPT_COMPACT", 1);
+  } else {
+    cfg->enable_opt_ctrl_compaction = readEnvInt("VCOMM_POOL_OPT_ARENA", 1);
+  }
   cfg->enable_opt_superslab_vmm = readEnvInt("VCOMM_POOL_OPT_SUPERSLAB", 1);
   cfg->enable_opt_umbrella_mr = readEnvInt("VCOMM_POOL_OPT_UMBRELLA", 1);
   cfg->enable_opt_parallel_batch = readEnvInt("VCOMM_POOL_OPT_BATCH", 1);
-  // Opt 1b defaults to ON (or follows OPT_ARENA when legacy 4-flag Base sets OPT_ARENA=0),
-  // and can always be toggled independently via VCOMM_POOL_OPT_CTRL_COMPACT=0|1.
-  cfg->enable_opt_ctrl_compaction = readEnvInt("VCOMM_POOL_OPT_CTRL_COMPACT", cfg->enable_opt_payload_arena);
 }
 
 vcommResult_t vcommPoolConfigureNicPd(struct ibv_pd* pd, int port_num, int gid_index) {
@@ -1100,10 +979,6 @@ vcommResult_t vcommPoolDestroy(vcommPool_t pool) {
     }
     pool->umbrella_mrs.clear();
 
-    if (pool->active_arena_slot >= 0) {
-      getStagingPool(pool->cfg.cuda_dev).releaseSlot(pool->active_arena_slot);
-      pool->active_arena_slot = -1;
-    }
     for (auto& s : pool->superslabs) {
       if (s.bytes > 0) cuMemUnmap(s.va_base, s.bytes);
       if (s.handle != 0) cuMemRelease(s.handle);
@@ -1111,7 +986,11 @@ vcommResult_t vcommPoolDestroy(vcommPool_t pool) {
     pool->superslabs.clear();
 
     for (auto& ent : pool->allocs) {
-      if (ent->cpu_backup && !ent->backup_from_arena) cudaFreeHost(ent->cpu_backup);
+      if (ent->cpu_backup) {
+        cudaFreeHost(ent->cpu_backup);
+        ent->cpu_backup = nullptr;
+        ent->cpu_backup_bytes = 0;
+      }
       if (ent->active && !ent->covered_by_superslab && ent->handle != 0) {
         cuMemUnmap((CUdeviceptr)ent->ptr, ent->aligned_size);
         cuMemRelease(ent->handle);
@@ -1150,11 +1029,11 @@ vcommResult_t vcommPoolAlloc(vcommPool_t pool, size_t requested_bytes, uint32_t 
   std::lock_guard<std::mutex> lk(pool->mtx);
   if (pool->is_suspended) return VCOMM_ERR_STATE;
 
-  // Opt 1b: Compact small local non-shareable STATEFUL control-plane structs (<= 256 KB)
+  // Opt 1: Compact small local non-shareable STATEFUL control-plane structs (<= 256 KB)
   // into a per-device shared 2 MiB persistent GPU slab (eliminates 2 MiB VMM padding bloat
-  // during active training AND achieves true 0-byte PCIe copy / 0 KB Host Arena during sleep).
-  // Larger (> 256 KB), symmetric, IPC-exportable, or handle-returning STATEFUL allocations
-  // fall through seamlessly to VMM + Opt 1a Payload-Trimmed Host Arena!
+  // during active training AND achieves true 0-byte PCIe copy / 0 KB host RAM during sleep).
+  // Rare larger (> 256 KB), symmetric, IPC-exportable, or handle-returning STATEFUL allocations
+  // fall through cleanly to VMM with trimmed payload_size cudaMemcpyAsync backup!
   const bool eligible_ctrl_compact =
       (pool->cfg.enable_opt_ctrl_compaction != 0) &&
       ((alloc_flags & VCOMM_ALLOC_STATEFUL) != 0) &&
@@ -1250,7 +1129,11 @@ vcommResult_t vcommPoolFree(vcommPool_t pool, void* ptr) {
   for (auto it = pool->allocs.begin(); it != pool->allocs.end(); ++it) {
     if ((*it)->ptr == ptr) {
       AllocEntry* ent = it->get();
-      if (ent->cpu_backup && !ent->backup_from_arena) cudaFreeHost(ent->cpu_backup);
+      if (ent->cpu_backup) {
+        cudaFreeHost(ent->cpu_backup);
+        ent->cpu_backup = nullptr;
+        ent->cpu_backup_bytes = 0;
+      }
       if (ent->active && !ent->covered_by_superslab && ent->handle != 0) {
         cuMemUnmap((CUdeviceptr)ent->ptr, ent->aligned_size);
         cuMemRelease(ent->handle);
@@ -1451,14 +1334,13 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
     return VCOMM_ERR_CUDA;
   }
 
-  const bool use_arena = (pools[0]->cfg.enable_opt_payload_arena != 0);
+  const bool use_compact = (pools[0]->cfg.enable_opt_ctrl_compaction != 0);
   const bool use_overlap = (pools[0]->cfg.enable_opt_umbrella_mr != 0);
   const bool use_parallel = (pools[0]->cfg.enable_opt_parallel_batch != 0) && (n_pools > 1);
 
-  // When Opt 4 (Batch) + Opt 1a (Arena) + Opt 3 (Overlap) are active, enqueue async GPU Pack FIRST
-  // so it runs on GPU concurrently with CPU NIC Local_Inv + leaf MR deregistration!
-  // Note: When Opt 1b compacts all small STATEFUL objects, `has_dynamic_stateful` is false so
-  // 0 bytes of host pinned memory are allocated and 0 bytes are copied over PCIe!
+  // Check if ANY non-compacted dynamic STATEFUL entries exist across the batch.
+  // When Opt 1 (2 MiB Control-Plane Compaction Pool) compacts all small control structs,
+  // `has_dynamic_stateful` is false -> 0 B pinned host RAM, 0 B PCIe transfer, 0 GPU kernels!
   auto t_pack0 = Clock::now();
   bool has_dynamic_stateful = false;
   for (int k = 0; k < n_pools && !has_dynamic_stateful; k++) {
@@ -1472,62 +1354,30 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
     }
   }
 
-  bool pack_pending_sync = false;
-  DeviceStagingPool& st = getStagingPool(cuda_dev);
-  if (has_dynamic_stateful && use_arena && use_overlap && use_parallel) {
-    std::vector<vcommPackSlice> host_slices;
-    host_slices.reserve((size_t)n_pools * 64);
-    {
-      std::lock_guard<std::mutex> lk(st.mtx);
-      vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, 0);
-      if (rc != VCOMM_SUCCESS) return rc;
-    }
+  // If rare non-compacted (>256 KB / shareable) STATEFUL entries exist and Overlap+Batch are ON,
+  // enqueue trimmed async D2H backup BEFORE NIC MR deregistration so GPU DMA overlaps CPU NIC teardown.
+  bool backup_pending_sync = false;
+  cudaStream_t scrub_stream = nullptr;
+  if (has_dynamic_stateful && use_compact && use_overlap && use_parallel) {
+    vcommResult_t rc = getScrubStream(cuda_dev).get(cuda_dev, &scrub_stream);
+    if (rc != VCOMM_SUCCESS) return rc;
     for (int k = 0; k < n_pools; k++) {
       vcommPool* p = pools[k];
       std::lock_guard<std::mutex> lk(p->mtx);
       if (p->is_suspended) return VCOMM_ERR_STATE;
-      size_t needed = 0;
-      for (const auto& ent : p->allocs) {
-        if (ent->active && (ent->flags & VCOMM_ALLOC_STATEFUL)) needed += alignUp(ent->payload_size, 16);
-      }
-      int slot_idx = -1;
-      void *arena_h = nullptr, *arena_d = nullptr;
-      if (needed > 0) {
-        vcommResult_t rc = st.acquireSlot(cuda_dev, needed, &slot_idx, &arena_h, &arena_d);
-        if (rc != VCOMM_SUCCESS) return rc;
-      }
-      p->active_arena_slot = slot_idx;
-      size_t cursor = 0;
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
-        size_t bytes = ent->payload_size;
-        size_t abytes = alignUp(bytes, 16);
-        ent->cpu_backup = (char*)arena_h + cursor;
-        ent->backup_from_arena = true;
-        if (bytes <= VCOMM_PACK_KERNEL_THRESHOLD) {
-          for (size_t off = 0; off < bytes; off += VCOMM_PACK_SLICE_BYTES) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(bytes - off, VCOMM_PACK_SLICE_BYTES);
-            host_slices.push_back({(char*)ent->ptr + off, (char*)arena_d + cursor + off, chunk, 0});
-          }
-        } else {
-          if (cudaMemcpyAsync((char*)arena_h + cursor, ent->ptr, bytes, cudaMemcpyDeviceToHost, st.pack_stream) !=
-              cudaSuccess) {
-            return VCOMM_ERR_CUDA;
-          }
-          pack_pending_sync = true;
+        size_t copy_bytes = ent->payload_size;
+        if (cudaHostAlloc(&ent->cpu_backup, copy_bytes, cudaHostAllocDefault) != cudaSuccess) {
+          return VCOMM_ERR_NOMEM;
         }
-        cursor += abytes;
+        ent->cpu_backup_bytes = copy_bytes;
+        if (cudaMemcpyAsync(ent->cpu_backup, ent->ptr, copy_bytes, cudaMemcpyDeviceToHost, scrub_stream) !=
+            cudaSuccess) {
+          return VCOMM_ERR_CUDA;
+        }
+        backup_pending_sync = true;
       }
-    }
-    if (!host_slices.empty()) {
-      std::lock_guard<std::mutex> lk(st.mtx);
-      vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, (int)host_slices.size());
-      if (rc != VCOMM_SUCCESS) return rc;
-      memcpy(st.slices_host, host_slices.data(), host_slices.size() * sizeof(vcommPackSlice));
-      if (vcommLaunchPackKernel(st.slices_dev, (int)host_slices.size(), st.pack_stream) != cudaSuccess) {
-        return VCOMM_ERR_CUDA;
-      }
-      pack_pending_sync = true;
     }
   }
 
@@ -1541,73 +1391,35 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
   }
   auto t_mr1 = Clock::now();
 
-  // Stage 2: Complete STATEFUL Control-Plane Backup (0-op when all small STATEFUL objects are compacted!)
-  auto t_pack_start = (has_dynamic_stateful && use_arena && use_overlap && use_parallel) ? t_pack0 : Clock::now();
+  // Stage 2: Complete STATEFUL Backup (no-op 0 B PCIe when Opt 1 compacted all control structs!)
+  auto t_pack_start = (has_dynamic_stateful && use_compact && use_overlap && use_parallel) ? t_pack0 : Clock::now();
   if (!has_dynamic_stateful) {
-    // True 0-byte PCIe zero-copy path (Opt 1b compacted all control-plane objects)
-  } else if (use_arena && use_overlap && use_parallel) {
-    if (pack_pending_sync && cudaStreamSynchronize(st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
-  } else if (use_arena) {
-    std::vector<vcommPackSlice> host_slices;
-    host_slices.reserve((size_t)n_pools * 64);
+    // True 0-byte PCIe zero-copy path (Opt 1 compacted all local control-plane objects into 2 MiB slab)
+  } else if (use_compact && use_overlap && use_parallel) {
+    if (backup_pending_sync && cudaStreamSynchronize(scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+  } else if (use_compact) {
+    // Rare non-compacted (>256 KB or shareable) STATEFUL fallback: trimmed payload_size async D2H
+    vcommResult_t rc = getScrubStream(cuda_dev).get(cuda_dev, &scrub_stream);
+    if (rc != VCOMM_SUCCESS) return rc;
     bool need_sync = false;
-    {
-      std::lock_guard<std::mutex> lk(st.mtx);
-      vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, 0);
-      if (rc != VCOMM_SUCCESS) return rc;
-    }
-
     for (int k = 0; k < n_pools; k++) {
       vcommPool* p = pools[k];
       std::lock_guard<std::mutex> lk(p->mtx);
-      size_t needed = 0;
-      for (const auto& ent : p->allocs) {
-        if (ent->active && (ent->flags & VCOMM_ALLOC_STATEFUL)) {
-          needed += alignUp(ent->payload_size, 16);
-        }
-      }
-      int slot_idx = -1;
-      void *arena_h = nullptr, *arena_d = nullptr;
-      if (needed > 0) {
-        vcommResult_t rc = st.acquireSlot(cuda_dev, needed, &slot_idx, &arena_h, &arena_d);
-        if (rc != VCOMM_SUCCESS) return rc;
-      }
-      p->active_arena_slot = slot_idx;
-
-      size_t cursor = 0;
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
-        size_t bytes = ent->payload_size;
-        size_t abytes = alignUp(bytes, 16);
-        ent->cpu_backup = (char*)arena_h + cursor;
-        ent->backup_from_arena = true;
-        if (bytes <= VCOMM_PACK_KERNEL_THRESHOLD) {
-          for (size_t off = 0; off < bytes; off += VCOMM_PACK_SLICE_BYTES) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(bytes - off, VCOMM_PACK_SLICE_BYTES);
-            host_slices.push_back({(char*)ent->ptr + off, (char*)arena_d + cursor + off, chunk, 0});
-          }
-        } else {
-          if (cudaMemcpyAsync((char*)arena_h + cursor, ent->ptr, bytes, cudaMemcpyDeviceToHost, st.pack_stream) !=
-              cudaSuccess) {
-            return VCOMM_ERR_CUDA;
-          }
-          need_sync = true;
+        size_t copy_bytes = ent->payload_size;
+        if (cudaHostAlloc(&ent->cpu_backup, copy_bytes, cudaHostAllocDefault) != cudaSuccess) {
+          return VCOMM_ERR_NOMEM;
         }
-        cursor += abytes;
+        ent->cpu_backup_bytes = copy_bytes;
+        if (cudaMemcpyAsync(ent->cpu_backup, ent->ptr, copy_bytes, cudaMemcpyDeviceToHost, scrub_stream) !=
+            cudaSuccess) {
+          return VCOMM_ERR_CUDA;
+        }
+        need_sync = true;
       }
     }
-
-    if (!host_slices.empty()) {
-      std::lock_guard<std::mutex> lk(st.mtx);
-      vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, (int)host_slices.size());
-      if (rc != VCOMM_SUCCESS) return rc;
-      memcpy(st.slices_host, host_slices.data(), host_slices.size() * sizeof(vcommPackSlice));
-      if (vcommLaunchPackKernel(st.slices_dev, (int)host_slices.size(), st.pack_stream) != cudaSuccess) {
-        return VCOMM_ERR_CUDA;
-      }
-      need_sync = true;
-    }
-    if (need_sync && cudaStreamSynchronize(st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+    if (need_sync && cudaStreamSynchronize(scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
   } else {
     // Naive baseline (Opt 1 OFF): per-entry cudaHostAlloc + full 2MB-padded synchronous cudaMemcpy!
     for (int k = 0; k < n_pools; k++) {
@@ -1618,7 +1430,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
         if (cudaHostAlloc(&ent->cpu_backup, ent->aligned_size, cudaHostAllocDefault) != cudaSuccess) {
           return VCOMM_ERR_NOMEM;
         }
-        ent->backup_from_arena = false;
+        ent->cpu_backup_bytes = ent->aligned_size;
         if (cudaMemcpy(ent->cpu_backup, ent->ptr, ent->aligned_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
@@ -1655,11 +1467,9 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
   auto t_all0 = Clock::now();
   if (cudaSetDevice(cuda_dev) != cudaSuccess) return VCOMM_ERR_CUDA;
 
-  DeviceStagingPool& st = getStagingPool(cuda_dev);
+  cudaStream_t scrub_stream = nullptr;
   {
-    std::lock_guard<std::mutex> lk(st.mtx);
-    // Pass min_slices=0 so we create only `pack_stream` (0 B host memory allocated when Opt 1b compacts all STATEFUL)
-    vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, 0);
+    vcommResult_t rc = getScrubStream(cuda_dev).get(cuda_dev, &scrub_stream);
     if (rc != VCOMM_SUCCESS) return rc;
   }
 
@@ -1694,12 +1504,10 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
   }
   auto t_vmm1 = Clock::now();
 
-  // Stage 2: Enqueue Async GPU Scrub (0) strictly BEFORE STATEFUL Unpack on `pack_stream`
+  // Stage 2: Enqueue Async GPU Scrub (0) on `scrub_stream` (+ restore any rare non-compacted STATEFUL backup)
   auto t_gpu0 = Clock::now();
-  const bool use_arena = (pools[0]->cfg.enable_opt_payload_arena != 0);
+  const bool use_compact = (pools[0]->cfg.enable_opt_ctrl_compaction != 0);
   const bool use_overlap = (pools[0]->cfg.enable_opt_umbrella_mr != 0);
-  std::vector<vcommPackSlice> host_slices;
-  host_slices.reserve((size_t)n_pools * 64);
   bool need_sync = false;
 
   for (int k = 0; k < n_pools; k++) {
@@ -1708,71 +1516,44 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
     // 2a. Zero-scrub SuperSlabs & standalone SCRATCH regions FIRST
     for (const auto& s : p->superslabs) {
       if (s.bytes > 0) {
-        if (cudaMemsetAsync((void*)s.va_base, 0, s.bytes, st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+        if (cudaMemsetAsync((void*)s.va_base, 0, s.bytes, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
         need_sync = true;
       }
     }
     for (const auto& ent : p->allocs) {
       if (!ent->covered_by_superslab && (ent->flags & VCOMM_ALLOC_SCRATCH)) {
-        if (cudaMemsetAsync(ent->ptr, 0, ent->aligned_size, st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+        if (cudaMemsetAsync(ent->ptr, 0, ent->aligned_size, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
         need_sync = true;
       }
     }
 
-    // 2b. Restore STATEFUL control metadata SECOND (strictly ordered on pack_stream!)
-    void *arena_h = nullptr, *arena_d = nullptr;
-    if (use_arena && p->active_arena_slot >= 0) {
-      std::lock_guard<std::mutex> slk(st.mtx);
-      if ((size_t)p->active_arena_slot < st.slots.size()) {
-        arena_h = st.slots[p->active_arena_slot].host_ptr;
-        arena_d = st.slots[p->active_arena_slot].dev_ptr;
-      }
-    }
+    // 2b. Restore any rare non-compacted STATEFUL buffers SECOND (strictly ordered on scrub_stream!)
     for (auto& ent : p->allocs) {
       if (!(ent->flags & VCOMM_ALLOC_STATEFUL) || !ent->cpu_backup) continue;
-      if (ent->backup_from_arena && arena_h && arena_d) {
-        size_t aoff = (size_t)((char*)ent->cpu_backup - (char*)arena_h);
-        size_t bytes = ent->payload_size;
-        if (bytes <= VCOMM_PACK_KERNEL_THRESHOLD) {
-          for (size_t off = 0; off < bytes; off += VCOMM_PACK_SLICE_BYTES) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(bytes - off, VCOMM_PACK_SLICE_BYTES);
-            host_slices.push_back({(char*)ent->ptr + off, (char*)arena_d + aoff + off, chunk, 0});
-          }
-        } else {
-          if (cudaMemcpyAsync(ent->ptr, ent->cpu_backup, bytes, cudaMemcpyHostToDevice, st.pack_stream) !=
-              cudaSuccess) {
-            return VCOMM_ERR_CUDA;
-          }
-          need_sync = true;
+      if (use_compact) {
+        if (cudaMemcpyAsync(ent->ptr, ent->cpu_backup, ent->cpu_backup_bytes, cudaMemcpyHostToDevice, scrub_stream) !=
+            cudaSuccess) {
+          return VCOMM_ERR_CUDA;
         }
+        need_sync = true;
       } else {
         if (need_sync) {
-          cudaStreamSynchronize(st.pack_stream);
+          cudaStreamSynchronize(scrub_stream);
           need_sync = false;
         }
-        if (cudaMemcpy(ent->ptr, ent->cpu_backup, ent->aligned_size, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(ent->ptr, ent->cpu_backup, ent->cpu_backup_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
         cudaFreeHost(ent->cpu_backup);
         ent->cpu_backup = nullptr;
+        ent->cpu_backup_bytes = 0;
       }
     }
   }
 
-  if (!host_slices.empty()) {
-    std::lock_guard<std::mutex> lk(st.mtx);
-    vcommResult_t rc = st.ensureResourcesLocked(cuda_dev, (int)host_slices.size());
-    if (rc != VCOMM_SUCCESS) return rc;
-    memcpy(st.slices_host, host_slices.data(), host_slices.size() * sizeof(vcommPackSlice));
-    if (vcommLaunchUnpackKernel(st.slices_dev, (int)host_slices.size(), st.pack_stream) != cudaSuccess) {
-      return VCOMM_ERR_CUDA;
-    }
-    need_sync = true;
-  }
-
   // If Opt 3 (Overlap) is OFF, sync GPU before starting CPU MR registration
   if (!use_overlap && need_sync) {
-    if (cudaStreamSynchronize(st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+    if (cudaStreamSynchronize(scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
     need_sync = false;
   }
   auto t_gpu1 = Clock::now();
@@ -1788,21 +1569,18 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
   }
   auto t_mr1 = Clock::now();
 
-  // Stage 4: Wait for overlapped GPU scrub + unpack stream and recycle Host Arena slots
+  // Stage 4: Wait for overlapped GPU scrub stream and free any rare fallback host backups
   auto t_sync0 = Clock::now();
-  if (need_sync && cudaStreamSynchronize(st.pack_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+  if (need_sync && cudaStreamSynchronize(scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
   for (int k = 0; k < n_pools; k++) {
     vcommPool* p = pools[k];
     std::lock_guard<std::mutex> lk(p->mtx);
     for (auto& ent : p->allocs) {
-      if (ent->backup_from_arena) {
+      if (ent->cpu_backup) {
+        cudaFreeHost(ent->cpu_backup);
         ent->cpu_backup = nullptr;
-        ent->backup_from_arena = false;
+        ent->cpu_backup_bytes = 0;
       }
-    }
-    if (p->active_arena_slot >= 0) {
-      st.releaseSlot(p->active_arena_slot);
-      p->active_arena_slot = -1;
     }
   }
   auto t_sync1 = Clock::now();
@@ -1838,8 +1616,10 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   s.total_scratch_bytes = 0;
   s.total_stateful_bytes = 0;
   s.total_live_payload = 0;
+  s.host_arena_bytes = 0;
   for (const auto& ent : pool->allocs) {
     s.total_aligned_bytes += ent->aligned_size;
+    s.host_arena_bytes += ent->cpu_backup_bytes;
     if (ent->flags & VCOMM_ALLOC_STATEFUL) {
       s.total_stateful_bytes += ent->aligned_size;
       s.total_live_payload += ent->payload_size;
@@ -1847,7 +1627,6 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
       s.total_scratch_bytes += ent->aligned_size;
     }
   }
-  s.host_arena_bytes = getStagingPool(pool->cfg.cuda_dev).pooledBytes();
   s.num_allocs = (int)pool->allocs.size();
   s.num_superslabs = (int)pool->superslabs.size();
   s.num_registered_mrs = (int)pool->mr_slots.size();

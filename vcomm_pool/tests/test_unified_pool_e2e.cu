@@ -10,13 +10,12 @@
  *      + `VCOMM_MR_MODE_INVARIANT_MKEY` + 1.48 us hardware sleep fence +
  *      2.83 us UMR KLM rebind + pre-captured 32-layer MoE CUDA Graph!)
  *
- * Cleanly isolates Layer-1 Mechanism vs Layer-2 Opt1a/Opt1b/Opt2/Opt3/Opt4:
- *   - Config 0:  VCommPool-Base       (Mechanism ONLY: Opt1a=0, Opt1b=0, Opt2=0, Opt3=0, Opt4=0)
- *   - Config 1a: +Opt1a_PayloadArena  (Live payload trimming + Host Arena + uint4 kernel)
- *   - Config 1b: +Opt1b_CtrlCompact   (+ 2 MiB persistent Control-Plane Compaction Pool: 0 B PCIe + active HBM saved!)
- *   - Config 2:  +Opt2_SuperSlabVMM   (+ SuperSlab VMM coalescing)
- *   - Config 3:  +Opt3_UmbrellaOvlp   (+ Umbrella DMA-BUF MR + GPU/CPU stream overlap)
- *   - Config 4:  VCommPool-Full       (+ Opt4 multi-thread parallel batch)
+ * Cleanly isolates Layer-1 Mechanism vs Layer-2 Opt1/Opt2/Opt3/Opt4:
+ *   - Config 0: VCommPool-Base       (Mechanism ONLY: Opt1=0, Opt2=0, Opt3=0, Opt4=0)
+ *   - Config 1: +Opt1_CtrlCompact    (2 MiB persistent Control-Plane Compaction Pool: 0 B PCIe + active HBM saved!)
+ *   - Config 2: +Opt2_SuperSlabVMM   (+ SuperSlab VMM coalescing)
+ *   - Config 3: +Opt3_UmbrellaOvlp   (+ Umbrella DMA-BUF MR + GPU/CPU stream overlap)
+ *   - Config 4: VCommPool-Full       (+ Opt4 multi-thread parallel batch)
  *
  * Can run single-node (local ConnectX-7 loopback verification of HBM/VA/MR/
  * CUDA Graph/Ablation!) OR 2-node cross-node RDMA verification!
@@ -79,8 +78,7 @@ __global__ void verifyStatefulAndGraphKernel(const uint32_t* ctrlBuf, float* sym
 
 struct AblationCase {
   const char* name;
-  int opt1a_arena;
-  int opt1b_ctrl_compact;
+  int opt1_ctrl_compact;
   int opt2_superslab;
   int opt3_umbrella;
   int opt4_batch;
@@ -88,7 +86,7 @@ struct AblationCase {
 
 static void runCtrlCompactionSelfTests(cudaStream_t stream) {
   printf("\n============================================================================================================================\n");
-  printf(" [Opt 1b Self-Tests] 2 MiB Persistent Control-Plane Compaction + >256KB Hybrid Fallback + Churn Reuse + Zero-Leak\n");
+  printf(" [Opt 1 Self-Tests] Pure-C++ 2 MiB Control-Plane Compaction + >256KB Async Fallback + Churn Reuse + Zero-Leak\n");
   printf("============================================================================================================================\n");
   CHECK_CUDA(cudaDeviceSynchronize());
   size_t hbm0 = usedHbmBytes();
@@ -96,7 +94,6 @@ static void runCtrlCompactionSelfTests(cudaStream_t stream) {
   vcommPoolConfig_t cfg;
   vcommPoolDefaultConfig(&cfg, 0);
   cfg.enable_offload = 1;
-  cfg.enable_opt_payload_arena = 1;
   cfg.enable_opt_ctrl_compaction = 1;
   cfg.enable_opt_superslab_vmm = 1;
   cfg.enable_opt_umbrella_mr = 1;
@@ -132,12 +129,12 @@ static void runCtrlCompactionSelfTests(cudaStream_t stream) {
             s1.ctrl_pool_slab_bytes, s1.num_ctrl_compacted_allocs, s1.num_allocs);
     exit(1);
   }
-  // Suspend & Resume with 0 dynamic stateful allocs -> MUST use 0 B Host Arena!
+  // Suspend & Resume with 0 dynamic stateful allocs -> MUST hold 0 B pinned host backup!
   vcommPool_t pair[2] = {p1, p2};
   CHECK_VCOMM(vcommPoolSuspendBatch(pair, 2));
   CHECK_VCOMM(vcommPoolGetStats(p1, &s1));
   if (s1.host_arena_bytes != 0) {
-    fprintf(stderr, "FAIL Test 1: expected 0 B Host Arena when all STATEFUL compacted, got %zu\n", s1.host_arena_bytes);
+    fprintf(stderr, "FAIL Test 1: expected 0 B host backup when all STATEFUL compacted, got %zu\n", s1.host_arena_bytes);
     exit(1);
   }
   CHECK_VCOMM(vcommPoolResumeBatch(pair, 2));
@@ -150,7 +147,7 @@ static void runCtrlCompactionSelfTests(cudaStream_t stream) {
       exit(1);
     }
   }
-  printf("  [PASS] Test 1 (Shared 2 MiB Compaction): 64 structs (2 pools) -> 1x 2.0 MiB slab (vs 128 MiB), 0 B Host Arena, 0 B PCIe\n");
+  printf("  [PASS] Test 1 (Shared 2 MiB Compaction): 64 structs (2 pools) -> 1x 2.0 MiB slab (vs 128 MiB), 0 B Host RAM, 0 B PCIe\n");
 
   // Test 2: Free-list churn reuse (allocate & free 200x 64KB = 12.8 MB while keeping p1_small[0] live -> MUST stay 2 MiB!)
   for (int r = 0; r < 200; r++) {
@@ -165,7 +162,7 @@ static void runCtrlCompactionSelfTests(cudaStream_t stream) {
   }
   printf("  [PASS] Test 2 (Free-Range Reuse Churn): 200x 64 KB alloc/free stayed strictly within 2.0 MiB slab\n");
 
-  // Test 3: Hybrid coexistence (>256 KB STATEFUL falls through to Opt 1a Host Arena while <=256 KB stays in Opt 1b!)
+  // Test 3: Large >256 KB STATEFUL fallback (trimmed cudaMemcpyAsync while <=256 KB stays in 2 MiB compaction pool)
   void* large_stateful = nullptr;
   CHECK_VCOMM(vcommPoolAlloc(p1, 512 * 1024, VCOMM_ALLOC_STATEFUL, &large_stateful, nullptr, nullptr));
   std::vector<uint32_t> h_large(1024);
@@ -181,7 +178,7 @@ static void runCtrlCompactionSelfTests(cudaStream_t stream) {
       exit(1);
     }
   }
-  printf("  [PASS] Test 3 (Hybrid Opt1b+Opt1a): <=256 KB compacted (0B PCIe) + 512 KB STATEFUL offloaded via Opt1a Arena\n");
+  printf("  [PASS] Test 3 (Large STATEFUL Fallback): <=256 KB compacted (0B PCIe) + 512 KB STATEFUL offloaded via trimmed cudaMemcpyAsync\n");
 
   // Test 4: Zero-leak teardown (destroy pools without manually freeing p1_small/p2_small -> 2 MiB slab MUST unmap!)
   CHECK_VCOMM(vcommPoolDestroy(p1));
@@ -244,16 +241,15 @@ int main(int argc, char** argv) {
   runCtrlCompactionSelfTests(stream);
 
   AblationCase cases[] = {
-      {"0_Base_MechanismOnly  (0,0,0,0,0)", 0, 0, 0, 0, 0},
-      {"1a_+Opt1a_PayloadArena(1,0,0,0,0)", 1, 0, 0, 0, 0},
-      {"1b_+Opt1b_CtrlCompact (1,1,0,0,0)", 1, 1, 0, 0, 0},
-      {"2_+Opt2_SuperSlabVMM  (1,1,1,0,0)", 1, 1, 1, 0, 0},
-      {"3_+Opt3_UmbrellaOvlp  (1,1,1,1,0)", 1, 1, 1, 1, 0},
-      {"4_Full_ParallelBatch  (1,1,1,1,1)", 1, 1, 1, 1, 1},
+      {"0_Base_MechanismOnly (0,0,0,0)", 0, 0, 0, 0},
+      {"1_+Opt1_CtrlCompact  (1,0,0,0)", 1, 0, 0, 0},
+      {"2_+Opt2_SuperSlabVMM (1,1,0,0)", 1, 1, 0, 0},
+      {"3_+Opt3_UmbrellaOvlp (1,1,1,0)", 1, 1, 1, 0},
+      {"4_Full_ParallelBatch (1,1,1,1)", 1, 1, 1, 1},
   };
 
   printf("\n=========================================================================================================================================\n");
-  printf(" [Unified libvcomm_pool Isolation Benchmark] %d Bilateral Pools (%d Ch) + 1 SymmEP Pool (%zu MB) = ONE Memory Pool\n",
+  printf(" [Unified libvcomm_pool Isolation Benchmark] %d Bilateral Pools (%d Ch) + 1 SymmEP Pool (%zu MB) = ONE Pure-C++ Pool\n",
          n_bilateral_pools, channels_per_pool, symm_heap_mb);
   printf("=========================================================================================================================================\n");
   printf("%-34s | %-9s | %-9s | %-9s | %-9s | %-9s | %-9s | %-8s | %-8s | %-10s\n",
@@ -274,8 +270,7 @@ int main(int argc, char** argv) {
       vcommPoolConfig_t cfg;
       vcommPoolDefaultConfig(&cfg, 0);
       cfg.enable_offload = 1;
-      cfg.enable_opt_payload_arena = tc.opt1a_arena;
-      cfg.enable_opt_ctrl_compaction = tc.opt1b_ctrl_compact;
+      cfg.enable_opt_ctrl_compaction = tc.opt1_ctrl_compact;
       cfg.enable_opt_superslab_vmm = tc.opt2_superslab;
       cfg.enable_opt_umbrella_mr = tc.opt3_umbrella;
       cfg.enable_opt_parallel_batch = tc.opt4_batch;
@@ -284,7 +279,7 @@ int main(int argc, char** argv) {
       CHECK_VCOMM(vcommPoolCreate(&cfg, &pool));
       all_pools.push_back(pool);
 
-      // 6 small STATEFUL control blocks (4 KB..14 KB live payload each, padded to 2 MiB without Opt 1b)
+      // 6 small STATEFUL control blocks (4 KB..14 KB live payload each, padded to 2 MiB without Opt 1)
       for (int m = 0; m < 6; m++) {
         void* p = nullptr;
         CHECK_VCOMM(vcommPoolAlloc(pool, 4096 + m * 2048, VCOMM_ALLOC_STATEFUL, &p, nullptr, nullptr));
@@ -312,8 +307,7 @@ int main(int argc, char** argv) {
     vcommPoolConfig_t symm_cfg;
     vcommPoolDefaultConfig(&symm_cfg, 0);
     symm_cfg.enable_offload = 1;
-    symm_cfg.enable_opt_payload_arena = tc.opt1a_arena;
-    symm_cfg.enable_opt_ctrl_compaction = tc.opt1b_ctrl_compact;
+    symm_cfg.enable_opt_ctrl_compaction = tc.opt1_ctrl_compact;
     symm_cfg.enable_opt_superslab_vmm = tc.opt2_superslab;
     symm_cfg.enable_opt_umbrella_mr = tc.opt3_umbrella;
     symm_cfg.enable_opt_parallel_batch = tc.opt4_batch;

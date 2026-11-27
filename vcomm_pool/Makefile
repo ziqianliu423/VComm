@@ -15,13 +15,11 @@ all: $(LIB_SO) $(BUILD_DIR)/test_va_based_imkey $(BUILD_DIR)/test_unified_pool_e
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/vcomm_pack.o: src/vcomm_pack.cu | $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) -c $< -o $@
-
+# Pure C++ shared library: ZERO custom CUDA kernels, ZERO nvcc / GPU_ARCH coupling!
 $(BUILD_DIR)/vcomm_pool.o: src/vcomm_pool.cpp include/vcomm_pool.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(LIB_SO): $(BUILD_DIR)/vcomm_pool.o $(BUILD_DIR)/vcomm_pack.o
+$(LIB_SO): $(BUILD_DIR)/vcomm_pool.o
 	$(CXX) -shared -o $@ $^ $(LDFLAGS)
 
 $(BUILD_DIR)/test_va_based_imkey: tests/test_va_based_imkey.cpp | $(BUILD_DIR)

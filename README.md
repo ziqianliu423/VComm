@@ -8,8 +8,8 @@
 
 VComm decouples **upper-layer virtual communication contracts** (invariant GPU virtual addresses `dptr / symBase` for pre-captured CUDA Graphs + valid/invariant RDMA memory keys) from **underlying physical resources** (GPU HBM physical pages and Linux `dma-buf` NIC page pinning) inside a **standalone, library-agnostic 96 KB shared library [`libvcomm_pool.so`](vcomm_pool/)** with **zero dependency on NCCL, NVSHMEM, DeepEP, or PyTorch**.
 
-- **Unified Library-Agnostic Architecture (`vcomm_pool/`)**: One `libvcomm_pool.so` serves **both** bilateral VA-addressed libraries (NCCL v2.32.7 via a **`+181 / -13 LOC` thin adapter** with **0 changes to `proxy.cc` / `proxy.h` / `transport.h` / `net_ib/p2p.cc`**—nearly **10× smaller** than monolithic NCCL patches and **29.7% faster** by eliminating proxy MR RPCs!) **and** one-sided offset-addressed symmetric heaps (`SymmEP / DeepEP / NCCL GIN` via ConnectX-7 `Indirect MKey` + `1.48 µs Local_Inv` fence + `2.83 µs UMR` rebind).
-- **Clean Mechanism vs. Speedup Isolation (`VCOMM_POOL_OPT_*`)**: Orthogonal switches strictly isolate Layer-1 offloading correctness/capacity (`99.94%–100%` HBM reclamation, `25/25` CUDA Graph pass) from Layer-2 speedup & active-memory optimizations (`Opt1a Payload Arena` → `Opt1b 2 MiB Control-Plane Compaction Pool [-798 MB active HBM, 0 B PCIe]` → `Opt2 SuperSlab VMM` → `Opt3 Umbrella MR + Overlap` → `Opt4 Multi-Pool Batch`, delivering **`65.34×`** monotonic speedup on real 2-node 100GbE RoCE v2 NCCL: `845.94 ms → 12.95 ms`, **`56.8×` faster than Upstream NCCL 2.32.7**).
+- **Unified Pure-C++ Library-Agnostic Architecture (`vcomm_pool/`)**: One pure-C++ `libvcomm_pool.so` (**zero custom CUDA kernels, zero `nvcc` / GPU-arch coupling**) serves **both** bilateral VA-addressed libraries (NCCL v2.32.7 via a **`+181 / -13 LOC` thin adapter** with **0 changes to `proxy.cc` / `proxy.h` / `transport.h` / `net_ib/p2p.cc`**—nearly **10× smaller** than monolithic NCCL patches and **29.3% faster** by eliminating proxy MR RPCs!) **and** one-sided offset-addressed symmetric heaps (`SymmEP / DeepEP / NCCL GIN` via ConnectX-7 `Indirect MKey` + `1.48 µs Local_Inv` fence + `2.83 µs UMR` rebind).
+- **Clean Mechanism vs. Speedup Isolation (`VCOMM_POOL_OPT_*`)**: Four orthogonal switches strictly isolate Layer-1 offloading correctness/capacity (`99.94%–100%` HBM reclamation, `25/25` CUDA Graph pass) from Layer-2 active-memory & latency optimizations (`Opt1 2 MiB Control-Plane Compaction Pool [-798 MB active HBM, 0 B PCIe]` → `Opt2 SuperSlab VMM` → `Opt3 Umbrella MR + Overlap` → `Opt4 Multi-Pool Batch`, delivering **`63.19×`** monotonic speedup on real 2-node 100GbE RoCE v2 NCCL: `822.08 ms → 13.01 ms`, **`56.6×` faster than Upstream NCCL 2.32.7**).
 
 > **Interactive Dashboard & Paper Draft**: Open [`docs/VComm_OSDI_Overview.html`](docs/VComm_OSDI_Overview.html) or [`docs/VComm_OSDI_Paper_Draft_zh.html`](docs/VComm_OSDI_Paper_Draft_zh.html) in Safari or Chrome.
 
@@ -19,21 +19,20 @@ VComm decouples **upper-layer virtual communication contracts** (invariant GPU v
 
 ### A. Real 2-Node NCCL Mechanism-vs-Speedup Isolation (`8 Comms × 16 Ch GDRDMA`)
 
-| System / Config (`VCOMM_POOL_OPT_*`) | NCCL Diff | Active HBM (Train) | Reclaimed HBM | Host Arena / PCIe | Suspend | Resume | **Total** | vs Base | CUDA Graphs | 256MB AR / P2P BW |
+| System / Config (`VCOMM_POOL_OPT_*`) | NCCL Diff | Active HBM (Train) | Reclaimed HBM | Host Backup / PCIe | Suspend | Resume | **Total** | vs Base | CUDA Graphs | 256MB AR / P2P BW |
 | :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
 | `Upstream NCCL 2.32.7` | 0 LOC | 4,420 MB | 768 MB (19.8%) | 768 MB | 514.83 ms | 221.04 ms | 735.87 ms | — | 25/25 PASS | 11.50 / 21.42 GB/s |
-| `Monolithic VComm-NCCL` (legacy) | +1,671 / -438 + `.cu` | 3,622 MB (`-798 MB`) | 3,072 MB (99.94%) | 0 B | 12.63 ms | 5.78 ms | 18.41 ms | — | 25/25 PASS | 11.50 / 21.45 GB/s |
-| `ThinPool 0: Mechanism Only (0,0,0,0,0)` | **+181 / -13 (0 proxy)** | 4,420 MB | **3,870 MB (99.95%)** | 798 MB | 564.35 ms | 281.60 ms | 845.94 ms | 1.00× | 25/25 PASS | 11.50 / 21.42 GB/s |
-| `ThinPool 1a: +Opt1a Payload Arena` | +181 / -13 LOC | 4,420 MB | **3,870 MB (99.95%)** | 2,048 KB / 359 KB | 66.96 ms | 78.02 ms | 144.98 ms | **5.83×** | 25/25 PASS | 11.50 / 21.40 GB/s |
-| `ThinPool 1b: +Opt1b 2 MiB CtrlCompact` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 46.07 ms | 54.56 ms | 100.63 ms | **8.41×** | 25/25 PASS | 11.50 / 21.34 GB/s |
-| `ThinPool 2: +Opt2 SuperSlab VMM` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 28.82 ms | 39.16 ms | 67.97 ms | **12.45×** | 25/25 PASS | 11.50 / 21.40 GB/s |
-| `ThinPool 3: +Opt3 Umbrella + Overlap` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 8.60 ms | 8.33 ms | 16.93 ms | **49.97×** | 25/25 PASS | 11.50 / 21.43 GB/s |
-| **`ThinPool 4: +Opt4 Multi-Comm Batch`** | **+181 / -13 (0 proxy)** | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | **8.83 ms** | **4.12 ms** | **12.95 ms** | **65.34×** | **25/25 PASS** | **11.50 / 21.46 GB/s** |
+| `Monolithic VComm-NCCL` (legacy) | +1,671 / -438 LOC | 3,622 MB (`-798 MB`) | 3,072 MB (99.94%) | 0 B | 12.63 ms | 5.78 ms | 18.41 ms | — | 25/25 PASS | 11.50 / 21.45 GB/s |
+| `ThinPool 0: Mechanism Only (0,0,0,0)` | **+181 / -13 (0 proxy)** | 4,420 MB | **3,870 MB (99.95%)** | 798 MB | 546.07 ms | 276.01 ms | 822.08 ms | 1.00× | 25/25 PASS | 11.50 / 21.34 GB/s |
+| `ThinPool 1: +Opt1 2 MiB CtrlCompact` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 49.97 ms | 59.28 ms | 109.25 ms | **7.53×** | 25/25 PASS | 11.50 / 21.41 GB/s |
+| `ThinPool 2: +Opt2 SuperSlab VMM` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 28.54 ms | 38.30 ms | 66.84 ms | **12.30×** | 25/25 PASS | 11.50 / 21.44 GB/s |
+| `ThinPool 3: +Opt3 Umbrella + Overlap` | +181 / -13 LOC | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | 8.64 ms | 8.27 ms | 16.91 ms | **48.61×** | 25/25 PASS | 11.50 / 21.39 GB/s |
+| **`ThinPool 4: +Opt4 Multi-Comm Batch`** | **+181 / -13 (0 proxy)** | **3,622 MB (`-798 MB`↓)** | **3,072 MB (99.94%)** | **`0 KB / 0 B`** | **8.87 ms** | **4.14 ms** | **13.01 ms** | **63.19×** | **25/25 PASS** | **11.49 / 21.42 GB/s** |
 
-### B. Same `libvcomm_pool.so` Binary Serving Real 2-Node One-Sided SymmEP (`4 GiB` + 32-Layer MoE Graph)
+### B. Same Pure-C++ `libvcomm_pool.so` Binary Serving Real 2-Node One-Sided SymmEP (`4 GiB` + 32-Layer MoE Graph)
 - **Active / Reclaimed HBM**: `4,100.0 MB / 4,096.0 MB (99.90%)` (`64 KB` stateful control table compacted into shared 2 MiB slab, `0 B` PCIe offload)
 - **Invariant `rkey / lkey`**: `0x40000000` (**ZERO control-plane re-exchange** across 6 Suspend/Resume cycles; ConnectX-7 hardware probe verifies zero-based Indirect MKey as both invariant `lkey` and `rkey`)
-- **Steady Suspend / Resume**: **`7.969 ms / 7.151 ms` (Total `15.120 ms`)**, **`6/6 EXACT PASS`**
+- **Steady Suspend / Resume**: **`7.666 ms / 8.205 ms` (Total `15.871 ms`)**, **`6/6 EXACT PASS`**
 
 ---
 
@@ -135,11 +134,10 @@ VComm/
 │       ├── nccl_hook.py                      # `VCommProcessGroupHook` & `dist.suspend_batch/resume_batch`
 │       ├── deepep_hook.py                    # `VCommDeepEPBuffer` drop-in adapter (zero-copy torch view)
 │       └── rl_lifecycle.py                   # `VCommColocatedManager` (`offload_actor` / `onload_actor`)
-├── vcomm_pool/                               # Standalone, library-agnostic GPU-NIC memory pool (libvcomm_pool.so)
-│   ├── include/vcomm_pool.h                  # Unified C ABI & Layer-1/Layer-2 orthogonal toggle flags
-│   ├── src/vcomm_pool.cpp                    # Core VMM SuperSlab, Host Arena, Umbrella MR & mlx5dv UMR engine
-│   ├── src/vcomm_pack.cu                     # Standalone 128-bit uint4 GPU gather-pack / scatter-unpack kernels
-│   ├── adapters/apply_nccl_thin_adapter.py   # Applies +180/-13 LOC thin adapter to clean upstream NCCL v2.32.7
+├── vcomm_pool/                               # Standalone pure-C++ GPU-NIC memory pool (libvcomm_pool.so, 0 CUDA kernels)
+│   ├── include/vcomm_pool.h                  # Unified C ABI & Layer-1/Layer-2 orthogonal toggle flags (Opt 1..Opt 4)
+│   ├── src/vcomm_pool.cpp                    # Core 2 MiB CtrlCompaction, SuperSlab VMM, Umbrella MR & mlx5dv UMR engine
+│   ├── adapters/apply_nccl_thin_adapter.py   # Applies +181/-13 LOC thin adapter to clean upstream NCCL v2.32.7
 │   └── tests/                                # ConnectX-7 hardware probe, unified pool ablation, 2-node SymmEP E2E
 ├── vcomm_nccl/                               # Thin-adapter VComm-NCCL source tree (+180/-13 LOC on NCCL v2.32.7)
 ├── benchmarks/
@@ -227,8 +225,7 @@ manager.onload_actor()   # Resumes NCCL SuperSlabs + Locally UMR-rebinds DeepEP 
 | :--- | :---: | :--- |
 | `NCCL_CUMEM_ENABLE` | `1` | Enables CUDA VMM allocation backend (required) |
 | `VCOMM_POOL_ENABLE_OFFLOAD` | `1` | Layer-1 offloading mechanism (VMM unmap + `dma-buf` unpin + MR rebind) |
-| `VCOMM_POOL_OPT_ARENA` | `1` | **Opt 1a**: Payload-trimmed persistent mapped Host Arena + `uint4` pack/unpack kernel (fallback for `>256 KB` or non-compacted stateful buffers) |
-| `VCOMM_POOL_OPT_CTRL_COMPACT` | `1` | **Opt 1b**: 2 MiB persistent per-GPU Control-Plane Compaction Pool (`-798 MB` to `-1.5 GiB` active training HBM saved, `0 B` PCIe offload, `0 KB` Host Arena) |
+| `VCOMM_POOL_OPT_CTRL_COMPACT` | `1` | **Opt 1**: 2 MiB persistent per-GPU Control-Plane Compaction Pool (`-798 MB` to `-1.5 GiB` active training HBM saved, `0 B` PCIe offload, `0 KB` pinned host RAM, `0` custom CUDA kernels) |
 | `VCOMM_POOL_OPT_SUPERSLAB` | `1` | **Opt 2**: Per-pool `2 GiB` contiguous VA reservation + `O(1)` physical `SuperSlab` VMM coalescing |
 | `VCOMM_POOL_OPT_UMBRELLA` | `1` | **Opt 3**: Single `Umbrella DMA-BUF MR` per `SuperSlab` + GPU/CPU stream overlap |
 | `VCOMM_POOL_OPT_BATCH` | `1` | **Opt 4**: Multi-pool batching + per-device `PersistentWorkerPool` (avoids intra-GPU `rm_lock` contention) |

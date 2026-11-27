@@ -6,9 +6,33 @@
 
 **VComm** is a GPU–NIC co-designed communication memory virtualization runtime for **colocated Reinforcement Learning (RLHF / RLVR / GRPO)** post-training of large Mixture-of-Experts (MoE) models. When colocated rollout engines (e.g., vLLM / SGLang) and distributed training engines (e.g., Megatron-LM + DeepEP) time-share the same GPUs, CUDA VMM (`cuMemMap`) can already sleep model weights, optimizer states, and KV caches—leaving **12+ GiB/GPU of multi-group bilateral (`NCCL`) and one-sided symmetric (`DeepEP / NVSHMEM`) GPUDirect RDMA communication buffers** pinned in HBM as the "last-mile" bottleneck.
 
-VComm decouples **upper-layer virtual communication contracts** (invariant GPU virtual addresses `dptr / symBase` for pre-captured CUDA Graphs + invariant ConnectX-7 `Indirect MKey` `rkey` for one-sided RDMA) from **underlying physical resources** (GPU HBM physical pages and Linux `dma-buf` NIC page pinning), achieving **~100% physical HBM reclamation** and **tens-of-milliseconds hot switching** across both bilateral and one-sided RDMA stacks.
+VComm decouples **upper-layer virtual communication contracts** (invariant GPU virtual addresses `dptr / symBase` for pre-captured CUDA Graphs + valid/invariant RDMA memory keys) from **underlying physical resources** (GPU HBM physical pages and Linux `dma-buf` NIC page pinning) inside a **standalone, library-agnostic 96 KB shared library [`libvcomm_pool.so`](vcomm_pool/)** with **zero dependency on NCCL, NVSHMEM, DeepEP, or PyTorch**.
 
-> **Interactive Dashboard**: Open [`docs/VComm_OSDI_Overview.html`](docs/VComm_OSDI_Overview.html) in Safari or Chrome for interactive architecture diagrams, ablation charts, and a colocated MoE RL memory/latency simulator.
+- **Unified Library-Agnostic Architecture (`vcomm_pool/`)**: One `libvcomm_pool.so` serves **both** bilateral VA-addressed libraries (NCCL v2.32.7 via a **`+180 / -13 LOC` thin adapter** with **0 changes to `proxy.cc` / `proxy.h` / `transport.h` / `net_ib/p2p.cc`**—nearly **10× smaller** than monolithic NCCL patches and **13.7% faster** by eliminating proxy MR RPCs!) **and** one-sided offset-addressed symmetric heaps (`SymmEP / DeepEP / NCCL GIN` via ConnectX-7 `Indirect MKey` + `1.48 µs Local_Inv` fence + `2.83 µs UMR` rebind).
+- **Clean Mechanism vs. Speedup Isolation (`VCOMM_POOL_OPT_*`)**: Orthogonal switches strictly isolate Layer-1 offloading correctness/capacity (`99.95%–100%` HBM reclamation, `25/25` CUDA Graph pass) from Layer-2 speedup optimizations (`Opt1 Payload Arena` → `Opt2 SuperSlab VMM` → `Opt3 Umbrella MR + Overlap` → `Opt4 Multi-Pool Batch`, delivering **`51.84×`** monotonic speedup on real 2-node 100GbE RoCE v2 NCCL: `823.25 ms → 15.88 ms`, **`46.3×` faster than Upstream NCCL 2.32.7**).
+
+> **Interactive Dashboard & Paper Draft**: Open [`docs/VComm_OSDI_Overview.html`](docs/VComm_OSDI_Overview.html) or [`docs/VComm_OSDI_Paper_Draft_zh.html`](docs/VComm_OSDI_Paper_Draft_zh.html) in Safari or Chrome.
+
+---
+
+## Standalone `libvcomm_pool` Verification (2-Node RTX 6000D + ConnectX-7 100GbE RoCE v2)
+
+### A. Real 2-Node NCCL Mechanism-vs-Speedup Isolation (`8 Comms × 16 Ch GDRDMA`, `3,872 MB`)
+
+| System / Config (`VCOMM_POOL_OPT_*`) | NCCL Diff | Reclaimed HBM | Suspend | Resume | **Total** | vs Base | CUDA Graphs | 256MB AR / P2P BW |
+| :--- | :---: | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| `Upstream NCCL 2.32.7` | 0 LOC | 768 MB (19.8%) | 514.83 ms | 221.04 ms | 735.87 ms | — | 25/25 PASS | 11.50 / 21.42 GB/s |
+| `Monolithic VComm-NCCL` (legacy) | +1,671 / -438 + `.cu` | 3,072 MB | 12.63 ms | 5.78 ms | 18.41 ms | — | 25/25 PASS | 11.50 / 21.45 GB/s |
+| `ThinPool 0: Mechanism Only (0,0,0,0)` | **+180 / -13 (0 proxy)** | **3,870 MB (99.95%)** | 543.39 ms | 279.86 ms | 823.25 ms | 1.00× | 25/25 PASS | 11.50 / 21.48 GB/s |
+| `ThinPool 1: +Opt1 Payload Arena` | +180 / -13 LOC | **3,870 MB (99.95%)** | 67.76 ms | 77.48 ms | 145.24 ms | **5.67×** | 25/25 PASS | 11.50 / 21.31 GB/s |
+| `ThinPool 2: +Opt2 SuperSlab VMM` | +180 / -13 LOC | **3,870 MB (99.95%)** | 29.92 ms | 39.87 ms | 69.79 ms | **11.80×** | 25/25 PASS | 11.50 / 21.46 GB/s |
+| `ThinPool 3: +Opt3 Umbrella + Overlap` | +180 / -13 LOC | **3,870 MB (99.95%)** | 10.76 ms | 9.26 ms | 20.02 ms | **41.13×** | 25/25 PASS | 11.50 / 21.41 GB/s |
+| **`ThinPool 4: +Opt4 Multi-Comm Batch`** | **+180 / -13 (0 proxy)** | **3,870 MB (99.95%)** | **10.91 ms** | **4.98 ms** | **15.88 ms** | **51.84×** | **25/25 PASS** | **11.50 / 21.48 GB/s** |
+
+### B. Same `libvcomm_pool.so` Binary Serving Real 2-Node One-Sided SymmEP (`4 GiB` + 32-Layer MoE Graph)
+- **Active / Reclaimed HBM**: `4,100.0 MB / 4,098.0 MB (99.95%)`
+- **Invariant `rkey / lkey`**: `0x40000000` (**ZERO control-plane re-exchange** across 6 Suspend/Resume cycles; ConnectX-7 hardware probe verifies zero-based Indirect MKey as both invariant `lkey` and `rkey`)
+- **Steady Suspend / Resume**: **`7.807 ms / 7.192 ms` (Total `14.999 ms`)**, **`6/6 EXACT PASS`**
 
 ---
 
@@ -110,7 +134,13 @@ VComm/
 │       ├── nccl_hook.py                      # `VCommProcessGroupHook` & `dist.suspend_batch/resume_batch`
 │       ├── deepep_hook.py                    # `VCommDeepEPBuffer` drop-in adapter (zero-copy torch view)
 │       └── rl_lifecycle.py                   # `VCommColocatedManager` (`offload_actor` / `onload_actor`)
-├── vcomm_nccl/                               # Complete VComm-NCCL source tree (based on NCCL v2.32.7)
+├── vcomm_pool/                               # Standalone, library-agnostic GPU-NIC memory pool (libvcomm_pool.so)
+│   ├── include/vcomm_pool.h                  # Unified C ABI & Layer-1/Layer-2 orthogonal toggle flags
+│   ├── src/vcomm_pool.cpp                    # Core VMM SuperSlab, Host Arena, Umbrella MR & mlx5dv UMR engine
+│   ├── src/vcomm_pack.cu                     # Standalone 128-bit uint4 GPU gather-pack / scatter-unpack kernels
+│   ├── adapters/apply_nccl_thin_adapter.py   # Applies +180/-13 LOC thin adapter to clean upstream NCCL v2.32.7
+│   └── tests/                                # ConnectX-7 hardware probe, unified pool ablation, 2-node SymmEP E2E
+├── vcomm_nccl/                               # Thin-adapter VComm-NCCL source tree (+180/-13 LOC on NCCL v2.32.7)
 ├── benchmarks/
 │   ├── Makefile                              # Builds all 6 C++/CUDA hardware benchmarks
 │   ├── vcomm_invariant_rkey_bench.cpp        # ConnectX-7 Indirect MKey + UMR + Fencing microbenchmark

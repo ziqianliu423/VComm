@@ -1,5 +1,6 @@
 # Build artifacts
 build/
+vcomm_pool/build/
 vcomm_nccl/build/
 benchmarks/build/
 benchmarks/vcomm_invariant_rkey_bench

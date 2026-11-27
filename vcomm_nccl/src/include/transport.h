@@ -148,8 +148,6 @@ struct ncclTransportComm {
                                 void* reqBuff, int reqSize, void* respBuff, int respSize, int* done);
   ncclResult_t (*proxyDeregister)(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                   void* reqBuff, int reqSize, int* done);
-  ncclResult_t (*proxySuspendMr)(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState, int* done);
-  ncclResult_t (*proxyResumeMr)(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState, int* done);
 };
 
 struct ncclTransport {

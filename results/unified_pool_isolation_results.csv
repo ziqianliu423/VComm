@@ -1,0 +1,14 @@
+experiment,config,nccl_diff_loc,reclaimed_mb,reclaim_pct,residual_mb,suspend_ms,resume_ms,total_ms,speedup_vs_base,cuda_graph_pass,ar_bw_gbps,p2p_bw_gbps
+2node_nccl_8comm_16ch,Upstream_NCCL_2.32.7,0,768.0,19.83,3652.0,514.827,221.038,735.865,,25/25,11.50,21.42
+2node_nccl_8comm_16ch,Monolithic_VComm_Legacy,+1671/-438,3072.0,99.94,550.0,12.628,5.781,18.409,,25/25,11.50,21.45
+2node_nccl_8comm_16ch,ThinPool_0_BaseOnly,+180/-13,3870.0,99.95,550.0,543.393,279.860,823.253,1.00x,25/25,11.50,21.48
+2node_nccl_8comm_16ch,ThinPool_1_Opt1Arena,+180/-13,3870.0,99.95,550.0,67.756,77.480,145.236,5.67x,25/25,11.50,21.31
+2node_nccl_8comm_16ch,ThinPool_2_Opt2Slab,+180/-13,3870.0,99.95,550.0,29.919,39.874,69.792,11.80x,25/25,11.50,21.46
+2node_nccl_8comm_16ch,ThinPool_3_Opt3Umbrella,+180/-13,3870.0,99.95,550.0,10.761,9.258,20.018,41.13x,25/25,11.50,21.41
+2node_nccl_8comm_16ch,ThinPool_4_FullBatch,+180/-13,3870.0,99.95,550.0,10.907,4.975,15.881,51.84x,25/25,11.50,21.48
+2node_nccl_8comm_16ch,FinalRepoVerify_FullBatch,+180/-13,3870.0,99.95,550.0,10.929,5.063,15.992,51.48x,25/25,11.50,21.40
+2node_symmep_4gb_same_so,SymmEP_4GiB_32LayerGraph,0,4098.0,99.95,2.0,4.554,7.192,11.746,,6/6,,
+single_proc_mixed_6752mb,0_Base_MechanismOnly,0,6752.0,99.97,2.0,90.150,65.911,156.061,1.00x,ALL_PASS,,
+single_proc_mixed_6752mb,1_Opt1_PayloadArena,0,6752.0,100.00,0.0,30.307,42.592,72.899,2.14x,ALL_PASS,,
+single_proc_mixed_6752mb,2_Opt2_SuperSlabVMM,0,6752.0,100.00,0.0,14.492,23.441,37.933,4.11x,ALL_PASS,,
+single_proc_mixed_6752mb,3_Opt3_UmbrellaOvlp,0,6752.0,100.00,0.0,10.418,14.905,25.323,6.16x,ALL_PASS,,

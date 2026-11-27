@@ -20,7 +20,8 @@ OBJDIR := $(BUILDDIR)/obj/device
 MANIFEST := $(OBJDIR)/manifest
 DEVGLUE_OBJ  := $(OBJDIR)/device_glue.o
 
-INCFLAGS  = -I. -I.. -I$(BUILDDIR)/include -I../include -I../include/plugin
+VCOMM_POOL_DIR ?= $(abspath $(CURDIR)/../../../vcomm_pool)
+INCFLAGS  = -I. -I.. -I$(BUILDDIR)/include -I../include -I../include/plugin -I$(VCOMM_POOL_DIR)/include
 NVCUFLAGS += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
 CXXFLAGS  += $(INCFLAGS)
 

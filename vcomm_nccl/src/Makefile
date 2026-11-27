@@ -99,7 +99,9 @@ LIBOBJ     := $(LIBSRCFILES:%.cc=$(OBJDIR)/%.o)
 BINOBJ     := $(BINSRCFILES:%.cc=$(OBJDIR)/%.o) $(OBJDIR)/ras/ras_param_client.o
 PARAMBINOBJ     := $(PARAMBINSRCFILES:%.cc=$(OBJDIR)/%.o)
 DEPFILES   := $(LIBOBJ:%.o=%.d) $(BINOBJ:%.o=%.d) $(PARAMBINOBJ:%.o=%.d)
-LDFLAGS    += -L${CUDA_LIB} -l$(CUDARTLIB) -lpthread -lrt -ldl
+VCOMM_POOL_DIR ?= $(abspath $(CURDIR)/../../vcomm_pool)
+CXXFLAGS   += -I$(VCOMM_POOL_DIR)/include
+LDFLAGS    += -L${CUDA_LIB} -l$(CUDARTLIB) -L$(VCOMM_POOL_DIR)/build -lvcomm_pool -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(VCOMM_POOL_DIR)/build -Wl,-rpath-link,${CUDA_LIB} -lpthread -lrt -ldl
 INCPLUGIN  := include/plugin
 
 DEVMANIFEST := $(BUILDDIR)/obj/device/manifest

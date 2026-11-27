@@ -14,6 +14,10 @@
 #include "utils.h"
 #include "p2p.h"
 #include "mem_manager.h"
+#ifndef VCOMM_POOL_NO_VERBS_INCLUDE
+#define VCOMM_POOL_NO_VERBS_INCLUDE
+#endif
+#include "vcomm_pool.h"
 struct ncclComm;
 #include "os.h"
 #include <memory>
@@ -319,6 +323,13 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
   CUmemGenericAllocationHandle handle;
   int cudaDev;
   int flag = 0;
+  if (manager != nullptr && manager->vcommPool != nullptr && type != CU_MEM_HANDLE_TYPE_FABRIC &&
+      (memType == ncclMemScratch || (memType == ncclMemOffload && handlep == NULL))) {
+    uint32_t vflags = (memType == ncclMemScratch) ? VCOMM_ALLOC_SCRATCH : VCOMM_ALLOC_STATEFUL;
+    if (vcommPoolAlloc(manager->vcommPool, size, vflags, ptr, NULL, handlep) == VCOMM_SUCCESS) {
+      return ncclSuccess;
+    }
+  }
   CUDACHECK(cudaGetDevice(&cudaDev));
   CUCHECK(cuDeviceGet(&currentDev, cudaDev));
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -328,52 +339,26 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
   // Query device to see if RDMA support is available
   CUCHECK(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, currentDev));
   if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;
-  size_t requestedSize = size;
-  // VComm Control-Plane Compaction: pack small local non-shareable ncclMemOffload structs
-  // into a shared 2 MiB persistent device pool (eliminates 99.94% VMM 2 MiB padding bloat
-  // and achieves true 0-byte PCIe copy during communicator suspend/resume).
-  if (manager != nullptr && handlep == NULL && memType == ncclMemOffload &&
-      type != CU_MEM_HANDLE_TYPE_FABRIC && requestedSize > 0) {
-    void* compactPtr = nullptr;
-    NCCLCHECK(ncclVCommTryAllocCtrlPool(manager, requestedSize, cudaDev, &compactPtr));
-    if (compactPtr != nullptr) {
-      *ptr = compactPtr;
-      TRACE(NCCL_ALLOC, "CuMem CtrlCompact Alloc req %zu pointer %p", requestedSize, *ptr);
-      return ncclSuccess;
-    }
-  }
   CUCHECK(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
   ALIGN_SIZE(size, granularity);
   /* Allocate the physical memory on the device */
   CUCHECK(cuMemCreate(&handle, size, &prop, 0));
-  /* Reserve virtual address from VComm contiguous communicator VA slab when eligible */
-  *ptr = nullptr;
-  bool usedCommSlab = false;
-  if (manager != nullptr && memType != ncclMemPersist && type != CU_MEM_HANDLE_TYPE_FABRIC) {
-    if (ncclVCommReserveCommSlabVa(manager, size, granularity, ptr) == ncclSuccess && *ptr != nullptr) {
-      usedCommSlab = true;
-    }
-  }
-  if (!usedCommSlab) {
-    CUCHECK(cuMemAddressReserve((CUdeviceptr*)ptr, size, granularity, 0, 0));
-  }
+  /* Reserve a virtual address range */
+  CUCHECK(cuMemAddressReserve((CUdeviceptr*)ptr, size, granularity, 0, 0));
   /* Map the virtual address range to the physical allocation and set access permissions */
   NCCLCHECK(ncclCuMemMapAndSetAccess(*ptr, size, handle, currentDev));
   if (handlep) *handlep = handle;
-  TRACE(NCCL_ALLOC, "CuMem Alloc Size %zu (req %zu) pointer %p handle %llx slab=%d", size, requestedSize, *ptr, handle,
-        (int)usedCommSlab);
+  TRACE(NCCL_ALLOC, "CuMem Alloc Size %zu pointer %p handle %llx", size, *ptr, handle);
   /* Track allocation in memory manager */
   if (manager != nullptr) {
-    ncclMemTrack(manager, *ptr, size, handle, type, memType, requestedSize);
+    ncclMemTrack(manager, *ptr, size, handle, type, memType);
   }
   return result;
 }
 
 static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
   if (ptr == NULL) return ncclSuccess;
-  if (ncclVCommTryFreeCtrlPool(ptr, manager)) {
-    return ncclSuccess;
-  }
+  if (vcommPoolTryFree(ptr) == VCOMM_SUCCESS) return ncclSuccess;
   ncclResult_t result = ncclSuccess;
   size_t totalSize = 0;
   struct ncclMemUntrackInfo info = {};
@@ -382,16 +367,6 @@ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manag
   // by a suspend.  In that case the cuMem release functions below would fail, so we must skip them.
   if (manager != nullptr) {
     NCCLCHECKGOTO(ncclMemUntrackDynamic(manager, ptr, &info), result, fail);
-  }
-
-  if (info.memType != ncclMemPersist && info.fromCommSlab) {
-    // Virtual address belongs to manager->vaSlabBase (freed once in ncclMemManagerDestroy).
-    // Only unmap/release dedicated handle if active and not coalesced into a SuperSlab.
-    if (info.dynMemState == ncclDynMemStateActive && !info.coveredBySuperSlab && info.dynMemHandle != 0) {
-      CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)ptr, info.dynMemSize));
-      CUCHECKIGNORE(cuMemRelease(info.dynMemHandle));
-    }
-    return ncclSuccess;
   }
 
   if (info.memType != ncclMemPersist && info.dynMemState == ncclDynMemStateReleased) {

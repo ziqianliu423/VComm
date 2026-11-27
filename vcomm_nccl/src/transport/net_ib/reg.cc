@@ -6,9 +6,22 @@
  *************************************************************************/
 
 #include "common.h"
+#ifndef VCOMM_POOL_NO_VERBS_INCLUDE
+#define VCOMM_POOL_NO_VERBS_INCLUDE
+#endif
+#include "vcomm_pool.h"
 
 ncclResult_t ncclIbRegMrDmaBufInternal2(ncclIbNetCommDevBase* base, void* data, size_t size, int type, uint64_t offset,
                                         int fd, uint64_t mrFlags, ibv_mr** mhandle) {
+  if (type == NCCL_PTR_CUDA) {
+    unsigned int vflags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+    if (ncclIbRelaxedOrderingEnabled && (mrFlags & NCCL_NET_MR_FLAG_FORCE_SO) == 0) vflags |= IBV_ACCESS_RELAXED_ORDERING;
+    struct ibv_mr* vmr = nullptr;
+    if (vcommPoolTryRegMr(base->pd, data, size, vflags, VCOMM_MR_MODE_UMBRELLA_VALID, &vmr) == VCOMM_SUCCESS) {
+      *mhandle = vmr;
+      return ncclSuccess;
+    }
+  }
   static thread_local uintptr_t pageSize = 0;
   if (pageSize == 0) pageSize = sysconf(_SC_PAGESIZE);
   struct ncclIbMrCache* cache = &ncclIbDevs[base->ibDevN].mrCache;
@@ -100,6 +113,7 @@ ncclResult_t ncclIbRegMr(void* comm, void* data, size_t size, int type, void** m
 }
 
 ncclResult_t ncclIbDeregMrInternal(ncclIbNetCommDevBase* base, ibv_mr* mhandle) {
+  if (vcommPoolTryDeregMr(mhandle) == VCOMM_SUCCESS) return ncclSuccess;
   struct ncclIbMrCache* cache = &ncclIbDevs[base->ibDevN].mrCache;
   std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
   for (int i = 0; i < cache->population; i++) {

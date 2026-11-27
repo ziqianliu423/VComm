@@ -32,6 +32,7 @@ typedef CUmemFabricHandle_v1 CUmemFabricHandle;
 #endif
 
 struct ncclComm;
+struct vcommPool;
 
 // Initial capacity for exported peers array
 #define NCCL_MEM_EXPORT_PEERS_INIT 8
@@ -76,20 +77,15 @@ typedef struct ncclDynMemImportDesc {
 // Individual tracked memory entry (only track scratch and offload allocations)
 typedef struct ncclDynMemEntry {
   void* ptr;           // GPU virtual address
-  size_t size;          // VMM physical allocation size (granularity-aligned)
-  size_t payloadSize;   // Actual live payload bytes requested before VMM alignment
+  size_t size;          // Allocation size
   CUmemGenericAllocationHandle handle;        // Physical memory handle
   CUmemAllocationHandleType handleType;
   ncclMemType_t memType;
   ncclDynMemState_t state;
   int cudaDev;
 
-  // CPU backup for rare non-compacted OFFLOAD entries (e.g. shareable P2P or >256 KB fallback)
+  // CPU backup for OFFLOAD type memory
   void* cpuBackup;     // Host memory for offloaded data
-
-  // VComm SuperSlab tracking: contiguous virtual slab & coalesced physical VMM handle
-  bool fromCommSlab;
-  bool coveredBySuperSlab;
 
   // Ownership type and type-specific data
   bool isImportedFromPeer;  // true if this is a peer-imported buffer
@@ -115,24 +111,6 @@ typedef struct ncclDynMemP2pHandleInfo {
   };
 } ncclDynMemP2pHandleInfo;
 
-// Coalesced physical VMM SuperSlab covering a contiguous VA run of a communicator
-typedef struct ncclVCommSuperSlab {
-  CUdeviceptr vaBase;
-  size_t bytes;
-  CUmemGenericAllocationHandle handle;
-} ncclVCommSuperSlab;
-
-// Temporary Umbrella DMA-BUF MR held during Resume to populate mrCache in O(1)
-typedef struct ncclVCommTempUmbrellaMr {
-  int netDev;
-  void* slabBase;
-  void* netComm;
-  void* mhandle;
-} ncclVCommTempUmbrellaMr;
-
-#define NCCL_VCOMM_MAX_SUPER_SLABS 16
-#define NCCL_VCOMM_MAX_UMBRELLA_MRS 32
-
 // Memory manager attached to ncclComm
 typedef struct ncclMemManager {
   ncclDynMemEntry* entries;  // Linked list of tracked allocations, only track scratch and offload allocations
@@ -148,23 +126,10 @@ typedef struct ncclMemManager {
   size_t totalScratchImported;
   size_t totalOffload;
   size_t totalOffloadImported;
-  size_t totalOffloadPayload;
   size_t cpuBackupUsage;
 
-  // Contiguous communicator virtual address slab (zero physical HBM when unmapped)
-  CUdeviceptr vaSlabBase;
-  size_t vaSlabCap;
-  size_t vaSlabOffset;
-
-  // Active coalesced physical VMM SuperSlabs after Resume
-  ncclVCommSuperSlab superSlabs[NCCL_VCOMM_MAX_SUPER_SLABS];
-  int numSuperSlabs;
-
-  // Temporary Umbrella DMA-BUF MRs registered during Resume
-  ncclVCommTempUmbrellaMr tempUmbrellaMrs[NCCL_VCOMM_MAX_UMBRELLA_MRS];
-  int numTempUmbrellaMrs;
-
   int commCudaDev;
+  struct vcommPool* vcommPool;
 } ncclMemManager;
 
 struct ncclMemManagerTask {
@@ -180,7 +145,7 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm);
 
 // Track a new allocation
 ncclResult_t ncclMemTrack(struct ncclMemManager* manager, void* ptr, size_t size, CUmemGenericAllocationHandle handle,
-                          CUmemAllocationHandleType handleType, ncclMemType_t memType, size_t payloadSize = 0);
+                          CUmemAllocationHandleType handleType, ncclMemType_t memType);
 
 // Track imported allocation from peer
 ncclResult_t ncclMemTrackImportFromPeer(struct ncclMemManager* manager, void* ptr, size_t size,
@@ -192,23 +157,7 @@ struct ncclMemUntrackInfo {
   ncclMemType_t memType;          // ncclMemPersist if no dynamic entry existed
   ncclDynMemState_t dynMemState;  // only meaningful when memType != ncclMemPersist
   size_t dynMemSize;              // only meaningful when memType != ncclMemPersist
-  CUmemGenericAllocationHandle dynMemHandle;
-  bool fromCommSlab;
-  bool coveredBySuperSlab;
 };
-
-// VComm Control-Plane Compaction (packs small local ncclMemOffload structs into shared 2 MiB persistent slabs)
-ncclResult_t ncclVCommTryAllocCtrlPool(struct ncclMemManager* manager, size_t requestedSize, int cudaDev,
-                                       void** outPtr);
-bool ncclVCommTryFreeCtrlPool(void* ptr, struct ncclMemManager* manager);
-
-// VComm SuperSlab VA reservation & Umbrella DMA-BUF MR helpers
-ncclResult_t ncclVCommReserveCommSlabVa(struct ncclMemManager* manager, size_t size, size_t granularity, void** outPtr);
-bool ncclVCommQuerySuperSlab(struct ncclMemManager* manager, const void* ptr, size_t size, void** outSlabBase,
-                             size_t* outSlabBytes);
-bool ncclVCommHasUmbrellaMr(struct ncclMemManager* manager, int netDev, const void* slabBase);
-void ncclVCommRecordUmbrellaMr(struct ncclMemManager* manager, int netDev, void* slabBase, void* netComm,
-                               void* mhandle);
 
 // Untrack a dynamic (scratch/offload) allocation: removes its linked-list entry if present,
 // updates the dynamic counters, and reports what was found in info. Persistent memory has no

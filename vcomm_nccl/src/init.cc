@@ -809,8 +809,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
     NCCLCHECKGOTO(ncclCudaHostCalloc(&comm->hostCountersBlock, 1), ret, fail);
     ncclCommPushCudaHostFree(comm, comm->hostCountersBlock);
     // Allocate this communicator's device counter block.
-    NCCLCHECKGOTO(ncclCudaCallocAsync(&comm->deviceCountersBlock, 1, deviceStream, comm->memManager, ncclMemOffload),
-                  ret, fail);
+    NCCLCHECKGOTO(ncclCudaCallocAsync(&comm->deviceCountersBlock, 1, deviceStream, comm->memManager, ncclMemOffload), ret, fail);
     ncclCommPushCudaFree(comm, comm->deviceCountersBlock);
     tmpCommAndChans.comm.progressCounters = comm->deviceCountersBlock;
     // Capture a CPU/GPU clock offset for optional timestamp consumers,
@@ -821,9 +820,8 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   }
 
   if (comm->denseToUserRank != nullptr) {
-    NCCLCHECKGOTO(
-      ncclCudaCallocAsync(&tmpCommAndChans.comm.denseToUserRank, nRanks, deviceStream, comm->memManager, ncclMemOffload),
-      ret, fail);
+    NCCLCHECKGOTO(ncclCudaCallocAsync(&tmpCommAndChans.comm.denseToUserRank, nRanks, deviceStream, comm->memManager, ncclMemOffload),
+                  ret, fail);
     ncclCommPushCudaFree(comm, tmpCommAndChans.comm.denseToUserRank);
     NCCLCHECKGOTO(ncclCudaMemcpyAsync(tmpCommAndChans.comm.denseToUserRank, comm->denseToUserRank, nRanks,
                                       deviceStream),

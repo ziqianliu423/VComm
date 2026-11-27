@@ -1369,9 +1369,8 @@ fail:
   goto exit;
 }
 
-const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init",  "SharedInit", "Setup",   "Connect",  "Start",      "Close",
-                                     "Abort",   "Stop",  "GetFd",      "QueryFd", "Register", "Deregister", "SuspendMr",
-                                     "ResumeMr"};
+const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init", "SharedInit", "Setup",   "Connect",  "Start",     "Close",
+                                     "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister"};
 ncclResult_t ncclProxyCallAsync(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, int type, void* reqBuff,
                                 int reqSize, int respSize, void* opId) {
   struct ncclSocket* sock;
@@ -1664,14 +1663,6 @@ static ncclResult_t proxyProgressAsync(struct ncclProxyAsyncOp* op, struct ncclP
           "proxyProgressAsync::ncclProxyMsgDeregister opId=%p op.reqBuff=%p, op->reqSize=%d, op->respSize=%d", op->opId,
           op->reqBuff, op->reqSize, op->respSize);
     res = op->connection->tcomm->proxyDeregister(op->connection, proxyState, op->reqBuff, op->reqSize, &done);
-  } else if (op->type == ncclProxyMsgSuspendMr) {
-    res = op->connection->tcomm->proxySuspendMr ?
-            op->connection->tcomm->proxySuspendMr(op->connection, proxyState, &done) :
-            ncclSuccess;
-  } else if (op->type == ncclProxyMsgResumeMr) {
-    res = op->connection->tcomm->proxyResumeMr ?
-            op->connection->tcomm->proxyResumeMr(op->connection, proxyState, &done) :
-            ncclSuccess;
   } else {
     return ncclInternalError;
   }
@@ -1787,8 +1778,6 @@ static bool proxyMatchOpType(int type) {
   case ncclProxyMsgGetFd:
   case ncclProxyMsgRegister:
   case ncclProxyMsgDeregister:
-  case ncclProxyMsgSuspendMr:
-  case ncclProxyMsgResumeMr:
     return true;
   default:
     return false;

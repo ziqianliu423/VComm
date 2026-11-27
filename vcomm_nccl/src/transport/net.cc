@@ -19,8 +19,6 @@
 #include "compiler.h"
 #include "register_inline.h"
 
-extern int64_t ncclParamVCommNetOffloadEnable();
-
 static_assert(sizeof(ncclNetHandle_t) <= CONNECT_SIZE, "NET Connect info is too large");
 
 #define NCCL_NET_MAP_HOSTMEM 0
@@ -692,10 +690,10 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      bool canOffloadShared = (sameProcess && ncclCuMemEnable() && ncclParamVCommNetOffloadEnable());
-      ncclMemType_t sharedMemType = canOffloadShared ? ncclMemScratch : ncclMemPersist;
+      bool canOffload = (sameProcess && ncclCuMemEnable());
       NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff, -1,
-                                               canOffloadShared ? proxyState->memManager : nullptr, sharedMemType));
+                                               canOffload ? proxyState->memManager : nullptr,
+                                               canOffload ? ncclMemScratch : ncclMemPersist));
     } else {
       NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
     }
@@ -968,12 +966,12 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     if (resources->shared == 0) {
       if (!map->sameProcess || ncclCuMemEnable()) {
         ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
-        bool canSuspendDevMem =
-          map->sameProcess && resources->sameDevice && ncclCuMemEnable() && ncclParamVCommNetOffloadEnable();
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(
-          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, canSuspendDevMem ? proxyState->memManager : nullptr,
-          canSuspendDevMem ? ncclMemScratch : ncclMemPersist));
+        bool canOffload = (map->sameProcess && resources->sameDevice && ncclCuMemEnable());
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
+                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1,
+                                                 canOffload ? proxyState->memManager : nullptr,
+                                                 canOffload ? ncclMemScratch : ncclMemPersist));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                  proxyState->memManager));
@@ -1152,11 +1150,12 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
     if (resources->shared == 0) {
       if (ncclCuMemEnable()) {
-        bool canSuspendDevMem = map->sameProcess && resources->sameDevice && ncclParamVCommNetOffloadEnable();
-        NCCLCHECK(ncclP2pAllocateShareableBuffer(
-          map->mems[NCCL_NET_MAP_DEVMEM].size, 0, &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-          (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1, canSuspendDevMem ? proxyState->memManager : nullptr,
-          canSuspendDevMem ? ncclMemScratch : ncclMemPersist));
+        bool canOffload = (map->sameProcess && resources->sameDevice);
+        NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
+                                                 &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1,
+                                                 canOffload ? proxyState->memManager : nullptr,
+                                                 canOffload ? ncclMemScratch : ncclMemPersist));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                  proxyState->memManager));
@@ -1242,9 +1241,8 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     }
 
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && resources->mhandles[p]) {
+      if (resources->buffers[p]) {
         NCCLCHECK(proxyState->ncclNet->deregMr(resources->netSendComm, resources->mhandles[p]));
-        resources->mhandles[p] = NULL;
       }
     }
     struct connectMapMem* mems = resources->map.mems;
@@ -1298,9 +1296,8 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
 
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && resources->mhandles[p]) {
+      if (resources->buffers[p]) {
         NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[p]));
-        resources->mhandles[p] = NULL;
       }
     }
     struct connectMapMem* mems = resources->map.mems;
@@ -2144,169 +2141,11 @@ static ncclResult_t recvProxyDeregBuffer(struct ncclProxyConnection* connection,
   return ncclSuccess;
 }
 
-static ncclResult_t sendProxySuspendMr(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
-                                       int* done) {
-  struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
-  if (resources && connection->state == connConnected && ncclCuMemEnable() &&
-      resources->map.sameProcess && resources->sameDevice) {
-    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && NCCL_NET_MAP_DEV_MEM(&resources->map, buffs[p]) && resources->mhandles[p] != NULL) {
-        NCCLCHECK(proxyState->ncclNet->deregMr(resources->netSendComm, resources->mhandles[p]));
-        resources->mhandles[p] = NULL;
-        connection->mhandles[p] = NULL;
-      }
-    }
-  }
-  *done = 1;
-  return ncclSuccess;
-}
-
-static ncclResult_t recvProxySuspendMr(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
-                                       int* done) {
-  struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
-  if (resources && connection->state == connConnected && ncclCuMemEnable() &&
-      resources->map.sameProcess && resources->sameDevice) {
-    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && NCCL_NET_MAP_DEV_MEM(&resources->map, buffs[p]) && resources->mhandles[p] != NULL) {
-        NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[p]));
-        resources->mhandles[p] = NULL;
-        connection->mhandles[p] = NULL;
-      }
-    }
-  }
-  *done = 1;
-  return ncclSuccess;
-}
-
-static ncclResult_t sendProxyResumeMr(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
-                                      int* done) {
-  struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
-  if (resources && connection->state == connConnected && ncclCuMemEnable() &&
-      resources->map.sameProcess && resources->sameDevice) {
-    CUDACHECK(cudaSetDevice(proxyState->cudaDev));
-    struct connectMap* map = &resources->map;
-    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && NCCL_NET_MAP_DEV_MEM(map, buffs[p]) && resources->mhandles[p] == NULL) {
-        void* slabBase = nullptr;
-        size_t slabBytes = 0;
-        bool inSlab = ncclVCommQuerySuperSlab(proxyState->memManager, resources->buffers[p], resources->buffSizes[p],
-                                              &slabBase, &slabBytes);
-#if CUDA_VERSION >= 11070
-        if (inSlab && resources->useDmaBuf) {
-          if (!ncclVCommHasUmbrellaMr(proxyState->memManager, resources->netDev, slabBase)) {
-            int dmabuf_fd = -1;
-            size_t dmaBufSize = slabBytes;
-            ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
-            CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)slabBase, dmaBufSize,
-                                                  CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                                  getHandleForAddressRangeFlags(resources->useGdr)));
-            void* umbHandle = NULL;
-            ncclResult_t umbRes = proxyState->ncclNet->regMrDmaBuf(
-              resources->netSendComm, slabBase, slabBytes, NCCL_PTR_CUDA, 0ULL, dmabuf_fd, &umbHandle);
-            (void)close(dmabuf_fd);
-            NCCLCHECK(umbRes);
-            ncclVCommRecordUmbrellaMr(proxyState->memManager, resources->netDev, slabBase, resources->netSendComm,
-                                      umbHandle);
-          }
-          // Instant O(1) mrCache hit (zero cuMemGetHandleForAddressRange & zero ibv_reg_dmabuf_mr syscalls!)
-          NCCLCHECK(proxyState->ncclNet->regMr(resources->netSendComm, resources->buffers[p], resources->buffSizes[p],
-                                               NCCL_PTR_CUDA, &resources->mhandles[p]));
-        } else if (resources->useDmaBuf) {
-          int dmabuf_fd = -1;
-          size_t dmaBufSize = resources->buffSizes[p];
-          ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
-          CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)resources->buffers[p], dmaBufSize,
-                                                CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                                getHandleForAddressRangeFlags(resources->useGdr)));
-          ncclResult_t dmaBufRegRes = proxyState->ncclNet->regMrDmaBuf(
-            resources->netSendComm, resources->buffers[p], resources->buffSizes[p], NCCL_PTR_CUDA, 0ULL, dmabuf_fd,
-            &resources->mhandles[p]);
-          (void)close(dmabuf_fd);
-          NCCLCHECK(dmaBufRegRes);
-        } else
-#endif
-        {
-          NCCLCHECK(proxyState->ncclNet->regMr(resources->netSendComm, resources->buffers[p], resources->buffSizes[p],
-                                               NCCL_PTR_CUDA, &resources->mhandles[p]));
-        }
-        if (resources->netDeviceHandle && proxyState->ncclNet->getDeviceMr) {
-          NCCLCHECK(proxyState->ncclNet->getDeviceMr(resources->netSendComm, resources->mhandles[p],
-                                                     &connection->mhandles[p]));
-        }
-      }
-    }
-  }
-  *done = 1;
-  return ncclSuccess;
-}
-
-static ncclResult_t recvProxyResumeMr(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
-                                      int* done) {
-  struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
-  if (resources && connection->state == connConnected && ncclCuMemEnable() &&
-      resources->map.sameProcess && resources->sameDevice) {
-    CUDACHECK(cudaSetDevice(proxyState->cudaDev));
-    struct connectMap* map = &resources->map;
-    for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p] && NCCL_NET_MAP_DEV_MEM(map, buffs[p]) && resources->mhandles[p] == NULL) {
-        void* slabBase = nullptr;
-        size_t slabBytes = 0;
-        bool inSlab = ncclVCommQuerySuperSlab(proxyState->memManager, resources->buffers[p], resources->buffSizes[p],
-                                              &slabBase, &slabBytes);
-#if CUDA_VERSION >= 11070
-        if (inSlab && resources->useDmaBuf) {
-          if (!ncclVCommHasUmbrellaMr(proxyState->memManager, resources->netDev, slabBase)) {
-            int dmabuf_fd = -1;
-            size_t dmaBufSize = slabBytes;
-            ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
-            CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)slabBase, dmaBufSize,
-                                                  CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                                  getHandleForAddressRangeFlags(resources->useGdr)));
-            void* umbHandle = NULL;
-            ncclResult_t umbRes = proxyState->ncclNet->regMrDmaBuf(
-              resources->netRecvComm, slabBase, slabBytes, NCCL_PTR_CUDA, 0ULL, dmabuf_fd, &umbHandle);
-            (void)close(dmabuf_fd);
-            NCCLCHECK(umbRes);
-            ncclVCommRecordUmbrellaMr(proxyState->memManager, resources->netDev, slabBase, resources->netRecvComm,
-                                      umbHandle);
-          }
-          // Instant O(1) mrCache hit (zero cuMemGetHandleForAddressRange & zero ibv_reg_dmabuf_mr syscalls!)
-          NCCLCHECK(proxyState->ncclNet->regMr(resources->netRecvComm, resources->buffers[p], resources->buffSizes[p],
-                                               NCCL_PTR_CUDA, &resources->mhandles[p]));
-        } else if (resources->useDmaBuf) {
-          int dmabuf_fd = -1;
-          size_t dmaBufSize = resources->buffSizes[p];
-          ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
-          CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)resources->buffers[p], dmaBufSize,
-                                                CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                                getHandleForAddressRangeFlags(resources->useGdr)));
-          ncclResult_t dmaBufRegRes = proxyState->ncclNet->regMrDmaBuf(
-            resources->netRecvComm, resources->buffers[p], resources->buffSizes[p], NCCL_PTR_CUDA, 0ULL, dmabuf_fd,
-            &resources->mhandles[p]);
-          (void)close(dmabuf_fd);
-          NCCLCHECK(dmaBufRegRes);
-        } else
-#endif
-        {
-          NCCLCHECK(proxyState->ncclNet->regMr(resources->netRecvComm, resources->buffers[p], resources->buffSizes[p],
-                                               NCCL_PTR_CUDA, &resources->mhandles[p]));
-        }
-        if (resources->netDeviceType != NCCL_NET_DEVICE_HOST && proxyState->ncclNet->getDeviceMr) {
-          NCCLCHECK(proxyState->ncclNet->getDeviceMr(resources->netRecvComm, resources->mhandles[p],
-                                                     &connection->mhandles[p]));
-        }
-      }
-    }
-  }
-  *done = 1;
-  return ncclSuccess;
-}
-
 struct ncclTransport netTransport = {
   "NET",
   canConnect,
   {sendSetup, sendConnect, sendFree, proxySharedInit, sendProxySetup, sendProxyConnect, sendProxyFree,
-   sendProxyProgress, sendProxyRegBuffer, sendProxyDeregBuffer, sendProxySuspendMr, sendProxyResumeMr},
+   sendProxyProgress, sendProxyRegBuffer, sendProxyDeregBuffer},
   {recvSetup, recvConnect, recvFree, proxySharedInit, recvProxySetup, recvProxyConnect, recvProxyFree,
-   recvProxyProgress, recvProxyRegBuffer, recvProxyDeregBuffer, recvProxySuspendMr, recvProxyResumeMr}
+   recvProxyProgress, recvProxyRegBuffer, recvProxyDeregBuffer}
 };

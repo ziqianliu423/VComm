@@ -329,6 +329,19 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
   CUCHECK(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, currentDev));
   if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;
   size_t requestedSize = size;
+  // VComm Control-Plane Compaction: pack small local non-shareable ncclMemOffload structs
+  // into a shared 2 MiB persistent device pool (eliminates 99.94% VMM 2 MiB padding bloat
+  // and achieves true 0-byte PCIe copy during communicator suspend/resume).
+  if (manager != nullptr && handlep == NULL && memType == ncclMemOffload &&
+      type != CU_MEM_HANDLE_TYPE_FABRIC && requestedSize > 0) {
+    void* compactPtr = nullptr;
+    NCCLCHECK(ncclVCommTryAllocCtrlPool(manager, requestedSize, cudaDev, &compactPtr));
+    if (compactPtr != nullptr) {
+      *ptr = compactPtr;
+      TRACE(NCCL_ALLOC, "CuMem CtrlCompact Alloc req %zu pointer %p", requestedSize, *ptr);
+      return ncclSuccess;
+    }
+  }
   CUCHECK(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
   ALIGN_SIZE(size, granularity);
   /* Allocate the physical memory on the device */
@@ -358,6 +371,9 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
 
 static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
   if (ptr == NULL) return ncclSuccess;
+  if (ncclVCommTryFreeCtrlPool(ptr, manager)) {
+    return ncclSuccess;
+  }
   ncclResult_t result = ncclSuccess;
   size_t totalSize = 0;
   struct ncclMemUntrackInfo info = {};

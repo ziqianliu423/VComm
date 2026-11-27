@@ -14,18 +14,17 @@ VComm decouples **upper-layer virtual communication contracts** (invariant GPU v
 
 ## Key Highlights (3-Node Hardware Testbed: 3× NVIDIA RTX 6000D 84GB + ConnectX-7 100GbE RoCE v2)
 
-### 1. Bilateral Multi-Node Offload (`VComm-NCCL`, 3 Nodes × 8 Communicators = `5,792 MB` / GPU)
+### 1. Bilateral Multi-Node Offload (`VComm-NCCL`, True Zero-Copy, 3 Nodes × 8 Communicators)
 
-| System | Dynamic Comm HBM | Reclaimed HBM | Leaked HBM in Sleep | Steady Suspend | Steady Resume | **Steady Total** | **Switching BW** | Pre-Captured CUDA Graphs |
-| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| `Destroy / Recreate` | 5,792 MB | 5,792 MB (100%) | 0 MB | 2,060.68 ms | 2,195.13 ms | 4,255.81 ms | 1.33 GiB/s | Must Re-Capture |
-| `Upstream NCCL 2.32.7` | 5,792 MB | 766 MB (13.2%) | 5,026 MB | 510.62 ms | 224.64 ms | 735.26 ms | 1.02 GiB/s | 33/33 Exact Pass |
-| `Ant ASystem AMem (2.27.5)` | 5,792 MB | 798 MB (13.8%) | 4,994 MB | 43.66 ms | 46.92 ms | 90.58 ms | 8.60 GiB/s | 33/33 Exact Pass |
-| **`VComm-NCCL` (Fair 798 MB Local-Only)** | 5,792 MB | 798 MB (13.8%) | 4,994 MB | **4.26 ms** | **3.17 ms** | **7.43 ms (`12.19×` faster than AMem)** | **104.9 GiB/s** | **33/33 Exact Pass** |
-| **`VComm-NCCL` (Full Offload, Ours)** | 5,792 MB | **5,790 MB (99.97%)** | **~2 MB** | **21.82 ms** | **8.67 ms** | **30.49 ms (`2.97×` faster than AMem)** | **185.4 GiB/s (`21.5×`↑)** | **33/33 Exact Pass** |
+| System | Active Comm HBM (Train) | Reclaimed HBM in Sleep | Leaked HBM in Sleep | PCIe Offload Copy | Steady Suspend | Steady Resume | **Steady Total** | Pre-Captured CUDA Graphs |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | :---: |
+| `Destroy / Recreate` | 5,792 MB | 5,792 MB | 0 MB | — | 2,060.68 ms | 2,195.13 ms | 4,255.81 ms | Must Re-Capture |
+| `Upstream NCCL 2.32.7` | 5,792 MB | 766 MB | 5,026 MB | 766 MB | 510.62 ms | 224.64 ms | 735.26 ms | 33/33 Exact Pass |
+| `Ant ASystem AMem (2.27.5)` | 5,792 MB | 798 MB | 4,994 MB | 798 MB | 43.66 ms | 46.92 ms | 90.58 ms | 33/33 Exact Pass |
+| **`VComm-NCCL` (Zero-Copy, Ours)** | **4,994 MB (`-798 MB`↑)** | **4,992 MB (`99.96%`)** | **~2 MB** | **`0 B` (`0 KB` Host RAM)** | **19.06 ms** | **8.28 ms** | **27.35 ms (`3.31×` faster than AMem)** | **33/33 Exact Pass** |
 
-- **Strictly dominates existing systems on both capacity and latency**: Even while reclaiming **`7.26×` more physical HBM** (`5,790 MB` vs `798 MB`), `VComm-NCCL` completes a full Suspend + Resume cycle in **`30.49 ms`** on 3 nodes (`20.33 ms` on 2 nodes × 8 comms; `3.69 ms` on 3 nodes × 1 comm)—beating `Ant ASystem AMem` (`90.58 ms`) by **`2.97×` in raw latency** and **`21.5×` in normalized switching bandwidth**.
-- **1,826×–2,191× PCIe Write-Amplification Reduction**: Strips 2 MiB VMM alignment padding to back up only live control-plane bytes (`436.88 KB` across 8 communicators instead of `768–798 MB`).
+- **True Zero-Copy Virtualization (`0 Byte` PCIe Transfer)**: Existing offloaders (`NCCL 2.32.7`, `Ant AMem`) suffer `1,826×` CUDA VMM 2 MiB padding bloat across `~384` tiny control-plane structs (`798 MB` allocated for only `435.34 KB` of live data) and then pay `46–250 ms` copying that bloat over PCIe. **VComm compacts all local small control-plane structs at allocation time into a single shared `2 MiB` persistent GPU slab (`798 MB → 2 MB`, `399×` compaction)**—saving **`798 MB` of HBM even during active training** while eliminating control-plane PCIe offloading completely (`0 B` copied, `0 KB` host staging RAM, `0` custom CUDA kernels).
+- **Strictly dominates on capacity and latency**: Reclaiming all `4,992 MB` of cross-node GPUDirect RDMA data-plane scratch (`SuperSlab` + `Umbrella DMA-BUF MR` + `Direct Proxy Call` + `Single Barrier`), `VComm-NCCL` finishes a full Suspend + Resume cycle in **`27.35 ms`** on 3 nodes (`17.55 ms` on 2 nodes × 8 comms; `14.04 ms` on 3 nodes × 4 comms; `3.23 ms` on 3 nodes × 1 comm)—**`3.31×` faster than `Ant ASystem AMem` (`90.58 ms`)** while leaving **`~2 MB` vs `4,994 MB`** residual HBM in sleep.
 
 ### 2. One-Sided Symmetric Heap Offload (`VComm-SymmEP`: `Invariant-RKey` + Hardware Fencing)
 - **100% Physical HBM Reclamation** across `512 MB – 8,192 MB` cross-node symmetric GPU VMM heaps (`EP=2` and `EP=3`) while keeping **both** symmetric virtual base `symBase` and remote `rkey` (`mlx5dv` Indirect MKey) **strictly invariant**.
@@ -33,23 +32,23 @@ VComm decouples **upper-layer virtual communication contracts** (invariant GPU v
 
 ### 3. Breaking the "Partial-Offload Cliff" in 3-Node Colocated MoE RL (`Rollout <-> Train`)
 
-| End-to-End System (`3× RTX 6000D 84GB`) | Leaked Train Comm HBM | Measured Paged KV Pool | Max Batch / Decode Waves (`160` GRPO seqs) | Rollout (s) | Bidirectional Switch (s) | Train (s) | **RL Step (s)** | **Cluster Throughput** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `No_Comm_Offload` | 12.32 GiB | 7.06 GiB | 64 seqs / 3 waves | 2.288 s | 0.000 s | 0.046 s | 2.335 s | 26,316.7 tok/s (`1.00×`) |
-| `Ant_ASystem_AMem` | 11.54 GiB | 7.84 GiB | 71 seqs / 3 waves | 2.288 s | 0.230 s | 0.046 s | 2.564 s | 23,962.0 tok/s (`0.91×` regression) |
-| `Upstream_NCCL_232` | 11.57 GiB | 7.81 GiB | 71 seqs / 3 waves | 2.288 s | 0.864 s | 0.047 s | 3.199 s | 19,206.4 tok/s (`0.73×` regression) |
-| `Destroy_Recreate` | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | 4.210 s | 0.053 s | 5.324 s | 11,539.9 tok/s (`0.44×`) |
-| **`VComm_Unified` (Ours)** | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | **0.061 s (`61.0 ms`)** | **0.047 s** | **1.168 s** | **52,583.7 tok/s (`2.00×–4.56×`↑)** |
+| End-to-End System (`3× RTX 6000D 84GB`) | Train Comm HBM | Leaked Comm HBM in Rollout | Measured Paged KV Pool | Max Batch / Decode Waves (`160` GRPO seqs) | Rollout (s) | Bidirectional Switch (s) | Train (s) | **RL Step (s)** | **Cluster Throughput** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `No_Comm_Offload` | 12.32 GiB | 12.32 GiB | 7.06 GiB | 64 seqs / 3 waves | 2.288 s | 0.000 s | 0.046 s | 2.335 s | 26,316.7 tok/s (`1.00×`) |
+| `Ant_ASystem_AMem` | 12.32 GiB | 11.54 GiB | 7.84 GiB | 71 seqs / 3 waves | 2.288 s | 0.230 s | 0.046 s | 2.564 s | 23,962.0 tok/s (`0.91×` regression) |
+| `Upstream_NCCL_232` | 12.32 GiB | 11.57 GiB | 7.81 GiB | 71 seqs / 3 waves | 2.288 s | 0.864 s | 0.047 s | 3.199 s | 19,206.4 tok/s (`0.73×` regression) |
+| `Destroy_Recreate` | 12.32 GiB | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | 4.210 s | 0.053 s | 5.324 s | 11,539.9 tok/s (`0.44×`) |
+| **`VComm_Unified` (Ours)** | **11.54 GiB (`-0.78 GiB`)** | **0.54 GiB** | **18.84 GiB (`2.67×`)** | **172 seqs / 1 wave** | **1.061 s** | **0.058 s (`58.5 ms`)** | **0.046 s** | **1.165 s** | **52,732.4 tok/s (`2.00×–4.57×`↑)** |
 
-> **Why Partial Offloaders Regress**: In memory-bandwidth-bound MoE decoding, partial offloaders (`Ant AMem`, `Upstream NCCL 2.32.7`) fail to offload cross-node RDMA buffers (`~4.9 GiB`) and one-sided symmetric EP heaps (`8.0 GiB`), reclaiming only `~0.78 GiB`. This fails to cross the KV-cache wave-consolidation threshold (stuck at 3 waves), paying switching overhead for zero rollout speedup. **VComm** frees `11.78 GiB/GPU`, expanding the Paged KV pool by **`2.67×`** (`7.06 → 18.84 GiB`) to collapse 3 waves into **1 wave** while switching the entire communication stack in **`61.0 ms`** (`5.2%` of iteration time).
+> **Why Partial Offloaders Regress**: In memory-bandwidth-bound MoE decoding, partial offloaders (`Ant AMem`, `Upstream NCCL 2.32.7`) fail to offload cross-node RDMA buffers (`~4.9 GiB`) and one-sided symmetric EP heaps (`8.0 GiB`), reclaiming only `~0.78 GiB`. This fails to cross the KV-cache wave-consolidation threshold (stuck at 3 waves), paying switching overhead for zero rollout speedup. **VComm** compacts control-plane bloat (`-0.78 GiB` during training!) and reclaims all `11.0+ GiB/GPU` of bilateral + symmetric RDMA data planes, expanding the Paged KV pool by **`2.67×`** (`7.06 → 18.84 GiB`) to collapse 3 waves into **1 wave** while switching the entire communication stack in **`58.5 ms`** (`5.0%` of iteration time).
 
 ### 4. Production 64-GPU (8 GPU/Node) Scale-Out Upgrades & Framework Hooks (Hardware-Verified)
 
 | Capability | Verification Workload | Key Measured Result | Verification |
 | :--- | :--- | :--- | :---: |
-| **Heterogeneous Orthogonal Barrier (`WithWorld` + Concurrent Threads)** | 3-Node triangle (`World`, `World_DP`, `World_EP`, `Pair_01`, `Pair_12`, `Pair_02`) passed in **adversarial cyclically-inverted order** | `100.00%` HBM reclaimed (`280 MB`), **`7.22 ms`** (`worldComm` single barrier) / **`7.67 ms`** (`worldComm=NULL` parallel subgroup barriers) | **Zero Deadlock, `graph_max_err = 0`** |
+| **Heterogeneous Orthogonal Barrier (`WithWorld` + Concurrent Threads)** | 3-Node triangle (`World`, `World_DP`, `World_EP`, `Pair_01`, `Pair_12`, `Pair_02`) passed in **adversarial cyclically-inverted order** | Active NCCL HBM compacted (`280 → 200.1 MB`), `99.93%` dynamic HBM reclaimed (`200 MB`), **`5.45 ms`** (`worldComm` single barrier) / **`6.77 ms`** (`worldComm=NULL` parallel subgroup barriers) | **Zero Deadlock, `graph_max_err = 0`** |
 | **Parallel Intra-Node NVLink P2P IPC Re-Import** | Multi-process `POSIX_FILE_DESCRIPTOR` UDS (`SCM_RIGHTS`) + `cuMemImportFromShareableHandle` + `cuMemMap` (`64` & `128` handles) | 64 handles (`256 MB`): **`28.82 → 15.22 ms` (`1.89×`)**; 128 handles (`512 MB`): **`59.81 → 30.97 ms` (`1.93×`)** on 1 GPU (scales further across 8 peer GPUs) | **100% Cross-Process Memory Pass** |
-| **PyTorch + DeepEP + `veRL`/`slime` Lifecycle Hooks** | Real 3-Node PyTorch `2.8.0+cu128` (`LD_PRELOAD=libvcomm_pg_hook.so:libnccl.so.2.32.7`), 3 heterogeneous `ProcessGroupNCCL` + `256 MB` ConnectX-7 `VCommDeepEPBuffer` + `torch.cuda.CUDAGraph` | **`offload_actor = 3.62 ms`** (`ep_fence = 2.08–4.99 µs`), **`onload_actor = 6.82 ms`** (`ep_umr = 4.23–4.53 µs`, **`rkey_sync = 0 B`**), **`10.44 ms` total**, `456 MB` reclaimed | **`rkey_invariant = TRUE`, `graph_recapture = 0`, `err = 0.0`** |
+| **PyTorch + DeepEP + `veRL`/`slime` Lifecycle Hooks** | Real 3-Node PyTorch `2.8.0+cu128` (`LD_PRELOAD=libvcomm_pg_hook.so:libnccl.so.2.32.7`), 3 heterogeneous `ProcessGroupNCCL` + `256 MB` ConnectX-7 `VCommDeepEPBuffer` + `torch.cuda.CUDAGraph` | Active NCCL compacted (`207.6 → 157.3 MB`), **`offload_actor = 3.52 ms`** (`ep_fence = 2.33–5.25 µs`), **`onload_actor = 6.40 ms`** (`ep_umr = 4.31–6.40 µs`, **`rkey_sync = 0 B`**), **`9.92 ms` total** | **`rkey_invariant = TRUE`, `graph_recapture = 0`, `err = 0.0`** |
 
 ---
 
@@ -72,7 +71,7 @@ flowchart TB
             B1["Zero-Copy GDRDMA Scratch Tracking (DEVMEM + SHARED)"]
             B2["2 GiB Contiguous VA SuperSlab + Parallel VMM (~912 → 8)"]
             B3["Single Umbrella DMA-BUF MR + O(1) mrCache Hit (~1280 → 8)"]
-            B4["Persistent Host Arena + Single Pack Kernel + Batch Barrier"]
+            B4["Control-Plane Compaction (798 MB → 2 MB, 0B PCIe) + Hetero Barrier"]
         end
     end
 
@@ -196,8 +195,9 @@ manager.onload_actor()   # Resumes NCCL SuperSlabs + Locally UMR-rebinds DeepEP 
 | Environment Variable | Default | Description |
 | :--- | :---: | :--- |
 | `NCCL_CUMEM_ENABLE` | `1` | Enables CUDA VMM allocation backend (required) |
+| `NCCL_VCOMM_CTRL_COMPACT_ENABLE` | `1` | Compacts local small control-plane structs (`~435 KB`) into a shared `2 MiB` persistent GPU pool (`-798 MB` active HBM, `0 B` PCIe offload) |
 | `NCCL_VCOMM_NET_OFFLOAD_ENABLE` | `1` | Zero-copy GPUDirect RDMA buffer + `mrCache` suspend/resume |
-| `NCCL_VCOMM_ARENA_ENABLE` | `1` | Persistent host pinned arena, GPU pack/unpack kernel, direct proxy call & batch barrier |
+| `NCCL_VCOMM_ARENA_ENABLE` | `1` | Enables fast direct proxy call, parallel VMM, and coalesced single/concurrent batch barriers |
 | `NCCL_VCOMM_SUPERSLAB_ENABLE` | `1` | Per-comm `2 GiB` contiguous VA reservation, physical `SuperSlab` coalescing & `Umbrella DMA-BUF MR` |
 
 ### Run Multi-Node Evaluations
@@ -228,7 +228,7 @@ Full reproduction details (including compiling the `Ant ASystem AMem` baseline) 
 
 **VComm** 通过 GPU VMM 与 ConnectX-7 NIC 页表协同虚拟化解决这一难题：
 1. **单边 `VComm-SymmEP`**：保留跨机一致对称虚拟基址 `symBase`，利用 ConnectX-7 非特权 DEVX 顶层 `Indirect MKey` 实现 **`Invariant-RKey`**，配合 `1.48 µs` 硬件 `Local_Inv` 防写围栏与 `2.83 µs` 本地 `UMR` 页表重绑，`8 GiB` 对称堆 `100%` 物理回收、纯本地 `2.58 ms` 唤醒、**跨机同步 `0 ms`**。
-2. **双边 `VComm-NCCL`**：打通跨机 GPUDirect RDMA 缓冲零拷贝释放，结合每通信组 `2 GiB` 连续虚拟池 **`SuperSlab`**、单次伞状 **`Umbrella DMA-BUF MR` + `O(1)` `mrCache` 命中**、常驻锁页 Arena 单核聚合、免 Socket 进程内直调与单次批量屏障，在 `3 机 × 8 组 (5,792 MB)` 下物理回收 **`5,790 MB (99.97%)`**，稳态热切换仅 **`30.49 ms`**（比仅回收 `798 MB` 的 `Ant AMem` 快 **`2.97×`**，同体量口径仅 **`7.43 ms`** 快 **`12.19×`**），驱动 3 节点训推一体 MoE RL 取得 **`52,583.7 tok/s`（`2.00×–4.56×` 端到端加速）**。
+2. **双边 `VComm-NCCL`（全链路 0 字节 PCIe 真零拷贝）**：分配期将零散小控制面结构体紧凑压入单块 `2 MiB` 持久页（`798 MB → 2 MB`，**训练期即省 `798 MB` 显存，休眠/唤醒 `0 B` PCIe 拷贝、零自定义核函数**），打通跨机 GPUDirect RDMA 缓冲零拷贝释放，结合每组 `2 GiB` 连续虚址 **`SuperSlab`**、单次伞状 **`Umbrella DMA-BUF MR` + `O(1)` `mrCache` 命中**、免 Socket 进程内直调、异构正交单次/无死锁并发屏障与并行 P2P IPC 重导入，在 `3 机 × 8 组` 下物理回收 **`4,992 MB (99.96%)`**，稳态热切换仅 **`27.35 ms`**（比仅回收 `798 MB` 的 `Ant AMem` 快 **`3.31×`**），驱动 3 节点训推一体 MoE RL 取得 **`52,732.4 tok/s`（`2.00×–4.57×` 端到端加速，切换 `58.5 ms`）**。
 
 ---
 

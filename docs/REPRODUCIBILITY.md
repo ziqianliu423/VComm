@@ -120,7 +120,7 @@ Outputs [`results/colocated_rl_e2e_results.csv`](../results/colocated_rl_e2e_res
    # Launch rank 0, 1, 2 on node0, node1, node2 with NCCL_NET_GDR_LEVEL=SYS NCCL_CUMEM_ENABLE=1:
    ./benchmarks/vcomm_hetero_ortho_bench --rank <R> --nranks 3 --master-ip 192.168.2.5 --port 29922 --iters 5
    ```
-   Passes 5 heterogeneous communicators (`World`, `World_DP`, `World_EP`, `Pair_01`, `Pair_12`, `Pair_02`) in cyclically-inverted order per rank, verifying zero deadlock (`7.67 ms` parallel barriers / `7.22 ms` `worldComm` barrier), `100.00%` HBM reclamation, and `graph_max_err = 0`.
+   Passes 5 heterogeneous communicators (`World`, `World_DP`, `World_EP`, `Pair_01`, `Pair_12`, `Pair_02`) in cyclically-inverted order per rank, verifying zero deadlock (`6.77 ms` parallel barriers / `5.45 ms` `worldComm` barrier), compacted active HBM (`280 → 200.1 MB`), `99.93%` dynamic HBM reclamation, and `graph_max_err = 0`.
 
 2. **Intra-Node Parallel P2P IPC (`POSIX_FILE_DESCRIPTOR` UDS + `cuMemImport`) Microbenchmark**:
    ```bash
@@ -138,4 +138,4 @@ Outputs [`results/colocated_rl_e2e_results.csv`](../results/colocated_rl_e2e_res
    python3 benchmarks/test_pytorch_vcomm_e2e.py \
      --rank <R> --world-size 3 --master-addr 192.168.2.5 --ep-mb 256 --kv-mb 2048 --iters 3
    ```
-   Verifies transparent tracking of heterogeneous `ProcessGroupNCCL` communicators, `3.62 ms` `offload_actor()` + `6.82 ms` `onload_actor()` (`10.44 ms` total), invariant ConnectX-7 `rkey` (`0 B` RKey AllGather), zero `torch.cuda.CUDAGraph` re-capture, and `max_err = 0.0`. Results are archived in [`results/scaleout_64gpu_readiness_results.csv`](../results/scaleout_64gpu_readiness_results.csv).
+   Verifies transparent tracking of heterogeneous `ProcessGroupNCCL` communicators, `3.52 ms` `offload_actor()` + `6.40 ms` `onload_actor()` (`9.92 ms` total), `0 B` PCIe control-plane offload, invariant ConnectX-7 `rkey` (`0 B` RKey AllGather), zero `torch.cuda.CUDAGraph` re-capture, and `max_err = 0.0`. Results are archived in [`results/scaleout_64gpu_readiness_results.csv`](../results/scaleout_64gpu_readiness_results.csv).

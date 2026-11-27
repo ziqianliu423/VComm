@@ -84,9 +84,8 @@ typedef struct ncclDynMemEntry {
   ncclDynMemState_t state;
   int cudaDev;
 
-  // CPU backup for OFFLOAD type memory (points into VCommHostArena when coalesced)
+  // CPU backup for rare non-compacted OFFLOAD entries (e.g. shareable P2P or >256 KB fallback)
   void* cpuBackup;     // Host memory for offloaded data
-  bool cpuBackupFromArena;
 
   // VComm SuperSlab tracking: contiguous virtual slab & coalesced physical VMM handle
   bool fromCommSlab;
@@ -152,9 +151,6 @@ typedef struct ncclMemManager {
   size_t totalOffloadPayload;
   size_t cpuBackupUsage;
 
-  // Active pinned host arena block leased while communicator is suspended
-  int activeArenaSlot;
-
   // Contiguous communicator virtual address slab (zero physical HBM when unmapped)
   CUdeviceptr vaSlabBase;
   size_t vaSlabCap;
@@ -200,6 +196,11 @@ struct ncclMemUntrackInfo {
   bool fromCommSlab;
   bool coveredBySuperSlab;
 };
+
+// VComm Control-Plane Compaction (packs small local ncclMemOffload structs into shared 2 MiB persistent slabs)
+ncclResult_t ncclVCommTryAllocCtrlPool(struct ncclMemManager* manager, size_t requestedSize, int cudaDev,
+                                       void** outPtr);
+bool ncclVCommTryFreeCtrlPool(void* ptr, struct ncclMemManager* manager);
 
 // VComm SuperSlab VA reservation & Umbrella DMA-BUF MR helpers
 ncclResult_t ncclVCommReserveCommSlabVa(struct ncclMemManager* manager, size_t size, size_t granularity, void** outPtr);

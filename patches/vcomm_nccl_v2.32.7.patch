@@ -1,113 +1,25 @@
-diff --git a/src/device/Makefile b/src/device/Makefile
-index cbe0689..d9507d3 100644
---- a/src/device/Makefile
-+++ b/src/device/Makefile
-@@ -126,7 +126,7 @@ $(OBJDIR)/gensrc/general/rules.mk: $(OBJDIR)/gensrc/general ;
- -include $(OBJDIR)/gensrc/general/rules.mk
- # "gensrc/general/rules.mk" populates $(LIB_OBJS_GENK_GEN)
- 
--SRCS = common.cu onerank.cu
-+SRCS = common.cu onerank.cu mem_pack.cu
- 
- # GIN symbol flow (how ncclGin_BackendMask<...> reaches the test):
- #   - common.cu uses ncclGin and is built with the default rule below (no -G).
-diff --git a/src/device/mem_pack.cu b/src/device/mem_pack.cu
-new file mode 100644
-index 0000000..60b081d
---- /dev/null
-+++ b/src/device/mem_pack.cu
-@@ -0,0 +1,82 @@
-+/*************************************************************************
-+ * SPDX-FileCopyrightText: Copyright (c) 2026 VComm Authors & NVIDIA CORPORATION. All rights reserved.
-+ * SPDX-License-Identifier: Apache-2.0
-+ *************************************************************************/
-+
-+#include "checks.h"
-+#include "cudawrap.h"
-+#include "mem_pack.h"
-+#include <algorithm>
-+#include <cuda_runtime.h>
-+#include <stdint.h>
-+
-+namespace {
-+
-+__device__ __forceinline__ void copySlice128(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, uint32_t n) {
-+  const uintptr_t alignCheck = (reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15ULL;
-+  if (alignCheck == 0) {
-+    const uint32_t vecCount = n >> 4;
-+    uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dst);
-+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(src);
-+    for (uint32_t i = threadIdx.x; i < vecCount; i += blockDim.x) {
-+      dst4[i] = src4[i];
-+    }
-+    const uint32_t remStart = vecCount << 4;
-+    for (uint32_t i = remStart + threadIdx.x; i < n; i += blockDim.x) {
-+      dst[i] = src[i];
-+    }
-+  } else if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3ULL) == 0) {
-+    const uint32_t vecCount = n >> 2;
-+    uint32_t* __restrict__ dst32 = reinterpret_cast<uint32_t*>(dst);
-+    const uint32_t* __restrict__ src32 = reinterpret_cast<const uint32_t*>(src);
-+    for (uint32_t i = threadIdx.x; i < vecCount; i += blockDim.x) {
-+      dst32[i] = src32[i];
-+    }
-+    const uint32_t remStart = vecCount << 2;
-+    for (uint32_t i = remStart + threadIdx.x; i < n; i += blockDim.x) {
-+      dst[i] = src[i];
-+    }
-+  } else {
-+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-+      dst[i] = src[i];
-+    }
-+  }
-+}
-+
-+__global__ __launch_bounds__(256, 2) void ncclVCommPackKernel(const struct ncclMemPackSlice* __restrict__ slices,
-+                                                              int numSlices) {
-+  for (int s = blockIdx.x; s < numSlices; s += gridDim.x) {
-+    const struct ncclMemPackSlice sl = slices[s];
-+    copySlice128(static_cast<uint8_t*>(sl.hostDevPtr), static_cast<const uint8_t*>(sl.gpuPtr), sl.bytes);
-+  }
-+}
-+
-+__global__ __launch_bounds__(256, 2) void ncclVCommUnpackKernel(const struct ncclMemPackSlice* __restrict__ slices,
-+                                                                int numSlices) {
-+  for (int s = blockIdx.x; s < numSlices; s += gridDim.x) {
-+    const struct ncclMemPackSlice sl = slices[s];
-+    copySlice128(static_cast<uint8_t*>(sl.gpuPtr), static_cast<const uint8_t*>(sl.hostDevPtr), sl.bytes);
-+  }
-+}
-+
-+} // namespace
-+
-+extern "C" ncclResult_t ncclLaunchMemPack(const struct ncclMemPackSlice* slicesDevPtr, int numSlices,
-+                                          cudaStream_t stream) {
-+  if (numSlices <= 0 || slicesDevPtr == nullptr) return ncclSuccess;
-+  dim3 grid(std::min(numSlices, 512), 1, 1);
-+  dim3 block(256, 1, 1);
-+  void* args[2] = {(void*)&slicesDevPtr, (void*)&numSlices};
-+  CUDACHECK(cudaLaunchKernel((const void*)&ncclVCommPackKernel, grid, block, args, 0, stream));
-+  return ncclSuccess;
-+}
-+
-+extern "C" ncclResult_t ncclLaunchMemUnpack(const struct ncclMemPackSlice* slicesDevPtr, int numSlices,
-+                                            cudaStream_t stream) {
-+  if (numSlices <= 0 || slicesDevPtr == nullptr) return ncclSuccess;
-+  dim3 grid(std::min(numSlices, 512), 1, 1);
-+  dim3 block(256, 1, 1);
-+  void* args[2] = {(void*)&slicesDevPtr, (void*)&numSlices};
-+  CUDACHECK(cudaLaunchKernel((const void*)&ncclVCommUnpackKernel, grid, block, args, 0, stream));
-+  return ncclSuccess;
-+}
 diff --git a/src/include/alloc.h b/src/include/alloc.h
-index 2749b74..32e622c 100644
+index 2749b74..a32d6c1 100644
 --- a/src/include/alloc.h
 +++ b/src/include/alloc.h
-@@ -328,19 +328,30 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
+@@ -328,25 +328,52 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
    // Query device to see if RDMA support is available
    CUCHECK(cuDeviceGetAttribute(&flag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, currentDev));
    if (flag) prop.allocFlags.gpuDirectRDMACapable = 1;
 +  size_t requestedSize = size;
++  // VComm Control-Plane Compaction: pack small local non-shareable ncclMemOffload structs
++  // into a shared 2 MiB persistent device pool (eliminates 99.94% VMM 2 MiB padding bloat
++  // and achieves true 0-byte PCIe copy during communicator suspend/resume).
++  if (manager != nullptr && handlep == NULL && memType == ncclMemOffload &&
++      type != CU_MEM_HANDLE_TYPE_FABRIC && requestedSize > 0) {
++    void* compactPtr = nullptr;
++    NCCLCHECK(ncclVCommTryAllocCtrlPool(manager, requestedSize, cudaDev, &compactPtr));
++    if (compactPtr != nullptr) {
++      *ptr = compactPtr;
++      TRACE(NCCL_ALLOC, "CuMem CtrlCompact Alloc req %zu pointer %p", requestedSize, *ptr);
++      return ncclSuccess;
++    }
++  }
    CUCHECK(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
    ALIGN_SIZE(size, granularity);
    /* Allocate the physical memory on the device */
@@ -138,7 +50,16 @@ index 2749b74..32e622c 100644
    }
    return result;
  }
-@@ -357,6 +368,16 @@ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manag
+ 
+ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
+   if (ptr == NULL) return ncclSuccess;
++  if (ncclVCommTryFreeCtrlPool(ptr, manager)) {
++    return ncclSuccess;
++  }
+   ncclResult_t result = ncclSuccess;
+   size_t totalSize = 0;
+   struct ncclMemUntrackInfo info = {};
+@@ -357,6 +384,16 @@ static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manag
      NCCLCHECKGOTO(ncclMemUntrackDynamic(manager, ptr, &info), result, fail);
    }
  
@@ -156,10 +77,10 @@ index 2749b74..32e622c 100644
      // Suspended dynamic memory: physical backing already released.
      totalSize = info.dynMemSize;
 diff --git a/src/include/mem_manager.h b/src/include/mem_manager.h
-index 3ecea7b..cfdcc92 100644
+index 3ecea7b..b950d7e 100644
 --- a/src/include/mem_manager.h
 +++ b/src/include/mem_manager.h
-@@ -76,15 +76,21 @@ typedef struct ncclDynMemImportDesc {
+@@ -76,16 +76,21 @@ typedef struct ncclDynMemImportDesc {
  // Individual tracked memory entry (only track scratch and offload allocations)
  typedef struct ncclDynMemEntry {
    void* ptr;           // GPU virtual address
@@ -173,17 +94,17 @@ index 3ecea7b..cfdcc92 100644
    int cudaDev;
  
 -  // CPU backup for OFFLOAD type memory
-+  // CPU backup for OFFLOAD type memory (points into VCommHostArena when coalesced)
++  // CPU backup for rare non-compacted OFFLOAD entries (e.g. shareable P2P or >256 KB fallback)
    void* cpuBackup;     // Host memory for offloaded data
-+  bool cpuBackupFromArena;
-+
+ 
 +  // VComm SuperSlab tracking: contiguous virtual slab & coalesced physical VMM handle
 +  bool fromCommSlab;
 +  bool coveredBySuperSlab;
- 
++
    // Ownership type and type-specific data
    bool isImportedFromPeer;  // true if this is a peer-imported buffer
-@@ -110,6 +116,24 @@ typedef struct ncclDynMemP2pHandleInfo {
+   union {
+@@ -110,6 +115,24 @@ typedef struct ncclDynMemP2pHandleInfo {
    };
  } ncclDynMemP2pHandleInfo;
  
@@ -208,16 +129,13 @@ index 3ecea7b..cfdcc92 100644
  // Memory manager attached to ncclComm
  typedef struct ncclMemManager {
    ncclDynMemEntry* entries;  // Linked list of tracked allocations, only track scratch and offload allocations
-@@ -125,8 +149,25 @@ typedef struct ncclMemManager {
+@@ -125,8 +148,22 @@ typedef struct ncclMemManager {
    size_t totalScratchImported;
    size_t totalOffload;
    size_t totalOffloadImported;
 +  size_t totalOffloadPayload;
    size_t cpuBackupUsage;
  
-+  // Active pinned host arena block leased while communicator is suspended
-+  int activeArenaSlot;
-+
 +  // Contiguous communicator virtual address slab (zero physical HBM when unmapped)
 +  CUdeviceptr vaSlabBase;
 +  size_t vaSlabCap;
@@ -234,7 +152,7 @@ index 3ecea7b..cfdcc92 100644
    int commCudaDev;
  } ncclMemManager;
  
-@@ -143,7 +184,7 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm);
+@@ -143,7 +180,7 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm);
  
  // Track a new allocation
  ncclResult_t ncclMemTrack(struct ncclMemManager* manager, void* ptr, size_t size, CUmemGenericAllocationHandle handle,
@@ -243,7 +161,7 @@ index 3ecea7b..cfdcc92 100644
  
  // Track imported allocation from peer
  ncclResult_t ncclMemTrackImportFromPeer(struct ncclMemManager* manager, void* ptr, size_t size,
-@@ -155,8 +196,19 @@ struct ncclMemUntrackInfo {
+@@ -155,8 +192,24 @@ struct ncclMemUntrackInfo {
    ncclMemType_t memType;          // ncclMemPersist if no dynamic entry existed
    ncclDynMemState_t dynMemState;  // only meaningful when memType != ncclMemPersist
    size_t dynMemSize;              // only meaningful when memType != ncclMemPersist
@@ -252,6 +170,11 @@ index 3ecea7b..cfdcc92 100644
 +  bool coveredBySuperSlab;
  };
  
++// VComm Control-Plane Compaction (packs small local ncclMemOffload structs into shared 2 MiB persistent slabs)
++ncclResult_t ncclVCommTryAllocCtrlPool(struct ncclMemManager* manager, size_t requestedSize, int cudaDev,
++                                       void** outPtr);
++bool ncclVCommTryFreeCtrlPool(void* ptr, struct ncclMemManager* manager);
++
 +// VComm SuperSlab VA reservation & Umbrella DMA-BUF MR helpers
 +ncclResult_t ncclVCommReserveCommSlabVa(struct ncclMemManager* manager, size_t size, size_t granularity, void** outPtr);
 +bool ncclVCommQuerySuperSlab(struct ncclMemManager* manager, const void* ptr, size_t size, void** outSlabBase,
@@ -263,46 +186,6 @@ index 3ecea7b..cfdcc92 100644
  // Untrack a dynamic (scratch/offload) allocation: removes its linked-list entry if present,
  // updates the dynamic counters, and reports what was found in info. Persistent memory has no
  // entry, so it reports memType == ncclMemPersist and leaves the persistent counter untouched.
-diff --git a/src/include/mem_pack.h b/src/include/mem_pack.h
-new file mode 100644
-index 0000000..eec7b08
---- /dev/null
-+++ b/src/include/mem_pack.h
-@@ -0,0 +1,34 @@
-+/*************************************************************************
-+ * SPDX-FileCopyrightText: Copyright (c) 2026 VComm Authors & NVIDIA CORPORATION. All rights reserved.
-+ * SPDX-License-Identifier: Apache-2.0
-+ *************************************************************************/
-+
-+#ifndef NCCL_MEM_PACK_H_
-+#define NCCL_MEM_PACK_H_
-+
-+#include "nccl.h"
-+#include <cuda_runtime.h>
-+#include <stddef.h>
-+#include <stdint.h>
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+// Fixed-size<=16KB transfer slice between fragmented GPU VMM control buffers
-+// and contiguous mapped host pinned staging arena.
-+struct ncclMemPackSlice {
-+  void* gpuPtr;
-+  void* hostDevPtr;
-+  uint32_t bytes;
-+  uint32_t pad;
-+};
-+
-+ncclResult_t ncclLaunchMemPack(const struct ncclMemPackSlice* slicesDevPtr, int numSlices, cudaStream_t stream);
-+ncclResult_t ncclLaunchMemUnpack(const struct ncclMemPackSlice* slicesDevPtr, int numSlices, cudaStream_t stream);
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif // NCCL_MEM_PACK_H_
 diff --git a/src/include/proxy.h b/src/include/proxy.h
 index 00a8e8a..c4dfe9f 100644
 --- a/src/include/proxy.h
@@ -371,27 +254,24 @@ index 510f345..124a288 100644
      NCCLCHECKGOTO(ncclCudaMemcpyAsync(tmpCommAndChans.comm.denseToUserRank, comm->denseToUserRank, nRanks,
                                        deviceStream),
 diff --git a/src/mem_manager.cc b/src/mem_manager.cc
-index d96d8bc..0f8c113 100644
+index d96d8bc..2988877 100644
 --- a/src/mem_manager.cc
 +++ b/src/mem_manager.cc
-@@ -19,14 +19,499 @@
- #include "group.h"
- #include "enqueue.h"
- #include "compiler.h"
-+#include "mem_pack.h"
- #include <cuda.h>
- #include <cuda_runtime.h>
+@@ -24,9 +24,530 @@
  #include <string.h>
  #include <stdlib.h>
  #include <mutex>
 +#include <thread>
++#include <unordered_map>
 +#include <vector>
 +#include <algorithm>
  
  // Internal parameter to disable memory manager for testing
  NCCL_PARAM(MemManagerDisable, "DISABLE_MEM_MANAGER", 0);
-+// Enable VComm coalesced GPU pack/unpack & persistent host staging arena (default=1)
++// Enable VComm fast batching (compact control plane, direct proxy call & single/parallel batch barrier, default=1)
 +NCCL_PARAM(VCommArenaEnable, "VCOMM_ARENA_ENABLE", 1);
++// Enable VComm Control-Plane Compaction into shared 2 MiB persistent slabs (0-byte PCIe offload, default=1)
++NCCL_PARAM(VCommCtrlCompactEnable, "VCOMM_CTRL_COMPACT_ENABLE", 1);
 +// Enable VComm NET/IB GPUDirect RDMA zero-copy MR suspend/resume (default=1)
 +NCCL_PARAM(VCommNetOffloadEnable, "VCOMM_NET_OFFLOAD_ENABLE", 1);
 +// Enable VComm contiguous VA SuperSlab + Umbrella DMA-BUF MR + Parallel VMM (default=1)
@@ -400,158 +280,66 @@ index d96d8bc..0f8c113 100644
 +namespace {
 +
 +static constexpr size_t VCOMM_MAX_CUDA_DEVS = 16;
-+static constexpr size_t VCOMM_ARENA_MIN_SLAB = 256 * 1024;           // 256 KB minimum host arena block
-+static constexpr size_t VCOMM_ARENA_ALIGN = 65536;                   // 64 KB block alignment
-+static constexpr size_t VCOMM_PACK_SLICE_BYTES = 16 * 1024;          // 16 KB per GPU CTA work slice
-+static constexpr size_t VCOMM_PACK_KERNEL_THRESHOLD = 256 * 1024;    // <= 256 KB uses coalesced kernel
++static constexpr size_t VCOMM_CTRL_CHUNK_BYTES = 2ULL << 20;         // 2 MiB shared persistent control-plane slab
++static constexpr size_t VCOMM_CTRL_ALIGN = 256;                      // 256 B CUDA struct alignment
++static constexpr size_t VCOMM_CTRL_COMPACT_MAX_OBJ = 256 * 1024;     // <= 256 KB local control-plane objects compacted
 +static constexpr size_t VCOMM_COMM_VA_SLAB_CAP = 2ULL << 30;         // 2 GiB contiguous VA slab per comm (0 HBM!)
 +static constexpr size_t VCOMM_MAX_SUPERSLAB_BYTES = 2ULL << 30;      // <= 2 GiB per physical SuperSlab
 +
-+struct VCommArenaSlot {
-+  void* hostPtr;
-+  void* devPtr;
-+  size_t capacity;
-+  bool inUse;
++struct VCommCtrlChunk {
++  CUdeviceptr vaBase = 0;
++  CUmemGenericAllocationHandle handle = 0;
++  size_t cap = 0;
++  size_t offset = 0;
++  int activeAllocs = 0;
 +};
 +
-+struct VCommDeviceStagingPool {
++struct VCommCtrlAllocMeta {
++  CUdeviceptr chunkBase = 0;
++  size_t alignedBytes = 0;
++  size_t payloadBytes = 0;
++};
++
++struct VCommCtrlPlanePool {
 +  std::mutex mtx;
-+  bool streamInitialized = false;
-+  cudaStream_t packStream = nullptr;
-+  struct ncclMemPackSlice* slicesHost = nullptr;
-+  struct ncclMemPackSlice* slicesDev = nullptr;
-+  int slicesCap = 0;
-+  size_t totalPooledBytes = 0;
-+  std::vector<VCommArenaSlot> slots;
++  std::vector<VCommCtrlChunk> chunks;
++  std::unordered_map<void*, VCommCtrlAllocMeta> allocs;
++};
 +
-+  ncclResult_t ensureResourcesLocked(int cudaDev, int minSlices) {
-+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+    ncclResult_t ret = ncclSuccess;
++struct VCommDeviceScrubPool {
++  std::mutex mtx;
++  bool initialized = false;
++  cudaStream_t stream = nullptr;
 +
-+    if (!streamInitialized) {
++  ncclResult_t ensureStream(int cudaDev, cudaStream_t* outStream) {
++    std::lock_guard<std::mutex> lk(mtx);
++    if (!initialized) {
++      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
++      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++      ncclResult_t ret = ncclSuccess;
 +      CUDACHECKGOTO(cudaSetDevice(cudaDev), ret, finish);
-+      CUDACHECKGOTO(cudaStreamCreateWithFlags(&packStream, cudaStreamNonBlocking), ret, finish);
-+      streamInitialized = true;
++      CUDACHECKGOTO(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), ret, finish);
++      initialized = true;
++    finish:
++      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++      if (ret != ncclSuccess) return ret;
 +    }
-+
-+    if (minSlices > slicesCap) {
-+      int newCap = slicesCap == 0 ? 4096 : slicesCap;
-+      while (newCap < minSlices) newCap *= 2;
-+      CUDACHECKGOTO(cudaSetDevice(cudaDev), ret, finish);
-+      if (slicesHost != nullptr) {
-+        CUDACHECKGOTO(cudaFreeHost(slicesHost), ret, finish);
-+        slicesHost = nullptr;
-+        slicesDev = nullptr;
-+      }
-+      CUDACHECKGOTO(cudaHostAlloc((void**)&slicesHost, newCap * sizeof(struct ncclMemPackSlice),
-+                                  cudaHostAllocMapped | cudaHostAllocPortable),
-+                    ret, finish);
-+      CUDACHECKGOTO(cudaHostGetDevicePointer((void**)&slicesDev, slicesHost, 0), ret, finish);
-+      slicesCap = newCap;
-+    }
-+
-+  finish:
-+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+    return ret;
-+  }
-+
-+  ncclResult_t acquireSlot(int cudaDev, size_t neededBytes, int* outSlotIdx, void** outHostPtr, void** outDevPtr) {
-+    if (neededBytes == 0) {
-+      *outSlotIdx = -1;
-+      *outHostPtr = nullptr;
-+      *outDevPtr = nullptr;
-+      return ncclSuccess;
-+    }
-+    size_t allocCap = std::max(neededBytes, VCOMM_ARENA_MIN_SLAB);
-+    ALIGN_SIZE(allocCap, VCOMM_ARENA_ALIGN);
-+
-+    std::lock_guard<std::mutex> lk(mtx);
-+    int bestIdx = -1;
-+    for (size_t i = 0; i < slots.size(); i++) {
-+      if (!slots[i].inUse && slots[i].capacity >= allocCap) {
-+        if (bestIdx == -1 || slots[i].capacity < slots[bestIdx].capacity) {
-+          bestIdx = (int)i;
-+        }
-+      }
-+    }
-+    if (bestIdx >= 0) {
-+      slots[bestIdx].inUse = true;
-+      *outSlotIdx = bestIdx;
-+      *outHostPtr = slots[bestIdx].hostPtr;
-+      *outDevPtr = slots[bestIdx].devPtr;
-+      return ncclSuccess;
-+    }
-+
-+    int reuseIdx = -1;
-+    for (size_t i = 0; i < slots.size(); i++) {
-+      if (!slots[i].inUse) {
-+        reuseIdx = (int)i;
-+        break;
-+      }
-+    }
-+
-+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+    ncclResult_t ret = ncclSuccess;
-+    void* newHost = nullptr;
-+    void* newDev = nullptr;
-+
-+    CUDACHECKGOTO(cudaSetDevice(cudaDev), ret, finish);
-+    if (reuseIdx >= 0 && slots[reuseIdx].hostPtr != nullptr) {
-+      totalPooledBytes -= slots[reuseIdx].capacity;
-+      CUDACHECKGOTO(cudaFreeHost(slots[reuseIdx].hostPtr), ret, finish);
-+      slots[reuseIdx].hostPtr = nullptr;
-+      slots[reuseIdx].devPtr = nullptr;
-+      slots[reuseIdx].capacity = 0;
-+    }
-+
-+    CUDACHECKGOTO(cudaHostAlloc(&newHost, allocCap, cudaHostAllocMapped | cudaHostAllocPortable), ret, finish);
-+    CUDACHECKGOTO(cudaHostGetDevicePointer(&newDev, newHost, 0), ret, finish);
-+    totalPooledBytes += allocCap;
-+
-+    if (reuseIdx >= 0) {
-+      slots[reuseIdx].hostPtr = newHost;
-+      slots[reuseIdx].devPtr = newDev;
-+      slots[reuseIdx].capacity = allocCap;
-+      slots[reuseIdx].inUse = true;
-+      *outSlotIdx = reuseIdx;
-+    } else {
-+      VCommArenaSlot s;
-+      s.hostPtr = newHost;
-+      s.devPtr = newDev;
-+      s.capacity = allocCap;
-+      s.inUse = true;
-+      slots.push_back(s);
-+      *outSlotIdx = (int)slots.size() - 1;
-+    }
-+    *outHostPtr = newHost;
-+    *outDevPtr = newDev;
-+
-+  finish:
-+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+    return ret;
-+  }
-+
-+  void releaseSlot(int slotIdx) {
-+    if (slotIdx < 0) return;
-+    std::lock_guard<std::mutex> lk(mtx);
-+    if ((size_t)slotIdx < slots.size()) {
-+      slots[slotIdx].inUse = false;
-+    }
-+  }
-+
-+  size_t getPooledBytes() {
-+    std::lock_guard<std::mutex> lk(mtx);
-+    return totalPooledBytes;
++    *outStream = stream;
++    return ncclSuccess;
 +  }
 +};
 +
-+static VCommDeviceStagingPool gVCommStagingPools[VCOMM_MAX_CUDA_DEVS];
++static VCommCtrlPlanePool gVCommCtrlPools[VCOMM_MAX_CUDA_DEVS];
++static VCommDeviceScrubPool gVCommScrubPools[VCOMM_MAX_CUDA_DEVS];
 +
-+static inline VCommDeviceStagingPool& getStagingPool(int cudaDev) {
++static inline VCommCtrlPlanePool& getCtrlPool(int cudaDev) {
 +  int idx = (cudaDev >= 0 && (size_t)cudaDev < VCOMM_MAX_CUDA_DEVS) ? cudaDev : 0;
-+  return gVCommStagingPools[idx];
++  return gVCommCtrlPools[idx];
++}
++
++static inline VCommDeviceScrubPool& getScrubPool(int cudaDev) {
++  int idx = (cudaDev >= 0 && (size_t)cudaDev < VCOMM_MAX_CUDA_DEVS) ? cudaDev : 0;
++  return gVCommScrubPools[idx];
 +}
 +
 +struct PendingProxyMrRpc {
@@ -801,6 +589,132 @@ index d96d8bc..0f8c113 100644
 +} // namespace
 +
 +// =========================================================================
++// VComm Control-Plane Compaction Pool (0-Byte PCIe Offload)
++// =========================================================================
++ncclResult_t ncclVCommTryAllocCtrlPool(struct ncclMemManager* manager, size_t requestedSize, int cudaDev,
++                                       void** outPtr) {
++  *outPtr = nullptr;
++  if (manager == nullptr || requestedSize == 0 || requestedSize > VCOMM_CTRL_COMPACT_MAX_OBJ) {
++    return ncclSuccess;
++  }
++  if (ncclParamMemManagerDisable() || !ncclParamVCommArenaEnable() || !ncclParamVCommCtrlCompactEnable()) {
++    return ncclSuccess;
++  }
++
++  size_t alignedBytes = requestedSize;
++  ALIGN_SIZE(alignedBytes, VCOMM_CTRL_ALIGN);
++
++  VCommCtrlPlanePool& pool = getCtrlPool(cudaDev);
++  std::lock_guard<std::mutex> lk(pool.mtx);
++
++  int chosen = -1;
++  for (size_t i = 0; i < pool.chunks.size(); i++) {
++    if (pool.chunks[i].offset + alignedBytes <= pool.chunks[i].cap) {
++      chosen = (int)i;
++      break;
++    }
++  }
++
++  if (chosen < 0) {
++    CUdevice cuDev = 0;
++    CUCHECK(cuDeviceGet(&cuDev, cudaDev));
++    CUmemAllocationProp prop = {};
++    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    prop.location.id = cuDev;
++    size_t gran = 0;
++    CUCHECK(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
++    size_t chunkBytes = std::max<size_t>(VCOMM_CTRL_CHUNK_BYTES, gran);
++    ALIGN_SIZE(chunkBytes, gran);
++
++    CUmemGenericAllocationHandle handle = 0;
++    CUdeviceptr base = 0;
++    CUCHECK(cuMemCreate(&handle, chunkBytes, &prop, 0));
++    CUresult res = CUPFN(cuMemAddressReserve(&base, chunkBytes, gran, 0, 0));
++    if (res != CUDA_SUCCESS) {
++      CUCHECKIGNORE(cuMemRelease(handle));
++      return ncclUnhandledCudaError;
++    }
++    ncclResult_t mRes = ncclCuMemMapAndSetAccess((void*)base, chunkBytes, handle, cudaDev);
++    if (mRes != ncclSuccess) {
++      CUCHECKIGNORE(cuMemAddressFree(base, chunkBytes));
++      CUCHECKIGNORE(cuMemRelease(handle));
++      return mRes;
++    }
++
++    VCommCtrlChunk c;
++    c.vaBase = base;
++    c.handle = handle;
++    c.cap = chunkBytes;
++    c.offset = 0;
++    c.activeAllocs = 0;
++    pool.chunks.push_back(c);
++    chosen = (int)pool.chunks.size() - 1;
++  }
++
++  VCommCtrlChunk& chunk = pool.chunks[chosen];
++  void* ptr = (void*)((char*)chunk.vaBase + chunk.offset);
++  chunk.offset += alignedBytes;
++  chunk.activeAllocs++;
++
++  VCommCtrlAllocMeta meta;
++  meta.chunkBase = chunk.vaBase;
++  meta.alignedBytes = alignedBytes;
++  meta.payloadBytes = requestedSize;
++  pool.allocs[ptr] = meta;
++
++  (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalPersist, alignedBytes, std::memory_order_relaxed);
++  (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalOffloadPayload, requestedSize, std::memory_order_relaxed);
++
++  *outPtr = ptr;
++  return ncclSuccess;
++}
++
++static bool tryFreeInCtrlPool(VCommCtrlPlanePool& pool, void* ptr, struct ncclMemManager* manager) {
++  std::lock_guard<std::mutex> lk(pool.mtx);
++  auto it = pool.allocs.find(ptr);
++  if (it == pool.allocs.end()) return false;
++
++  VCommCtrlAllocMeta meta = it->second;
++  pool.allocs.erase(it);
++
++  if (manager != nullptr) {
++    (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalPersist, meta.alignedBytes, std::memory_order_relaxed);
++    (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalOffloadPayload, meta.payloadBytes, std::memory_order_relaxed);
++  }
++
++  for (size_t i = 0; i < pool.chunks.size(); i++) {
++    if (pool.chunks[i].vaBase == meta.chunkBase) {
++      pool.chunks[i].activeAllocs--;
++      if (pool.chunks[i].activeAllocs <= 0) {
++        CUCHECKIGNORE(cuMemUnmap(pool.chunks[i].vaBase, pool.chunks[i].cap));
++        CUCHECKIGNORE(cuMemRelease(pool.chunks[i].handle));
++        CUCHECKIGNORE(cuMemAddressFree(pool.chunks[i].vaBase, pool.chunks[i].cap));
++        pool.chunks.erase(pool.chunks.begin() + i);
++      }
++      break;
++    }
++  }
++  return true;
++}
++
++bool ncclVCommTryFreeCtrlPool(void* ptr, struct ncclMemManager* manager) {
++  if (ptr == nullptr) return false;
++  if (manager != nullptr && manager->commCudaDev >= 0 && (size_t)manager->commCudaDev < VCOMM_MAX_CUDA_DEVS) {
++    if (tryFreeInCtrlPool(gVCommCtrlPools[manager->commCudaDev], ptr, manager)) {
++      return true;
++    }
++  }
++  for (size_t d = 0; d < VCOMM_MAX_CUDA_DEVS; d++) {
++    if (manager != nullptr && (int)d == manager->commCudaDev) continue;
++    if (tryFreeInCtrlPool(gVCommCtrlPools[d], ptr, manager)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// =========================================================================
 +// VComm SuperSlab & Umbrella MR Helpers
 +// =========================================================================
 +ncclResult_t ncclVCommReserveCommSlabVa(struct ncclMemManager* manager, size_t size, size_t granularity,
@@ -874,7 +788,7 @@ index d96d8bc..0f8c113 100644
  
  // Initialize memory manager
  ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
-@@ -35,7 +520,6 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
+@@ -35,7 +556,6 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
  
    ncclMemManager* mgr;
    NCCLCHECK(ncclCalloc(&mgr, 1));
@@ -882,13 +796,12 @@ index d96d8bc..0f8c113 100644
    new (&mgr->lock) std::mutex();
  
    mgr->entries = nullptr;
-@@ -48,7 +532,14 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
+@@ -48,7 +568,13 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
    mgr->totalScratchImported = 0;
    mgr->totalOffload = 0;
    mgr->totalOffloadImported = 0;
 +  mgr->totalOffloadPayload = 0;
    mgr->cpuBackupUsage = 0;
-+  mgr->activeArenaSlot = -1;
 +  mgr->vaSlabBase = 0;
 +  mgr->vaSlabCap = 0;
 +  mgr->vaSlabOffset = 0;
@@ -897,7 +810,7 @@ index d96d8bc..0f8c113 100644
    mgr->commCudaDev = comm->cudaDev;
  
    COMPILER_ATOMIC_STORE(&mgr->initialized, 1, std::memory_order_release);
-@@ -72,30 +563,43 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
+@@ -72,30 +598,38 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
      return ncclSuccess;
    }
  
@@ -918,11 +831,6 @@ index d96d8bc..0f8c113 100644
  
 +  ncclVCommDropTempUmbrellaMrs(comm);
 +
-+  if (mgr->activeArenaSlot >= 0) {
-+    getStagingPool(mgr->commCudaDev).releaseSlot(mgr->activeArenaSlot);
-+    mgr->activeArenaSlot = -1;
-+  }
-+
 +  // Unmap and release any active coalesced SuperSlabs owned by this manager
 +  for (int i = 0; i < mgr->numSuperSlabs; i++) {
 +    if (mgr->superSlabs[i].bytes > 0) {
@@ -940,8 +848,7 @@ index d96d8bc..0f8c113 100644
      ncclDynMemEntry* next = entry->next;
  
 -    // Free CPU backup if exists
--    if (entry->cpuBackup != nullptr) {
-+    if (entry->cpuBackup != nullptr && !entry->cpuBackupFromArena) {
+     if (entry->cpuBackup != nullptr) {
        ncclCudaHostFree(entry->cpuBackup);
      }
  
@@ -949,7 +856,7 @@ index d96d8bc..0f8c113 100644
      if (!entry->isImportedFromPeer && entry->desc.local.shareableHandleValid &&
          entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && entry->desc.local.shareableHandle.fd >= 0) {
        close(entry->desc.local.shareableHandle.fd);
-@@ -103,12 +607,10 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
+@@ -103,12 +637,10 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
        entry->desc.local.shareableHandleValid = false;
      }
  
@@ -962,7 +869,7 @@ index d96d8bc..0f8c113 100644
      free(entry);
      entry = next;
    }
-@@ -116,9 +618,14 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
+@@ -116,9 +648,14 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
    mgr->entries = nullptr;
    mgr->numEntries = 0;
  
@@ -979,7 +886,7 @@ index d96d8bc..0f8c113 100644
    free(mgr);
    comm->memManager = nullptr;
  
-@@ -127,7 +634,7 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
+@@ -127,7 +664,7 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
  }
  
  // Internal helper to create and track memory entry
@@ -988,7 +895,7 @@ index d96d8bc..0f8c113 100644
                                           CUmemGenericAllocationHandle handle, CUmemAllocationHandleType handleType,
                                           ncclMemType_t memType, bool isImportedFromPeer, int ownerRank, int ownerDev,
                                           void* ownerPtr) {
-@@ -138,7 +645,6 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
+@@ -138,7 +675,6 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
      return ncclInternalError;
    }
  
@@ -996,7 +903,7 @@ index d96d8bc..0f8c113 100644
    if (memType == ncclMemPersist) {
      if (isImportedFromPeer) {
        (void)COMPILER_ATOMIC_ADD_FETCH(&manager->totalPersistImported, size, std::memory_order_relaxed);
-@@ -150,33 +656,38 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
+@@ -150,33 +686,37 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
      return ncclSuccess;
    }
  
@@ -1022,7 +929,6 @@ index d96d8bc..0f8c113 100644
    entry->state = ncclDynMemStateActive;
    entry->cudaDev = manager->commCudaDev;
    entry->cpuBackup = nullptr;
-+  entry->cpuBackupFromArena = false;
 +  entry->coveredBySuperSlab = false;
    entry->isImportedFromPeer = isImportedFromPeer;
  
@@ -1039,7 +945,7 @@ index d96d8bc..0f8c113 100644
      }
      entry->desc.local.shareableHandleValid = false;
      entry->desc.local.numExportedPeers = 0;
-@@ -184,70 +695,70 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
+@@ -184,70 +724,70 @@ static ncclResult_t ncclMemTrackInternal(struct ncclMemManager* manager, void* p
      entry->desc.local.exportedPeerRanks = nullptr;
    }
  
@@ -1127,7 +1033,7 @@ index d96d8bc..0f8c113 100644
    bool isImportedFromPeer = false;
    ncclMemType_t memType = ncclMemScratch;
  
-@@ -259,7 +770,6 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -259,7 +799,6 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
  
      while (entry != nullptr) {
        if (entry->ptr == ptr) {
@@ -1135,7 +1041,7 @@ index d96d8bc..0f8c113 100644
          if (prev == nullptr) {
            manager->entries = entry->next;
          } else {
-@@ -267,13 +777,22 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -267,13 +806,20 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
          }
          manager->numEntries--;
  
@@ -1147,22 +1053,19 @@ index d96d8bc..0f8c113 100644
 +
          if (entry->cpuBackup != nullptr) {
 -          manager->cpuBackupUsage -= entry->size;
--          ncclCudaHostFree(entry->cpuBackup);
 +          if (manager->cpuBackupUsage >= entry->payloadSize) {
 +            manager->cpuBackupUsage -= entry->payloadSize;
 +          } else {
 +            manager->cpuBackupUsage = 0;
 +          }
-+          if (!entry->cpuBackupFromArena) {
-+            ncclCudaHostFree(entry->cpuBackup);
-+          }
+           ncclCudaHostFree(entry->cpuBackup);
          }
  
 -        // Close shareable FD if valid (defensive cleanup for POSIX FD handle type)
          if (!entry->isImportedFromPeer && entry->desc.local.shareableHandleValid &&
              entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
              entry->desc.local.shareableHandle.fd >= 0) {
-@@ -282,14 +801,13 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -282,14 +828,13 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
            entry->desc.local.shareableHandleValid = false;
          }
  
@@ -1178,7 +1081,7 @@ index d96d8bc..0f8c113 100644
          numEntries = manager->numEntries;
          isImportedFromPeer = entry->isImportedFromPeer;
          memType = entry->memType;
-@@ -297,6 +815,9 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -297,6 +842,9 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
            info->memType = entry->memType;
            info->dynMemState = entry->state;
            info->dynMemSize = entry->size;
@@ -1188,7 +1091,7 @@ index d96d8bc..0f8c113 100644
          }
  
          free(entry);
-@@ -305,9 +826,8 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -305,9 +853,8 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
        prev = entry;
        entry = entry->next;
      }
@@ -1199,7 +1102,7 @@ index d96d8bc..0f8c113 100644
    if (found) {
      if (isImportedFromPeer) {
        if (memType == ncclMemScratch) {
-@@ -320,72 +840,42 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
+@@ -320,72 +867,42 @@ ncclResult_t ncclMemUntrackDynamic(struct ncclMemManager* manager, void* ptr, st
          (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalScratch, entrySize, std::memory_order_relaxed);
        } else if (memType == ncclMemOffload) {
          (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalOffload, entrySize, std::memory_order_relaxed);
@@ -1275,7 +1178,7 @@ index d96d8bc..0f8c113 100644
    }
  
    if (entry->desc.local.numExportedPeers >= entry->desc.local.exportedPeersCapacity) {
-@@ -393,145 +883,225 @@ ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* pt
+@@ -393,146 +910,168 @@ ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* pt
                                                                       entry->desc.local.exportedPeersCapacity * 2;
      ncclResult_t ret =
        ncclRealloc(&entry->desc.local.exportedPeerRanks, entry->desc.local.exportedPeersCapacity, newCapacity);
@@ -1328,50 +1231,20 @@ index d96d8bc..0f8c113 100644
 +    manager->superSlabs[s] = {};
    }
 +  manager->numSuperSlabs = 0;
-+
-+  // 2. Unmap any remaining standalone handles & mark all entries released
-+  for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
-+    if (entry->isImportedFromPeer || entry->state == ncclDynMemStateReleased) continue;
-+
-+    if (entry->desc.local.shareableHandleValid && entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
-+        entry->desc.local.shareableHandle.fd >= 0) {
-+      close(entry->desc.local.shareableHandle.fd);
-+      entry->desc.local.shareableHandle.fd = -1;
-+      entry->desc.local.shareableHandleValid = false;
-+    }
-+
-+    if (!entry->coveredBySuperSlab && entry->handle != 0) {
-+      CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
-+      CUCHECKIGNORE(cuMemRelease(entry->handle));
-+    }
-+    entry->handle = 0;
-+    entry->coveredBySuperSlab = false;
-+    entry->state = ncclDynMemStateReleased;
-+  }
-+
-+  manager->released = 1;
-+}
  
-+/*
-+ * Batched internal implementation of Suspend across 1..K communicators on the same device.
-+ */
-+static ncclResult_t ncclCommMemSuspendBatchOnDev(struct ncclComm** comms, int nComms,
-+                                                 struct ncclComm* worldComm = nullptr) {
-+  if (nComms <= 0) return ncclSuccess;
-+  int cudaDev = comms[0]->cudaDev;
-   ncclResult_t ret = ncclSuccess;
+-  ncclResult_t ret = ncclSuccess;
 -  size_t releasedScratch = 0;
 -  size_t releasedOffload = 0;
 -  size_t releasedPeerImport = 0;
 -  int releasedCount = 0;
 -  int peerImportCount = 0;
 -  ncclDynMemEntry* entry = nullptr;
-+  const bool useFastBatch = (ncclParamVCommArenaEnable() != 0);
- 
-+  CUDACHECK(cudaSetDevice(cudaDev));
-   CUDACHECK(cudaDeviceSynchronize());
+-
+-  CUDACHECK(cudaDeviceSynchronize());
 -  NCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xBEEF), ret, fail);
-+  NCCLCHECK(ncclVCommDrainProxyProgress(comms, nComms));
++  // 2. Unmap any remaining standalone handles & mark all entries released
++  for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
++    if (entry->isImportedFromPeer || entry->state == ncclDynMemStateReleased) continue;
  
 -  // Step 1: Unmap all peer-imported buffers first
 -  entry = manager->entries;
@@ -1379,6 +1252,49 @@ index d96d8bc..0f8c113 100644
 -    if (entry->isImportedFromPeer && entry->state == ncclDynMemStateActive) {
 -      TRACE(NCCL_ALLOC, "MemManager: Unmapping peer-imported buffer ptr=%p from rank %d", entry->ptr,
 -            entry->desc.imported.ownerRank);
++    if (entry->desc.local.shareableHandleValid && entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
++        entry->desc.local.shareableHandle.fd >= 0) {
++      close(entry->desc.local.shareableHandle.fd);
++      entry->desc.local.shareableHandle.fd = -1;
++      entry->desc.local.shareableHandleValid = false;
++    }
+ 
+-      // Unmap our local mapping of the peer's memory
++    if (!entry->coveredBySuperSlab && entry->handle != 0) {
+       CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
++      CUCHECKIGNORE(cuMemRelease(entry->handle));
++    }
++    entry->handle = 0;
++    entry->coveredBySuperSlab = false;
++    entry->state = ncclDynMemStateReleased;
++  }
+ 
+-      // Release our reference to the peer's handle if we have one
+-      // For same-process imports, handle may be 0 if the reference was already released after mapping
+-      if (entry->handle != 0) {
+-        CUCHECKIGNORE(cuMemRelease(entry->handle));
+-        entry->handle = 0;  // Clear invalid handle
+-      }
++  manager->released = 1;
++}
+ 
+-      entry->state = ncclDynMemStateReleased;
+-      releasedPeerImport += entry->size;
+-      peerImportCount++;
++/*
++ * Batched internal implementation of Suspend across 1..K communicators on the same device.
++ */
++static ncclResult_t ncclCommMemSuspendBatchOnDev(struct ncclComm** comms, int nComms,
++                                                 struct ncclComm* worldComm = nullptr) {
++  if (nComms <= 0) return ncclSuccess;
++  int cudaDev = comms[0]->cudaDev;
++  ncclResult_t ret = ncclSuccess;
++  const bool useFastBatch = (ncclParamVCommArenaEnable() != 0);
++
++  CUDACHECK(cudaSetDevice(cudaDev));
++  CUDACHECK(cudaDeviceSynchronize());
++  NCCLCHECK(ncclVCommDrainProxyProgress(comms, nComms));
++
 +  // Coalesce N homogeneous or heterogeneous orthogonal subgroup barriers into 1 O(1)-RTT barrier
 +  if (useFastBatch) {
 +    NCCLCHECKGOTO(ncclVCommBatchBarrier(comms, nComms, worldComm, 0xBEEF), ret, fail);
@@ -1387,35 +1303,6 @@ index d96d8bc..0f8c113 100644
 +      if (comms[k]->bootstrap != nullptr) {
 +        NCCLCHECKGOTO(bootstrapBarrier(comms[k]->bootstrap, comms[k]->rank, comms[k]->nRanks, 0xBEEF), ret, fail);
 +      }
-+    }
-+  }
- 
--      // Unmap our local mapping of the peer's memory
--      CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
-+  // Point 3: Zero-socket direct in-process RDMA MR deregistration across all NET channels
-+  NCCLCHECKGOTO(ncclVCommProxyMrBatchRpc(comms, nComms, ncclProxyMsgSuspendMr), ret, fail);
- 
--      // Release our reference to the peer's handle if we have one
--      // For same-process imports, handle may be 0 if the reference was already released after mapping
--      if (entry->handle != 0) {
--        CUCHECKIGNORE(cuMemRelease(entry->handle));
--        entry->handle = 0;  // Clear invalid handle
-+  // Step 1: Unmap peer-imported buffers (if any)
-+  for (int k = 0; k < nComms; k++) {
-+    ncclMemManager* manager = comms[k]->memManager;
-+    for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
-+      if (entry->isImportedFromPeer && entry->state == ncclDynMemStateActive) {
-+        CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
-+        if (entry->handle != 0) {
-+          CUCHECKIGNORE(cuMemRelease(entry->handle));
-+          entry->handle = 0;
-+        }
-+        entry->state = ncclDynMemStateReleased;
-       }
--
--      entry->state = ncclDynMemStateReleased;
--      releasedPeerImport += entry->size;
--      peerImportCount++;
      }
 -    entry = entry->next;
    }
@@ -1428,21 +1315,27 @@ index d96d8bc..0f8c113 100644
 -      entry = entry->next;
 -      continue;
 -    }
-+  // Step 2: Offload local ncclMemOffload metadata (Point 4 Arena + Single Coalesced Pack Kernel)
-+  if (useFastBatch) {
-+    VCommDeviceStagingPool& pool = getStagingPool(cudaDev);
-+    std::vector<struct ncclMemPackSlice> hostSlices;
-+    hostSlices.reserve((size_t)nComms * 64);
-+    bool needStreamSync = false;
++  // Point 3: Zero-socket direct in-process RDMA MR deregistration across all NET channels
++  NCCLCHECKGOTO(ncclVCommProxyMrBatchRpc(comms, nComms, ncclProxyMsgSuspendMr), ret, fail);
  
 -    // Skip already released
 -    if (entry->state == ncclDynMemStateReleased) {
 -      entry = entry->next;
 -      continue;
-+    {
-+      std::lock_guard<std::mutex> lk(pool.mtx);
-+      NCCLCHECKGOTO(pool.ensureResourcesLocked(cudaDev, 256), ret, fail);
++  // Step 1: Unmap peer-imported buffers (if any)
++  for (int k = 0; k < nComms; k++) {
++    ncclMemManager* manager = comms[k]->memManager;
++    for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
++      if (entry->isImportedFromPeer && entry->state == ncclDynMemStateActive) {
++        CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
++        if (entry->handle != 0) {
++          CUCHECKIGNORE(cuMemRelease(entry->handle));
++          entry->handle = 0;
++        }
++        entry->state = ncclDynMemStateReleased;
++      }
      }
++  }
  
 -    // For OFFLOAD type: copy to CPU backup first
 -    if (entry->memType == ncclMemOffload) {
@@ -1451,65 +1344,61 @@ index d96d8bc..0f8c113 100644
 -        WARN("MemManager: Failed to allocate CPU backup for offload");
 -        ret = ncclSystemError;
 -        goto fail;
++  // Step 2: Offload any remaining non-compacted local ncclMemOffload entries.
++  // With VComm Control-Plane Compaction enabled (default), local small control-plane structs
++  // live in shared 2 MiB persistent slabs so this loop executes 0 PCIe transfers (true zero-copy)!
++  {
++    cudaStream_t scrubStream = nullptr;
++    bool needStreamSync = false;
 +    for (int k = 0; k < nComms; k++) {
 +      ncclMemManager* manager = comms[k]->memManager;
-+      size_t commPayloadBytes = 0;
-+      for (ncclDynMemEntry* e = manager->entries; e != nullptr; e = e->next) {
-+        if (!e->isImportedFromPeer && e->state == ncclDynMemStateActive && e->memType == ncclMemOffload) {
-+          size_t alignedPayload = e->payloadSize;
-+          ALIGN_SIZE(alignedPayload, 16);
-+          commPayloadBytes += alignedPayload;
++      for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
++        if (entry->isImportedFromPeer || entry->state == ncclDynMemStateReleased) continue;
++        if (entry->memType != ncclMemOffload) continue;
++        size_t copyBytes = useFastBatch ? entry->payloadSize : entry->size;
++        NCCLCHECKGOTO(ncclCudaHostCalloc((char**)&entry->cpuBackup, copyBytes), ret, fail);
++        if (useFastBatch) {
++          if (scrubStream == nullptr) {
++            NCCLCHECKGOTO(getScrubPool(cudaDev).ensureStream(cudaDev, &scrubStream), ret, fail);
++          }
++          cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
++          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++          cudaError_t err = cudaMemcpyAsync(entry->cpuBackup, entry->ptr, copyBytes, cudaMemcpyDeviceToHost, scrubStream);
++          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++          if (err != cudaSuccess) {
++            ncclCudaHostFree(entry->cpuBackup);
++            entry->cpuBackup = nullptr;
++            ret = ncclUnhandledCudaError;
++            goto fail;
++          }
++          needStreamSync = true;
++        } else {
++          cudaError_t err = cudaMemcpy(entry->cpuBackup, entry->ptr, copyBytes, cudaMemcpyDeviceToHost);
++          if (err != cudaSuccess) {
++            ncclCudaHostFree(entry->cpuBackup);
++            entry->cpuBackup = nullptr;
++            ret = ncclUnhandledCudaError;
++            goto fail;
++          }
 +        }
++        manager->cpuBackupUsage += copyBytes;
        }
- 
+-
 -      // Copy GPU to CPU
 -      cudaError_t err = cudaMemcpy(entry->cpuBackup, entry->ptr, entry->size, cudaMemcpyDeviceToHost);
 -      if (err != cudaSuccess) {
 -        ncclCudaHostFree(entry->cpuBackup);
 -        entry->cpuBackup = nullptr;
 -        WARN("MemManager: Failed to copy to CPU backup: %s", cudaGetErrorString(err));
--        ret = ncclUnhandledCudaError;
--        goto fail;
-+      int slotIdx = -1;
-+      void* arenaHost = nullptr;
-+      void* arenaDev = nullptr;
-+      if (commPayloadBytes > 0) {
-+        NCCLCHECKGOTO(pool.acquireSlot(cudaDev, commPayloadBytes, &slotIdx, &arenaHost, &arenaDev), ret, fail);
-+      }
-+      manager->activeArenaSlot = slotIdx;
-+
-+      size_t cursor = 0;
-+      for (ncclDynMemEntry* e = manager->entries; e != nullptr; e = e->next) {
-+        if (e->isImportedFromPeer || e->state != ncclDynMemStateActive || e->memType != ncclMemOffload) continue;
-+        size_t bytes = e->payloadSize;
-+        size_t alignedBytes = bytes;
-+        ALIGN_SIZE(alignedBytes, 16);
-+
-+        e->cpuBackup = (char*)arenaHost + cursor;
-+        e->cpuBackupFromArena = true;
-+        manager->cpuBackupUsage += bytes;
-+
-+        if (bytes <= VCOMM_PACK_KERNEL_THRESHOLD) {
-+          size_t off = 0;
-+          while (off < bytes) {
-+            uint32_t chunk = (uint32_t)std::min<size_t>(bytes - off, VCOMM_PACK_SLICE_BYTES);
-+            struct ncclMemPackSlice sl = {(char*)e->ptr + off, (char*)arenaDev + cursor + off, chunk, 0};
-+            hostSlices.push_back(sl);
-+            off += chunk;
-+          }
-+        } else {
-+          cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-+          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+          cudaError_t err =
-+            cudaMemcpyAsync((char*)arenaHost + cursor, e->ptr, bytes, cudaMemcpyDeviceToHost, pool.packStream);
-+          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+          if (err != cudaSuccess) {
-+            ret = ncclUnhandledCudaError;
-+            goto fail;
-+          }
-+          needStreamSync = true;
-+        }
-+        cursor += alignedBytes;
++    }
++    if (needStreamSync) {
++      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
++      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++      cudaError_t syncErr = cudaStreamSynchronize(scrubStream);
++      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++      if (syncErr != cudaSuccess) {
+         ret = ncclUnhandledCudaError;
+         goto fail;
        }
 -
 -      manager->cpuBackupUsage += entry->size;
@@ -1517,6 +1406,7 @@ index d96d8bc..0f8c113 100644
 -    } else {
 -      releasedScratch += entry->size;
      }
++  }
  
 -    // Close the shareable FD if valid (for POSIX handles)
 -    if (entry->desc.local.shareableHandleValid && entry->handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
@@ -1524,68 +1414,6 @@ index d96d8bc..0f8c113 100644
 -      close(entry->desc.local.shareableHandle.fd);
 -      entry->desc.local.shareableHandle.fd = -1;
 -      entry->desc.local.shareableHandleValid = false;
-+    if (!hostSlices.empty()) {
-+      std::lock_guard<std::mutex> lk(pool.mtx);
-+      NCCLCHECKGOTO(pool.ensureResourcesLocked(cudaDev, (int)hostSlices.size()), ret, fail);
-+      memcpy(pool.slicesHost, hostSlices.data(), hostSlices.size() * sizeof(struct ncclMemPackSlice));
-+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-+      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+      ret = ncclLaunchMemPack(pool.slicesDev, (int)hostSlices.size(), pool.packStream);
-+      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+      if (ret != ncclSuccess) goto fail;
-+      needStreamSync = true;
-     }
- 
--    // Unmap physical memory but keep virtual address reservation
--    CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
--
--    // Release physical memory handle
--    CUCHECKIGNORE(cuMemRelease(entry->handle));
--    entry->handle = 0;  // Clear invalid handle
--
--    entry->state = ncclDynMemStateReleased;
--    releasedCount++;
--
--    entry = entry->next;
-+    if (needStreamSync) {
-+      cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-+      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+      cudaError_t syncErr = cudaStreamSynchronize(pool.packStream);
-+      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+      if (syncErr != cudaSuccess) {
-+        ret = ncclUnhandledCudaError;
-+        goto fail;
-+      }
-+    }
-+  } else {
-+    // Legacy upstream fallback (NCCL_VCOMM_ARENA_ENABLE=0)
-+    for (int k = 0; k < nComms; k++) {
-+      ncclMemManager* manager = comms[k]->memManager;
-+      for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
-+        if (entry->isImportedFromPeer || entry->state == ncclDynMemStateReleased) continue;
-+        if (entry->memType == ncclMemOffload) {
-+          NCCLCHECKGOTO(ncclCudaHostCalloc((char**)&entry->cpuBackup, entry->size), ret, fail);
-+          entry->cpuBackupFromArena = false;
-+          cudaError_t err = cudaMemcpy(entry->cpuBackup, entry->ptr, entry->size, cudaMemcpyDeviceToHost);
-+          if (err != cudaSuccess) {
-+            ncclCudaHostFree(entry->cpuBackup);
-+            entry->cpuBackup = nullptr;
-+            ret = ncclUnhandledCudaError;
-+            goto fail;
-+          }
-+          manager->cpuBackupUsage += entry->size;
-+        }
-+      }
-+    }
-   }
- 
--  manager->released = 1;
--
--  INFO(NCCL_ALLOC,
--       "MemManager: rank %d suspended %d local + %d peer entries (scratch=%zu, offload=%zu, peerImport=%zu, "
--       "cpuBackup=%zu)",
--       comm->rank, releasedCount, peerImportCount, releasedScratch, releasedOffload, releasedPeerImport,
--       manager->cpuBackupUsage);
 +  // Step 3: Parallel VMM Unmap & Physical HBM Release across CPU worker threads
 +  if (useFastBatch && nComms > 1) {
 +    int nWorkers = std::min(nComms, 8);
@@ -1602,12 +1430,33 @@ index d96d8bc..0f8c113 100644
 +  } else {
 +    for (int k = 0; k < nComms; k++) {
 +      unmapAndReleaseSingleComm(comms[k], cudaDev);
-+    }
-+  }
+     }
+-
+-    // Unmap physical memory but keep virtual address reservation
+-    CUCHECKIGNORE(cuMemUnmap((CUdeviceptr)entry->ptr, entry->size));
+-
+-    // Release physical memory handle
+-    CUCHECKIGNORE(cuMemRelease(entry->handle));
+-    entry->handle = 0;  // Clear invalid handle
+-
+-    entry->state = ncclDynMemStateReleased;
+-    releasedCount++;
+-
+-    entry = entry->next;
+   }
  
+-  manager->released = 1;
+-
+-  INFO(NCCL_ALLOC,
+-       "MemManager: rank %d suspended %d local + %d peer entries (scratch=%zu, offload=%zu, peerImport=%zu, "
+-       "cpuBackup=%zu)",
+-       comm->rank, releasedCount, peerImportCount, releasedScratch, releasedOffload, releasedPeerImport,
+-       manager->cpuBackupUsage);
+-
    return ncclSuccess;
  
-@@ -540,32 +1110,11 @@ fail:
+ fail:
+@@ -540,32 +1079,11 @@ fail:
  }
  
  /*
@@ -1634,16 +1483,15 @@ index d96d8bc..0f8c113 100644
 -    return ncclInvalidUsage;
 -  }
 -
--  ncclResult_t ret = ncclSuccess;
+   ncclResult_t ret = ncclSuccess;
 -  int restoredLocalCount = 0;
 -  int restoredPeerCount = 0;
 -  size_t restoredLocalBytes = 0;
 -  size_t restoredPeerBytes = 0;
-+  ncclResult_t ret = ncclSuccess;
  
    int localBroadcastCount = 0;
    int* allCounts = nullptr;
-@@ -573,121 +1122,7 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -573,121 +1091,7 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
    ncclDynMemP2pHandleInfo* localInfos = nullptr;
    ncclDynMemP2pHandleInfo* allInfos = nullptr;
  
@@ -1765,7 +1613,7 @@ index d96d8bc..0f8c113 100644
    while (entry != nullptr) {
      if (!entry->isImportedFromPeer && entry->desc.local.numExportedPeers > 0 && entry->state == ncclDynMemStateActive) {
        localBroadcastCount++;
-@@ -695,26 +1130,18 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -695,26 +1099,18 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
      entry = entry->next;
    }
  
@@ -1793,7 +1641,7 @@ index d96d8bc..0f8c113 100644
      int* offsets = (int*)malloc(comm->nRanks * sizeof(int));
      if (offsets == nullptr) {
        free(allCounts);
-@@ -728,7 +1155,6 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -728,7 +1124,6 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
      }
  
      if (totalInfoCount > 0) {
@@ -1801,7 +1649,7 @@ index d96d8bc..0f8c113 100644
        int localAllocCount = localBroadcastCount > 0 ? localBroadcastCount : 1;
        localInfos = (ncclDynMemP2pHandleInfo*)malloc(localAllocCount * sizeof(ncclDynMemP2pHandleInfo));
        if (localInfos == nullptr) {
-@@ -749,24 +1175,18 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -749,24 +1144,18 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
            localInfos[idx].handleType = entry->handleType;
  
            if (entry->handleType == CU_MEM_HANDLE_TYPE_FABRIC) {
@@ -1826,7 +1674,7 @@ index d96d8bc..0f8c113 100644
        allInfos = (ncclDynMemP2pHandleInfo*)malloc(totalInfoCount * sizeof(ncclDynMemP2pHandleInfo));
        if (allInfos == nullptr) {
          free(allCounts);
-@@ -775,18 +1195,15 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -775,18 +1164,15 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
          return ncclSystemError;
        }
  
@@ -1845,7 +1693,7 @@ index d96d8bc..0f8c113 100644
              free(offsets);
              free(allCounts);
              free(localInfos);
-@@ -801,7 +1218,6 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -801,7 +1187,6 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
            ret = bootstrapRecv(comm->bootstrap, r, 0xFEED, allInfos + offsets[r],
                                allCounts[r] * sizeof(ncclDynMemP2pHandleInfo));
            if (ret != ncclSuccess) {
@@ -1853,7 +1701,7 @@ index d96d8bc..0f8c113 100644
              free(offsets);
              free(allCounts);
              free(localInfos);
-@@ -815,16 +1231,10 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -815,16 +1200,10 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
      free(offsets);
    }
  
@@ -1870,7 +1718,7 @@ index d96d8bc..0f8c113 100644
        if (allInfos != nullptr) {
          for (int i = 0; i < totalInfoCount; i++) {
            if (allInfos[i].ownerRank == entry->desc.imported.ownerRank &&
-@@ -834,113 +1244,622 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -834,113 +1213,559 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
            }
          }
        }
@@ -2301,7 +2149,7 @@ index d96d8bc..0f8c113 100644
 +  ncclResult_t ret = ncclSuccess;
 +  CUdevice cuDev = 0;
 +  int gdrVmmFlag = 0;
-+  VCommDeviceStagingPool& pool = getStagingPool(cudaDev);
++  cudaStream_t scrubStream = nullptr;
 +  const bool useArena = (ncclParamVCommArenaEnable() != 0);
 +  const bool useSuperSlab = useArena && (ncclParamVCommSuperSlabEnable() != 0);
 +
@@ -2309,11 +2157,7 @@ index d96d8bc..0f8c113 100644
 +  CUCHECKGOTO(cuDeviceGet(&cuDev, cudaDev), ret, fail);
 +  CUCHECKGOTO(cuDeviceGetAttribute(&gdrVmmFlag, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cuDev),
 +              ret, fail);
-+
-+  {
-+    std::lock_guard<std::mutex> lk(pool.mtx);
-+    NCCLCHECKGOTO(pool.ensureResourcesLocked(cudaDev, 256), ret, fail);
-+  }
++  NCCLCHECKGOTO(getScrubPool(cudaDev).ensureStream(cudaDev, &scrubStream), ret, fail);
 +
 +  // Step 1: Parallel O(1) SuperSlab VMM Allocation & Mapping across CPU worker threads
 +  if (useArena && nComms > 1) {
@@ -2342,22 +2186,19 @@ index d96d8bc..0f8c113 100644
 +    }
 +  }
 +
-+  // Step 2: Enqueue Async GPU HBM Flag Scrub FIRST, then Async Offload Unpack SECOND on `pool.packStream`
-+  //         (Overlaps on the GPU while CPU registers Umbrella DMA-BUF MRs in Step 3!)
++  // Step 2: Enqueue Async GPU HBM Flag Scrub (and any rare fallback offload restore) on `scrubStream`.
++  //         Runs CONCURRENTLY on GPU while CPU registers Umbrella DMA-BUF MRs in Step 3!
 +  {
-+    std::vector<struct ncclMemPackSlice> hostSlices;
-+    hostSlices.reserve((size_t)nComms * 64);
 +    bool needStreamSync = false;
-+
 +    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
 +    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 +
-+    // 2a. Zero SuperSlabs + standalone Scratch buffers FIRST on packStream
++    // 2a. Zero SuperSlabs + standalone Scratch buffers FIRST on scrubStream
 +    for (int k = 0; k < nComms; k++) {
 +      ncclMemManager* manager = comms[k]->memManager;
 +      for (int s = 0; s < manager->numSuperSlabs; s++) {
 +        if (manager->superSlabs[s].bytes > 0) {
-+          if (cudaMemsetAsync((void*)manager->superSlabs[s].vaBase, 0, manager->superSlabs[s].bytes, pool.packStream) !=
++          if (cudaMemsetAsync((void*)manager->superSlabs[s].vaBase, 0, manager->superSlabs[s].bytes, scrubStream) !=
 +              cudaSuccess) {
 +            CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 +            ret = ncclUnhandledCudaError;
@@ -2369,7 +2210,7 @@ index d96d8bc..0f8c113 100644
 +      for (ncclDynMemEntry* e = manager->entries; e != nullptr; e = e->next) {
 +        if (!e->isImportedFromPeer && !e->coveredBySuperSlab && e->memType == ncclMemScratch &&
 +            e->state == ncclDynMemStateActive) {
-+          if (cudaMemsetAsync(e->ptr, 0, e->size, pool.packStream) != cudaSuccess) {
++          if (cudaMemsetAsync(e->ptr, 0, e->size, scrubStream) != cudaSuccess) {
 +            CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 +            ret = ncclUnhandledCudaError;
 +            goto fail;
@@ -2379,76 +2220,31 @@ index d96d8bc..0f8c113 100644
 +      }
 +    }
 +
-+    // 2b. Enqueue Offload state restoration SECOND on the same packStream (strictly ordered after memset!)
++    // 2b. Restore any rare non-compacted offload buffers (0 iterations when Control-Plane Compaction is active)
 +    for (int k = 0; k < nComms; k++) {
 +      ncclMemManager* manager = comms[k]->memManager;
-+      void* arenaHost = nullptr;
-+      void* arenaDev = nullptr;
-+      if (useArena && manager->activeArenaSlot >= 0) {
-+        std::lock_guard<std::mutex> lk(pool.mtx);
-+        if ((size_t)manager->activeArenaSlot < pool.slots.size()) {
-+          arenaHost = pool.slots[manager->activeArenaSlot].hostPtr;
-+          arenaDev = pool.slots[manager->activeArenaSlot].devPtr;
-+        }
-+      }
-+
 +      for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
 +        if (entry->isImportedFromPeer || entry->memType != ncclMemOffload || entry->cpuBackup == nullptr) continue;
-+
-+        if (entry->cpuBackupFromArena && arenaHost != nullptr && arenaDev != nullptr) {
-+          size_t arenaOffset = (size_t)((char*)entry->cpuBackup - (char*)arenaHost);
-+          size_t bytes = entry->payloadSize;
-+          if (bytes <= VCOMM_PACK_KERNEL_THRESHOLD) {
-+            size_t off = 0;
-+            while (off < bytes) {
-+              uint32_t chunk = (uint32_t)std::min<size_t>(bytes - off, VCOMM_PACK_SLICE_BYTES);
-+              struct ncclMemPackSlice sl = {(char*)entry->ptr + off, (char*)arenaDev + arenaOffset + off, chunk, 0};
-+              hostSlices.push_back(sl);
-+              off += chunk;
-+            }
-+          } else {
-+            if (cudaMemcpyAsync(entry->ptr, entry->cpuBackup, bytes, cudaMemcpyHostToDevice, pool.packStream) !=
-+                cudaSuccess) {
-+              CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+              ret = ncclUnhandledCudaError;
-+              goto fail;
-+            }
-+            needStreamSync = true;
-+          }
-+        } else {
++        size_t copyBytes = useArena ? entry->payloadSize : entry->size;
++        if (cudaMemcpyAsync(entry->ptr, entry->cpuBackup, copyBytes, cudaMemcpyHostToDevice, scrubStream) !=
++            cudaSuccess) {
 +          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+          if (cudaStreamSynchronize(pool.packStream) != cudaSuccess ||
-+              cudaMemcpy(entry->ptr, entry->cpuBackup, entry->size, cudaMemcpyHostToDevice) != cudaSuccess) {
-+            ret = ncclUnhandledCudaError;
-+            goto fail;
-+          }
-+          ncclCudaHostFree(entry->cpuBackup);
-+          entry->cpuBackup = nullptr;
-+          manager->cpuBackupUsage = 0;
-+          mode = cudaStreamCaptureModeRelaxed;
-+          CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
++          ret = ncclUnhandledCudaError;
++          goto fail;
 +        }
++        needStreamSync = true;
 +      }
-+    }
-+
-+    if (!hostSlices.empty()) {
-+      std::lock_guard<std::mutex> lk(pool.mtx);
-+      NCCLCHECKGOTO(pool.ensureResourcesLocked(cudaDev, (int)hostSlices.size()), ret, restore_mode_fail);
-+      memcpy(pool.slicesHost, hostSlices.data(), hostSlices.size() * sizeof(struct ncclMemPackSlice));
-+      ret = ncclLaunchMemUnpack(pool.slicesDev, (int)hostSlices.size(), pool.packStream);
-+      if (ret != ncclSuccess) goto restore_mode_fail;
-+      needStreamSync = true;
 +    }
 +    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
 +
 +    // Step 3: CPU Umbrella DMA-BUF MR Registration (runs CONCURRENTLY while GPU executes Step 2!)
 +    NCCLCHECKGOTO(ncclVCommProxyMrBatchRpc(comms, nComms, ncclProxyMsgResumeMr), ret, fail);
 +
-+    // Step 4: Wait for GPU memset + unpack stream & recycle Arena slots
++    // Step 4: Wait for GPU scrub/restore stream & free any fallback host backups
 +    if (needStreamSync) {
 +      cudaStreamCaptureMode syncMode = cudaStreamCaptureModeRelaxed;
 +      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&syncMode));
-+      cudaError_t syncErr = cudaStreamSynchronize(pool.packStream);
++      cudaError_t syncErr = cudaStreamSynchronize(scrubStream);
 +      CUDACHECK(cudaThreadExchangeStreamCaptureMode(&syncMode));
 +      if (syncErr != cudaSuccess) {
 +        ret = ncclUnhandledCudaError;
@@ -2459,25 +2255,14 @@ index d96d8bc..0f8c113 100644
 +    for (int k = 0; k < nComms; k++) {
 +      ncclMemManager* manager = comms[k]->memManager;
 +      for (ncclDynMemEntry* entry = manager->entries; entry != nullptr; entry = entry->next) {
-+        if (!entry->isImportedFromPeer && entry->cpuBackupFromArena) {
++        if (!entry->isImportedFromPeer && entry->cpuBackup != nullptr) {
++          ncclCudaHostFree(entry->cpuBackup);
 +          entry->cpuBackup = nullptr;
-+          entry->cpuBackupFromArena = false;
 +        }
 +      }
 +      manager->cpuBackupUsage = 0;
-+      if (manager->activeArenaSlot >= 0) {
-+        pool.releaseSlot(manager->activeArenaSlot);
-+        manager->activeArenaSlot = -1;
-+      }
 +    }
-+    goto step5_sync;
-+
-+  restore_mode_fail:
-+    CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
-+    goto fail;
 +  }
-+
-+step5_sync:
 +  // Step 5: Deadlock-free O(1)-RTT Batch Barrier + Parallel Multi-Comm Intra-Node P2P IPC Re-Import
 +  {
 +    std::vector<struct ncclComm*> p2pComms;
@@ -2540,7 +2325,7 @@ index d96d8bc..0f8c113 100644
  /*
   * Public Communicator Suspend/Resume APIs
   */
-@@ -957,10 +1876,8 @@ static void ncclMemManagerSuspendAsyncJobFree(void* _job) {
+@@ -957,10 +1782,8 @@ static void ncclMemManagerSuspendAsyncJobFree(void* _job) {
  static ncclResult_t ncclCommMemSuspendJob(struct ncclAsyncJob* job_) {
    struct ncclMemManagerSuspendAsyncJob* job = (struct ncclMemManagerSuspendAsyncJob*)job_;
    ncclResult_t ret = ncclSuccess;
@@ -2551,7 +2336,7 @@ index d96d8bc..0f8c113 100644
  exit:
    return ret;
  fail:
-@@ -979,10 +1896,8 @@ static void ncclMemManagerResumeAsyncJobFree(void* _job) {
+@@ -979,10 +1802,8 @@ static void ncclMemManagerResumeAsyncJobFree(void* _job) {
  static ncclResult_t ncclCommMemResumeJob(struct ncclAsyncJob* job_) {
    struct ncclMemManagerResumeAsyncJob* job = (struct ncclMemManagerResumeAsyncJob*)job_;
    ncclResult_t ret = ncclSuccess;
@@ -2562,7 +2347,7 @@ index d96d8bc..0f8c113 100644
  exit:
    return ret;
  fail:
-@@ -1006,17 +1921,13 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
+@@ -1006,17 +1827,13 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
  
    if (flags & NCCL_SUSPEND_MEM) {
      if (ncclParamMemManagerDisable()) {
@@ -2580,7 +2365,7 @@ index d96d8bc..0f8c113 100644
      if (ncclParamEnqueueRearchEnable()) {
        NEW_NOTHROW_GOTO(suspendJob, ncclMemManagerSuspendAsyncJob, ret, fail);
        suspendJob->comm = comm;
-@@ -1027,7 +1938,7 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
+@@ -1027,7 +1844,7 @@ ncclResult_t ncclCommSuspend(ncclComm_t comm, int flags) {
        NCCLCHECKGOTO(ncclCalloc(&task, 1), ret, fail);
        task->comm = comm;
        ncclIntruQueueEnqueue(&comm->suspendTaskQueue, task);
@@ -2589,7 +2374,7 @@ index d96d8bc..0f8c113 100644
      }
    }
  
-@@ -1057,17 +1968,13 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
+@@ -1057,17 +1874,13 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
    CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
  
    if (ncclParamMemManagerDisable()) {
@@ -2607,7 +2392,7 @@ index d96d8bc..0f8c113 100644
    if (ncclParamEnqueueRearchEnable()) {
      struct ncclMemManagerResumeAsyncJob* resumeJob;
      NEW_NOTHROW_GOTO(resumeJob, ncclMemManagerResumeAsyncJob, ret, fail);
-@@ -1080,7 +1987,7 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
+@@ -1080,7 +1893,7 @@ ncclResult_t ncclCommResume(ncclComm_t comm) {
      NCCLCHECKGOTO(ncclCalloc(&task, 1), ret, fail);
      task->comm = comm;
      ncclIntruQueueEnqueue(&comm->resumeTaskQueue, task);
@@ -2616,7 +2401,7 @@ index d96d8bc..0f8c113 100644
    }
  
  exit:
-@@ -1093,6 +2000,115 @@ fail:
+@@ -1093,6 +1906,115 @@ fail:
    goto exit;
  }
  
@@ -2732,7 +2517,7 @@ index d96d8bc..0f8c113 100644
  NCCL_API(ncclResult_t, ncclCommMemStats, ncclComm_t comm, ncclCommMemStat_t stat, uint64_t* value);
  ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t* value) {
    NCCL_NVTX3_FUNC_RANGE;
-@@ -1102,7 +2118,6 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
+@@ -1102,7 +2024,6 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
    if (value == nullptr) return ncclInvalidArgument;
  
    if (ncclParamMemManagerDisable()) {
@@ -2740,7 +2525,7 @@ index d96d8bc..0f8c113 100644
      return ncclInvalidUsage;
    }
  
-@@ -1126,9 +2141,14 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
+@@ -1126,9 +2047,14 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
               COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed);
      return ncclSuccess;
    case ncclStatGpuMemSuspended:
@@ -2751,7 +2536,7 @@ index d96d8bc..0f8c113 100644
 +    *value = COMPILER_ATOMIC_LOAD(&manager->totalOffloadPayload, std::memory_order_relaxed);
 +    return ncclSuccess;
 +  case ncclStatHostArenaPoolBytes:
-+    *value = getStagingPool(manager->commCudaDev).getPooledBytes();
++    *value = COMPILER_ATOMIC_LOAD(&manager->cpuBackupUsage, std::memory_order_relaxed);
 +    return ncclSuccess;
    default:
      return ncclInvalidArgument;

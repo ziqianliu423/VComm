@@ -1,8 +1,10 @@
 suite,case_name,topology,metric_primary,suspend_or_offload_ms,resume_or_onload_ms,total_ms,reclaimed_mb,extra_metric,verify_status
-HeteroOrtho_GDR,HeteroParallelBarrier_worldNull,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.79,4.80,7.67,280.0,deadlock=NONE;graph_max_err=0,PASS
-HeteroOrtho_GDR,HeteroSingleGlobalBarrier_worldComm,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.68,4.54,7.22,280.0,deadlock=NONE;graph_max_err=0,PASS
-HeteroOrtho_HostStage,HeteroParallelBarrier_worldNull,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,2.20,2.51,4.71,80.0,deadlock=NONE;graph_max_err=0,PASS
-HeteroOrtho_HostStage,HeteroSingleGlobalBarrier_worldComm,3N_5HeteroComms_AdversarialOrder,100.00%_HBM_Reclaimed,1.87,1.77,3.58,80.0,deadlock=NONE;graph_max_err=0,PASS
+Bilateral_ZeroCopy,3N_8c_CompactOFF,3N_8Comms_16ch_GDR,5790MB_Reclaimed_OffloadOn,25.35,14.11,39.46,5790.0,active_hbm_mb=6346;pcie_offload_kb=436.88;graphs=25/25,PASS
+Bilateral_ZeroCopy,3N_8c_VComm_ZeroCopy,3N_8Comms_16ch_GDR,4992MB_Reclaimed_0B_PCIe_798MB_ActiveSaved,19.06,8.28,27.35,4992.0,active_hbm_mb=5548;pcie_offload_kb=0;host_arena_kb=0;graphs=33/33,PASS
+Bilateral_ZeroCopy,2N_8c_VComm_ZeroCopy,2N_8Comms_16ch_GDR,3072MB_Reclaimed_0B_PCIe_798MB_ActiveSaved,11.53,6.02,17.55,3072.0,active_hbm_mb=3622;pcie_offload_kb=0;graphs=33/33,PASS
+HeteroOrtho_ZeroCopy,HeteroParallelBarrier_worldNull,3N_5HeteroComms_AdversarialOrder,99.93%_Dynamic_HBM_Reclaimed,2.68,4.13,6.77,200.0,active_nccl_mb=200.1;deadlock=NONE;graph_max_err=0,PASS
+HeteroOrtho_ZeroCopy,HeteroSingleGlobalBarrier_worldComm,3N_5HeteroComms_AdversarialOrder,99.93%_Dynamic_HBM_Reclaimed,2.38,3.32,5.45,200.0,active_nccl_mb=200.1;deadlock=NONE;graph_max_err=0,PASS
 P2P_IPC_Parallel,POSIX_FD_UDS_64handles_256MB,1N_MultiProc_1vs8Threads,1.89x_Speedup,28.82,15.22,15.22,256.0,serial_ms=28.82;parallel_8t_ms=15.22,PASS
 P2P_IPC_Parallel,POSIX_FD_UDS_128handles_512MB,1N_MultiProc_1vs8Threads,1.93x_Speedup,59.81,30.97,30.97,512.0,serial_ms=59.81;parallel_8t_ms=30.97,PASS
-PyTorch_DeepEP_veRL,Colocated_Offload_Onload_E2E,3N_PyTorch2.8_3PGs_256MB_EP_CUDAGraph,10.44ms_Switch_0B_RKeySync,3.62,6.82,10.44,456.0,ep_fence_us=2.08-4.99;ep_umr_us=4.23-4.53;graph_recapture=0;max_err=0,PASS
+Colocated_RL_E2E,VComm_Unified_ZeroCopy,3N_8NCCL_8GBSymmEP_160GRPO,52732.4_tok_s_58.5ms_Switch,25.4,33.0,58.5,11264.0,train_comm_gib=11.54;avail_kv_gib=18.84;waves=1,PASS
+PyTorch_DeepEP_veRL,Colocated_Offload_Onload_ZeroCopy,3N_PyTorch2.8_3PGs_256MB_EP_CUDAGraph,9.92ms_Switch_0B_PCIe_0B_RKeySync,3.52,6.40,9.92,408.0,ep_fence_us=2.33-5.25;ep_umr_us=4.31-6.40;graph_recapture=0;max_err=0,PASS

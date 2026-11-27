@@ -57,11 +57,14 @@ Implemented in [`vcomm_nccl/`](../vcomm_nccl/) (clean patch in [`patches/vcomm_n
 - All `netSendComm` and `netRecvComm` instances on a NIC share a global `ibDev->pd` and `ibDev->mrCache`, whose lookup checks `(addr >= cache.addr && addr + size <= cache.addr + cache.size)`.
 - During `Resume()`, the first channel hitting a `SuperSlab` registers **one `Umbrella DMA-BUF MR`** covering the entire `SuperSlab` (`slabBase, slabBytes`). Every remaining channel and protocol (`LL`, `LL128`, `SIMPLE`) calls `ncclNet->regMr(...)`, hitting `mrCache` (`refs++`) in **`~50 ns` user-space time** with **zero `cuMemGetHandleForAddressRange` or `ibv_reg_dmabuf_mr` syscalls**, after which the temporary +1 umbrella reference is automatically dropped (`ncclVCommDropTempUmbrellaMrs`).
 
-### 3.4 Payload-Only Host Staging Arena, GPU Stream Overlap & Single-Barrier Batching
-- **Files**: [`vcomm_nccl/src/device/mem_pack.cu`](../vcomm_nccl/src/device/mem_pack.cu), [`vcomm_nccl/src/include/mem_pack.h`](../vcomm_nccl/src/include/mem_pack.h), [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc)
-- Tracks true `requestedSize` (`payloadSize`) prior to 2 MiB VMM alignment (`436.88 KB` total across 8 communicators vs `768 MB` padded), packing/unpacking all small `ncclMemOffload` blocks into a persistent per-device `cudaHostAllocMapped` arena (`VCommDeviceStagingPool`) in a **single GPU kernel launch (`ncclLaunchMemPack` / `ncclLaunchMemUnpack`)**.
-- Enqueues `cudaMemsetAsync(superSlab, 0)` strictly before `ncclLaunchMemUnpack` on `pool.packStream` so GPU flag scrubbing + metadata restoration **overlap concurrently** with CPU Umbrella MR registration.
-- Bypasses loopback proxy TCP sockets via direct in-process `pconn->tcomm->proxySuspendMr / proxyResumeMr` dispatch (`sameProcess == 1`), and coalesces `32` per-communicator TCP bootstrap barriers into **1 Suspend barrier + 1 Resume barrier** in `ncclCommSuspendBatch` / `ncclCommResumeBatch`.
+### 3.4 Control-Plane Compaction (True 0-Byte PCIe Offload), Stream Overlap & Direct Dispatch
+- **Files**: [`vcomm_nccl/src/include/alloc.h`](../vcomm_nccl/src/include/alloc.h), [`vcomm_nccl/src/include/mem_manager.h`](../vcomm_nccl/src/include/mem_manager.h), [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc)
+- Instead of allowing `~384` tiny control-plane structs (`435.34 KB` live payload total across 8 communicators) to bloat into `798 MB` of 2 MiB VMM allocations and then copying them to host RAM during sleep, `ncclVCommTryAllocCtrlPool()` compacts all local non-shareable `ncclMemOffload` objects (`<= 256 KB`) into a single ref-counted, 256-byte-aligned **`2 MiB` persistent GPU slab (`VCommCtrlPlanePool`)** at allocation time:
+  - Cuts active training-time NCCL HBM by **`798 MB`** (`6,346 → 5,548 MB`, **`399×`** control-plane compaction);
+  - Eliminates **100% of PCIe offloading (`0 B` copied, `0 KB` host staging memory, `0` custom CUDA pack kernels)** while keeping control-plane virtual addresses permanently invariant for pre-captured CUDA Graphs;
+  - Automatically releases the `2 MiB` slab via ref-counting when all communicators on the device are destroyed (zero leak across repeated init/destroy cycles), with a clean async `cudaMemcpyAsync` fallback if any shareable or `> 256 KB` `ncclMemOffload` allocation occurs.
+- Enqueues `cudaMemsetAsync(superSlab, 0)` on a non-blocking per-device `scrubStream` so GPU flag scrubbing **overlaps concurrently** with CPU Umbrella DMA-BUF MR registration.
+- Bypasses loopback proxy TCP sockets via direct in-process `pconn->tcomm->proxySuspendMr / proxyResumeMr` dispatch (`sameProcess == 1`), and coalesces per-communicator TCP bootstrap barriers into **1 Suspend barrier + 1 Resume barrier**.
 
 ---
 

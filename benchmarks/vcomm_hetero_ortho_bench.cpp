@@ -262,8 +262,8 @@ int main(int argc, char** argv) {
 
       // Warmup AllReduce to trigger full NCCL RDMA channel buffer allocation
       std::vector<float> hInit(nElems, (float)(rank + 1));
-      CHECK_CUDA(cudaMemcpy(g.dSend, hInit.data(), bytes, cudaMemcpyHostToDevice));
-      CHECK_CUDA(cudaMemset(g.dRecv, 0, bytes));
+      CHECK_CUDA(cudaMemcpyAsync(g.dSend, hInit.data(), bytes, cudaMemcpyHostToDevice, g.stream));
+      CHECK_CUDA(cudaMemsetAsync(g.dRecv, 0, bytes, g.stream));
       CHECK_NCCL(ncclAllReduce(g.dSend, g.dRecv, nElems, ncclFloat, ncclSum, g.comm, g.stream));
       CHECK_CUDA(cudaStreamSynchronize(g.stream));
 
@@ -316,8 +316,8 @@ int main(int argc, char** argv) {
       }
       float myVal = (float)(iterSeed * 10 + rank + 1);
       std::vector<float> hSend(nElems, myVal);
-      CHECK_CUDA(cudaMemcpy(g.dSend, hSend.data(), bytes, cudaMemcpyHostToDevice));
-      CHECK_CUDA(cudaMemset(g.dRecv, 0, bytes));
+      CHECK_CUDA(cudaMemcpyAsync(g.dSend, hSend.data(), bytes, cudaMemcpyHostToDevice, g.stream));
+      CHECK_CUDA(cudaMemsetAsync(g.dRecv, 0, bytes, g.stream));
       CHECK_CUDA(cudaGraphLaunch(g.graphExec, g.stream));
       CHECK_CUDA(cudaStreamSynchronize(g.stream));
 

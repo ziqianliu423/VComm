@@ -281,6 +281,7 @@ static inline ncclResult_t ncclCuMemAllocAddr(void** ptr, CUmemGenericAllocation
 
 static inline ncclResult_t ncclCuMemFreeAddr(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
   if (ptr == NULL) return ncclSuccess;
+  if (vcommPoolTryFree(ptr) == VCOMM_SUCCESS) return ncclSuccess;
   ncclResult_t result = ncclSuccess;
   size_t totalSize = 0;
   struct ncclMemUntrackInfo info = {};
@@ -323,10 +324,10 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
   CUmemGenericAllocationHandle handle;
   int cudaDev;
   int flag = 0;
-  if (manager != nullptr && manager->vcommPool != nullptr && type != CU_MEM_HANDLE_TYPE_FABRIC &&
-      (memType == ncclMemScratch || (memType == ncclMemOffload && handlep == NULL))) {
+  if (manager != nullptr && manager->vcommPool != nullptr && handlep == NULL &&
+      (memType == ncclMemScratch || memType == ncclMemOffload)) {
     uint32_t vflags = (memType == ncclMemScratch) ? VCOMM_ALLOC_SCRATCH : VCOMM_ALLOC_STATEFUL;
-    if (vcommPoolAlloc(manager->vcommPool, size, vflags, ptr, NULL, handlep) == VCOMM_SUCCESS) {
+    if (vcommPoolAlloc(manager->vcommPool, size, vflags, ptr, NULL, NULL) == VCOMM_SUCCESS) {
       return ncclSuccess;
     }
   }

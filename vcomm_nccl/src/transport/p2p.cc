@@ -15,6 +15,10 @@
 #include "mem_manager.h"
 #include "shm.h"
 #include "register_inline.h"
+#ifndef VCOMM_POOL_NO_VERBS_INCLUDE
+#define VCOMM_POOL_NO_VERBS_INCLUDE
+#endif
+#include "vcomm_pool.h"
 
 enum p2pType {
   P2P_DIRECT,
@@ -227,6 +231,34 @@ ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int refcount, ncclIpcDe
   if (ncclCuMemEnable()) {
 #if CUDART_VERSION >= 11030
     CUmemAllocationHandleType type = ncclCuMemHandleType;
+    if (manager != nullptr && manager->vcommPool != nullptr && memtype != ncclMemPersist) {
+      if (memtype == ncclMemScratch && peerRank == -2) {
+        if (vcommPoolAlloc(manager->vcommPool, size, VCOMM_ALLOC_SCRATCH, ptr, NULL, NULL) == VCOMM_SUCCESS) {
+          return ncclSuccess;
+        }
+      } else {
+        size_t prefixBytes = (memtype == ncclMemOffload)
+                                 ? std::min<size_t>(size, std::max(sizeof(struct ncclSendMem), sizeof(struct ncclRecvMem)))
+                                 : 0;
+        CUmemGenericAllocationHandle vhandle = 0;
+        uint64_t ipcTag = 0;
+        if (vcommPoolAllocIpc(manager->vcommPool, size, prefixBytes, (int)type, ptr, &vhandle,
+                              (type == CU_MEM_HANDLE_TYPE_FABRIC && ipcDesc) ? (void*)&ipcDesc->cuDesc : nullptr,
+                              &ipcTag) == VCOMM_SUCCESS) {
+          if (ipcDesc) {
+            if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+              memcpy(&ipcDesc->cuDesc.data, &vhandle, sizeof(vhandle));
+            }
+            if (refcount == 0) {
+              ipcDesc->memHandle = (CUmemGenericAllocationHandle)ipcTag;
+            } else {
+              memcpy(&ipcDesc->memHandle, &vhandle, sizeof(vhandle));
+            }
+          }
+          return ncclSuccess;
+        }
+      }
+    }
 
     // cuMem API support
     CUmemGenericAllocationHandle handle;
@@ -277,6 +309,35 @@ ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_
     // cuMem API support
     CUdeviceptr dptr = 0;
     CUmemAllocationHandleType type = ncclCuMemHandleType;
+    if (comm && comm->memManager && comm->memManager->vcommPool && ownerPtr != nullptr && ipcDesc != nullptr &&
+        memType != ncclMemPersist) {
+      uint64_t ipcTag = (uint64_t)ipcDesc->memHandle;
+      int needImport = 0;
+      uint64_t ownerSlabBase = 0;
+      size_t subOff = 0, chunkOff = 0, chunkBytes = 0;
+      if (vcommPoolPreparePeerIpcImport(comm->memManager->vcommPool, peer, ownerPtr, ipcTag, devMemPtr, &needImport,
+                                        &ownerSlabBase, &subOff, &chunkOff, &chunkBytes) == VCOMM_SUCCESS) {
+        if (!needImport) return ncclSuccess;
+        CUmemGenericAllocationHandle impHandle = 0;
+        if (type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+          ncclIpcFd fd = NCCL_INVALID_IPC_FD;
+          NCCLCHECK(ncclProxyClientGetFdBlocking(comm, peer, &ipcDesc->cuDesc.data, &fd));
+          ncclResult_t ret = ncclSuccess;
+          CUCHECKGOTO(cuMemImportFromShareableHandle(&impHandle, (void*)(uintptr_t)fd, type), ret, closeVcommFd);
+        closeVcommFd:
+          SYSCHECK(ncclIpcFdClose(fd), "close");
+          NCCLCHECK(ret);
+        } else {
+          CUCHECK(cuMemImportFromShareableHandle(&impHandle, &ipcDesc->cuDesc, type));
+        }
+        if (vcommPoolBindPeerIpcChunk(comm->memManager->vcommPool, peer, ownerSlabBase, subOff, chunkOff, chunkBytes,
+                                      impHandle, devMemPtr) != VCOMM_SUCCESS) {
+          CUCHECKIGNORE(cuMemRelease(impHandle));
+          return ncclInternalError;
+        }
+        return ncclSuccess;
+      }
+    }
     CUmemGenericAllocationHandle handle;
     ncclCuDesc* cuDesc = &ipcDesc->cuDesc;
     CUmemAllocationProp prop = {};
@@ -373,6 +434,32 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
         *devMem = p2pBuff->directPtr;
         *ipcPtr = NULL;
       } else {
+        if (comm && comm->memManager && comm->memManager->vcommPool && p2pBuff->directPtr != nullptr) {
+          uint64_t ownerSlabBase = 0;
+          size_t subOff = 0, chunkOff = 0, chunkBytes = 0;
+          if (vcommPoolLookupSamePidIpcChunk(p2pBuff->directPtr, &ownerSlabBase, &subOff, &chunkOff, &chunkBytes,
+                                             nullptr) == VCOMM_SUCCESS) {
+            uint64_t ipcTag = (VCOMM_IPC_TAG_MAGIC << 48) | (((chunkOff >> 20) & 0xFFFFFFULL) << 24) |
+                              ((chunkBytes >> 20) & 0xFFFFFFULL);
+            int needImport = 0;
+            if (vcommPoolPreparePeerIpcImport(comm->memManager->vcommPool, peerInfo->rank, p2pBuff->directPtr, ipcTag,
+                                              devMem, &needImport, &ownerSlabBase, &subOff, &chunkOff,
+                                              &chunkBytes) == VCOMM_SUCCESS) {
+              if (needImport) {
+                CUmemGenericAllocationHandle retained = 0;
+                if (vcommPoolLookupSamePidIpcChunk(p2pBuff->directPtr, nullptr, nullptr, nullptr, nullptr, &retained) !=
+                        VCOMM_SUCCESS ||
+                    vcommPoolBindPeerIpcChunk(comm->memManager->vcommPool, peerInfo->rank, ownerSlabBase, subOff,
+                                              chunkOff, chunkBytes, retained, devMem) != VCOMM_SUCCESS) {
+                  if (retained) CUCHECKIGNORE(cuMemRelease(retained));
+                  return ncclInternalError;
+                }
+              }
+              *ipcPtr = *devMem;
+              return ncclSuccess;
+            }
+          }
+        }
         // CUMEM -- cuMemSetAccess will be invoked by ncclCuMemAllocAddr
         // for intra-process ranks, we should map memHandle of the peers to increase refcount.
         // Otherwise, if peers abort and free the buffer, the rank can suffer invalid access.
@@ -421,7 +508,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   int sendSize = sizeof(struct ncclSendMem);
   // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
   if (info->read) sendSize += comm->buffSizes[NCCL_PROTO_SIMPLE];
-  ALIGN_SIZE(sendSize, CUDA_IPC_MIN);
+  ALIGN_SIZE(sendSize, ncclCuMemEnable() ? MEM_ALIGN : CUDA_IPC_MIN);
 
   if (intermediateRank == -1) {
     info->rank = myInfo->rank;

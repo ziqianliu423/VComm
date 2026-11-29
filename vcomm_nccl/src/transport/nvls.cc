@@ -44,8 +44,14 @@ struct ncclTransport nvlsTransport = {"NVLS",
 static ncclResult_t nvlsFreeUc(struct ncclComm* comm, struct ncclNvlsUcSegment* uc) {
   if (uc->ptr) {
     INFO(NCCL_NVLS, "NVLS release UC handle %llx ptr %p size %zu", uc->handle, uc->ptr, uc->size);
-    // Unmaps/frees/releases and untracks the persistent ncclMemTrack entry from nvlsAllocBindUc.
-    NCCLCHECK(ncclCuMemFree(uc->ptr, comm->memManager));
+    if (uc->handle != 0) {
+      // Unmaps/frees/releases and untracks the persistent ncclMemTrack entry from nvlsAllocBindUc.
+      NCCLCHECK(ncclCuMemFree(uc->ptr, comm->memManager));
+    } else {
+      // Physical backing already unbound & released by VComm suspend; free VA reservation only.
+      if (comm->memManager) NCCLCHECK(ncclMemUntrackPersist(comm->memManager, uc->ptr, uc->size));
+      CUCHECK(cuMemAddressFree((CUdeviceptr)uc->ptr, uc->size));
+    }
     memset(uc, 0, sizeof(*uc));
   }
   return ncclSuccess;
@@ -711,13 +717,17 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
     if (!comm->MNNVL && resources->nvlsShmemHandle) NCCLCHECKIGNORE(ncclShmClose(resources->nvlsShmemHandle), ret);
 
     if (resources->creditUc.ptr) {
-      NCCLCHECKIGNORE(
-        ncclMcPartitionUnbind(&resources->creditPartition, 0 /*offsetInPartition*/, resources->creditUc.size), ret);
+      if (resources->creditUc.handle != 0) {
+        NCCLCHECKIGNORE(
+          ncclMcPartitionUnbind(&resources->creditPartition, 0 /*offsetInPartition*/, resources->creditUc.size), ret);
+      }
       NCCLCHECKIGNORE(nvlsFreeUc(comm, &resources->creditUc), ret);
     }
     if (resources->dataUc.ptr) {
-      NCCLCHECKIGNORE(ncclMcPartitionUnbind(&resources->dataPartition, 0 /*offsetInPartition*/, resources->dataUc.size),
-                      ret);
+      if (resources->dataUc.handle != 0) {
+        NCCLCHECKIGNORE(
+          ncclMcPartitionUnbind(&resources->dataPartition, 0 /*offsetInPartition*/, resources->dataUc.size), ret);
+      }
       NCCLCHECKIGNORE(nvlsFreeUc(comm, &resources->dataUc), ret);
     }
     if (resources->ubEnabled) ncclMcArenaDestroy(&resources->ubArena);

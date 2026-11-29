@@ -110,7 +110,39 @@ typedef struct vcommPoolStats {
   size_t total_ctrl_compacted_payload; // Exact requestedSize live payload bytes inside packed STATEFUL slab
   size_t ctrl_pool_slab_bytes;         // Total physically mapped bytes in this pool's packed STATEFUL slab
   int num_ctrl_compacted_allocs;       // Number of live packed STATEFUL allocations in this pool
+
+  // Intra-node IPC SuperSlab telemetry (NVLink P2P / PXN local export & peer import)
+  size_t ipc_exported_slab_bytes;      // Physically mapped bytes in this pool's exported IPC SuperSlab
+  size_t ipc_exported_header_payload;  // Live stateful header bytes (e.g. ncclSendMem/ncclRecvMem) inside IPC slab
+  size_t ipc_imported_slab_bytes;      // Physically mapped bytes across peer-imported IPC SuperSlabs
+  int num_ipc_exported_chunks;         // Physical VMM handles backing local IPC slab (1 when Opt 2 ON)
+  int num_ipc_imported_slabs;          // Distinct peer IPC slabs imported into this pool
 } vcommPoolStats_t;
+
+// Magic marker in upper 16 bits of 64-bit cold-init IPC tag ('VC' = 0x5643)
+#define VCOMM_IPC_TAG_MAGIC 0x5643ULL
+
+// Wire-safe POD descriptors for O(1) intra-node IPC SuperSlab handle exchange on Resume
+typedef struct vcommIpcExportChunk {
+  uint64_t offset_bytes;         // Byte offset inside owner_slab_base (0 when coalesced into 1 SuperSlab)
+  uint64_t size_bytes;           // Physical chunk size in bytes
+  uint64_t raw_handle;           // Owner CUmemGenericAllocationHandle (for POSIX_FD UDS GetFd or same-PID)
+  uint8_t  fabric_data[64];      // Exported CUmemFabricHandle when handle_type == CU_MEM_HANDLE_TYPE_FABRIC
+} vcommIpcExportChunk_t;
+
+typedef struct vcommIpcExportHeader {
+  uint64_t owner_slab_base;      // 4-GiB-aligned owner IPC VA base (0 if pool has no exported IPC memory)
+  uint64_t total_mapped_bytes;   // Total mapped bytes in owner IPC slab
+  int32_t  handle_type;          // CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR or CU_MEM_HANDLE_TYPE_FABRIC
+  int32_t  num_chunks;           // Number of physical chunks (1 when SuperSlab Opt 2 is enabled)
+} vcommIpcExportHeader_t;
+
+typedef struct vcommPeerIpcImportReq {
+  int32_t  peer_rank;            // Owning peer rank in communicator
+  int32_t  reserved;
+  uint64_t owner_slab_base;      // Expected 4-GiB-aligned owner IPC VA base
+  CUdeviceptr peer_va_base;      // Reserved mirror VA base on local GPU
+} vcommPeerIpcImportReq_t;
 
 // Opaque pool handle
 typedef struct vcommPool* vcommPool_t;
@@ -153,6 +185,41 @@ vcommResult_t vcommPoolTryFree(void* ptr);
 
 // Mark an allocation as exported to intra-node peers (excluded from single-handle SuperSlab coalescing)
 vcommResult_t vcommPoolMarkIpcExported(vcommPool_t pool, void* ptr);
+
+// Intra-node IPC SuperSlab sub-allocation with header-only stateful preservation (NVLink P2P / PXN):
+// - Packs shareable buffers into a 4-GiB-aligned owner IPC VA slab (4-KiB sub-alignment when Opt 1 ON).
+// - Preserves ONLY `stateful_prefix_bytes` (e.g. ncclSendMem/ncclRecvMem header) across suspend/resume
+//   when Opt 1 is enabled, zero-scrubbing trailing transport scratch on GPU.
+// - Coalesces all mapped IPC chunks into O(1) physical SuperSlab handle(s) on resume when Opt 2 is enabled.
+vcommResult_t vcommPoolAllocIpc(vcommPool_t pool, size_t total_bytes, size_t stateful_prefix_bytes,
+                                int handle_type, void** out_ptr,
+                                CUmemGenericAllocationHandle* out_chunk_handle,
+                                void* out_fabric_handle_64b, uint64_t* out_ipc_tag);
+
+// Intra-process (same-PID, multi-GPU) lookup of an ownerPtr inside any VCommPool's exported IPC slab
+vcommResult_t vcommPoolLookupSamePidIpcChunk(const void* owner_ptr, uint64_t* out_owner_slab_base,
+                                             size_t* out_sub_offset, size_t* out_chunk_offset,
+                                             size_t* out_chunk_bytes,
+                                             CUmemGenericAllocationHandle* out_retained_handle);
+
+// Peer-side IPC mirror reservation, O(1) cold-init chunk deduplication, and chunk binding (`offset = 0`)
+vcommResult_t vcommPoolPreparePeerIpcImport(vcommPool_t pool, int peer_rank, const void* owner_ptr,
+                                            uint64_t ipc_tag, void** out_dev_ptr, int* out_need_import,
+                                            uint64_t* out_owner_slab_base, size_t* out_sub_offset,
+                                            size_t* out_chunk_offset, size_t* out_chunk_bytes);
+
+vcommResult_t vcommPoolBindPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                        size_t sub_offset, size_t chunk_offset, size_t chunk_bytes,
+                                        CUmemGenericAllocationHandle imported_handle, void** out_dev_ptr);
+
+// Post-resume IPC SuperSlab descriptor query & peer mirror remapping
+vcommResult_t vcommPoolGetIpcExportHeader(vcommPool_t pool, vcommIpcExportHeader_t* out_hdr);
+vcommResult_t vcommPoolGetIpcExportChunks(vcommPool_t pool, vcommIpcExportChunk_t* out_chunks, int max_chunks);
+vcommResult_t vcommPoolGetPeerIpcImportCount(vcommPool_t pool, int* out_count);
+vcommResult_t vcommPoolGetPeerIpcImportReqs(vcommPool_t pool, vcommPeerIpcImportReq_t* out_reqs, int max_reqs);
+vcommResult_t vcommPoolRemapPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                         size_t chunk_offset, size_t chunk_bytes,
+                                         CUmemGenericAllocationHandle imported_handle);
 
 // Register / deregister RDMA MR on a pool-managed buffer (explicit pool)
 vcommResult_t vcommPoolRegMr(vcommPool_t pool, struct ibv_pd* pd, void* ptr, size_t size,

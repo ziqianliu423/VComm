@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 #include <infiniband/mlx5dv.h>
 #include <infiniband/verbs.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -271,6 +272,130 @@ static void runStatefulPoolSelfTests(cudaStream_t stream) {
     CHECK_VCOMM(vcommPoolDestroy(pA));
     CHECK_VCOMM(vcommPoolDestroy(pB));
     printf("  [PASS] Test 3 (Pool-Level Skip + Lifecycle Isolation + Churn): Pool B 0B PCIe & untouched while Pool A sleeps; 200x churn <= 2MiB\n");
+  }
+
+  // Test 4: Intra-Node IPC SuperSlab (32x 4KB ncclSendMem + 16x 5MB ncclRecvMem -> 80 MiB across 2 init chunks,
+  //         O(1) cold-init chunk deduplication, 4KB header-only backup [< 256 KB host RAM vs 80 MB!],
+  //         100% HBM reclamation in sleep, coalesced into 1 single 82 MiB SuperSlab + 1 POSIX_FD re-import!)
+  {
+    vcommPoolConfig_t cfgOwner, cfgPeer;
+    vcommPoolDefaultConfig(&cfgOwner, 0);
+    vcommPoolDefaultConfig(&cfgPeer, 0);
+    vcommPool_t pOwner = nullptr, pPeer = nullptr;
+    CHECK_VCOMM(vcommPoolCreate(&cfgOwner, &pOwner));
+    CHECK_VCOMM(vcommPoolCreate(&cfgPeer, &pPeer));
+
+    std::vector<void*> ownerSend(32), peerSend(32), ownerRecv(16), peerRecv(16);
+    int coldFdImports = 0;
+
+    auto importOne = [&](void* optr, CUmemGenericAllocationHandle h, uint64_t tag) -> void* {
+      void* dptr = nullptr;
+      int need = 0;
+      uint64_t oslab = 0;
+      size_t sub_off = 0, ch_off = 0, ch_sz = 0;
+      CHECK_VCOMM(vcommPoolPreparePeerIpcImport(pPeer, 0, optr, tag, &dptr, &need, &oslab, &sub_off, &ch_off, &ch_sz));
+      if (need) {
+        int fd = -1;
+        if (cuMemExportToShareableHandle(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) != CUDA_SUCCESS || fd < 0) {
+          fprintf(stderr, "FAIL Test 4: cuMemExportToShareableHandle failed\n");
+          exit(1);
+        }
+        CUmemGenericAllocationHandle imp = 0;
+        if (cuMemImportFromShareableHandle(&imp, (void*)(uintptr_t)fd, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) != CUDA_SUCCESS) {
+          fprintf(stderr, "FAIL Test 4: cuMemImportFromShareableHandle failed\n");
+          exit(1);
+        }
+        close(fd);
+        CHECK_VCOMM(vcommPoolBindPeerIpcChunk(pPeer, 0, oslab, sub_off, ch_off, ch_sz, imp, &dptr));
+        coldFdImports++;
+      }
+      return dptr;
+    };
+
+    for (int i = 0; i < 32; i++) {
+      CUmemGenericAllocationHandle h = 0;
+      uint64_t tag = 0;
+      CHECK_VCOMM(vcommPoolAllocIpc(pOwner, 256, 256, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                    &ownerSend[i], &h, nullptr, &tag));
+      peerSend[i] = importOne(ownerSend[i], h, tag);
+      uint64_t headVal = 0x10000ULL + (uint64_t)i;
+      CHECK_CUDA(cudaMemcpy(ownerSend[i], &headVal, sizeof(headVal), cudaMemcpyHostToDevice));
+    }
+    for (int i = 0; i < 16; i++) {
+      CUmemGenericAllocationHandle h = 0;
+      uint64_t tag = 0;
+      size_t rsz = 4096 + (5ULL << 20); // 4KB ncclRecvMem header + 5MB scratch
+      CHECK_VCOMM(vcommPoolAllocIpc(pOwner, rsz, 4096, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                    &ownerRecv[i], &h, nullptr, &tag));
+      peerRecv[i] = importOne(ownerRecv[i], h, tag);
+      uint64_t tailVal = 0x90000ULL + (uint64_t)i;
+      uint64_t dirtyScratch = 0xBADCAFE0ULL + (uint64_t)i;
+      CHECK_CUDA(cudaMemcpy(ownerRecv[i], &tailVal, sizeof(tailVal), cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaMemcpy((char*)ownerRecv[i] + 65536, &dirtyScratch, sizeof(dirtyScratch), cudaMemcpyHostToDevice));
+    }
+
+    if (coldFdImports != 2) {
+      fprintf(stderr, "FAIL Test 4: expected 48 P2P buffers deduplicated into 2 cold FD imports, got %d\n", coldFdImports);
+      exit(1);
+    }
+
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t h_act = usedHbmBytes();
+    vcommPool_t both[2] = {pPeer, pOwner};
+    CHECK_VCOMM(vcommPoolSuspendBatch(both, 2));
+    size_t h_slp = usedHbmBytes();
+    vcommPoolStats_t stO = {}, stP = {};
+    CHECK_VCOMM(vcommPoolGetStats(pOwner, &stO));
+    CHECK_VCOMM(vcommPoolGetStats(pPeer, &stP));
+    if (stO.ipc_exported_slab_bytes != 0 || stP.ipc_imported_slab_bytes != 0 || (h_act - h_slp) < (80ULL << 20) ||
+        stO.host_arena_bytes > (256 * 1024)) {
+      fprintf(stderr, "FAIL Test 4 sleep: exp=%zu imp=%zu reclaimed=%.1fMB hostArena=%zuKB\n",
+              stO.ipc_exported_slab_bytes, stP.ipc_imported_slab_bytes,
+              (double)(h_act - h_slp) / 1048576.0, stO.host_arena_bytes / 1024);
+      exit(1);
+    }
+
+    // Resume: MUST coalesce 2 chunks -> 1 single IPC SuperSlab handle (1 POSIX_FD re-import for all 48 buffers!)
+    CHECK_VCOMM(vcommPoolResumeBatch(both, 2));
+    vcommIpcExportHeader_t ehdr = {};
+    CHECK_VCOMM(vcommPoolGetIpcExportHeader(pOwner, &ehdr));
+    if (ehdr.num_chunks != 1) {
+      fprintf(stderr, "FAIL Test 4 resume: expected 1 coalesced IPC SuperSlab chunk, got %d\n", ehdr.num_chunks);
+      exit(1);
+    }
+    vcommIpcExportChunk_t echunk = {};
+    CHECK_VCOMM(vcommPoolGetIpcExportChunks(pOwner, &echunk, 1));
+    int rfd = -1;
+    cuMemExportToShareableHandle(&rfd, (CUmemGenericAllocationHandle)echunk.raw_handle,
+                                 CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    CUmemGenericAllocationHandle rimp = 0;
+    cuMemImportFromShareableHandle(&rimp, (void*)(uintptr_t)rfd, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+    close(rfd);
+    CHECK_VCOMM(vcommPoolRemapPeerIpcChunk(pPeer, 0, ehdr.owner_slab_base, echunk.offset_bytes, echunk.size_bytes, rimp));
+
+    // Verify all 48 peer pointers preserve headers & zero-scrubbed scratch!
+    for (int i = 0; i < 32; i++) {
+      uint64_t v = 0;
+      CHECK_CUDA(cudaMemcpy(&v, peerSend[i], sizeof(v), cudaMemcpyDeviceToHost));
+      if (v != 0x10000ULL + (uint64_t)i) {
+        fprintf(stderr, "FAIL Test 4 send header mismatch at %d: %llx\n", i, (unsigned long long)v);
+        exit(1);
+      }
+    }
+    for (int i = 0; i < 16; i++) {
+      uint64_t v = 0, scr = 1;
+      CHECK_CUDA(cudaMemcpy(&v, peerRecv[i], sizeof(v), cudaMemcpyDeviceToHost));
+      CHECK_CUDA(cudaMemcpy(&scr, (char*)peerRecv[i] + 65536, sizeof(scr), cudaMemcpyDeviceToHost));
+      if (v != 0x90000ULL + (uint64_t)i || scr != 0ULL) {
+        fprintf(stderr, "FAIL Test 4 recv mismatch at %d: tail=%llx scratch=%llx\n",
+                i, (unsigned long long)v, (unsigned long long)scr);
+        exit(1);
+      }
+    }
+    CHECK_VCOMM(vcommPoolDestroy(pPeer));
+    CHECK_VCOMM(vcommPoolDestroy(pOwner));
+    printf("  [PASS] Test 4 (IPC SuperSlab + Header-Only P2P): 48 P2P bufs (~80MB) -> %zu KB host backup, 100%% sleep reclaim, 1 FD resume\n",
+           stO.host_arena_bytes / 1024);
   }
 
   CHECK_CUDA(cudaStreamSynchronize(stream));

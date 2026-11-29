@@ -23,7 +23,7 @@ static ncclResult_t ncclGenkInitRingTopology(struct ncclComm* comm) {
     genkRing.index = ring.index;
     genkRing.userRanks = comm->channels[c].devRingUserRanks;
   }
-  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.rings, nChannels, comm->memManager));
+  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.rings, nChannels, comm->memManager, ncclMemOffload));
   ncclCommPushCudaFree(comm, comm->symkState.genkComm.rings);
   NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.rings, rings, nChannels));
   return ncclSuccess;
@@ -74,7 +74,7 @@ static ncclResult_t ncclGenkInitTreeTopology(struct ncclComm* comm) {
       }
     }
   }
-  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.trees, nChannels, comm->memManager));
+  NCCLCHECK(ncclCudaCalloc(&comm->symkState.genkComm.trees, nChannels, comm->memManager, ncclMemOffload));
   ncclCommPushCudaFree(comm, comm->symkState.genkComm.trees);
   NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.trees, trees, nChannels));
   return ncclSuccess;

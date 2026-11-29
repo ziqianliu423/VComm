@@ -50,6 +50,10 @@ static constexpr size_t VCOMM_DEFAULT_VA_SLAB_CAP = 2ULL << 30;   // 2 GiB conti
 static constexpr size_t VCOMM_DEFAULT_STATEFUL_VA_CAP = 512ULL << 20; // 512 MiB contiguous STATEFUL VA reservation (0 HBM unmapped)
 static constexpr size_t VCOMM_DEFAULT_MAX_SUPERSLAB = 2ULL << 30;
 static constexpr size_t VCOMM_HOST_BUF_ALIGN = 65536;
+static constexpr size_t VCOMM_IPC_SLAB_CAP = 4ULL << 30;          // 4 GiB aligned VA slab per pool for IPC exports/imports (0 HBM unmapped)
+static constexpr size_t VCOMM_IPC_SUB_ALIGN = 4096;               // 4 KiB page sub-alignment inside IPC SuperSlab (compacts 256B ncclSendMem)
+static constexpr size_t VCOMM_IPC_INIT_CHUNK = 64ULL << 20;       // 64 MiB shared VMM chunk during cold init when Opt 2 ON
+static constexpr int VCOMM_CU_HANDLE_FABRIC = 0x8;                // CU_MEM_HANDLE_TYPE_FABRIC
 
 // =========================================================================
 // Lightweight Per-Device Non-Blocking Stream (for async SCRATCH zero-scrub
@@ -414,6 +418,39 @@ struct StatefulAllocMeta {
   size_t payload_bytes = 0;
 };
 
+struct IpcBackingChunk {
+  CUdeviceptr va_base = 0;
+  size_t offset_bytes = 0;
+  size_t bytes = 0;
+  CUmemGenericAllocationHandle handle = 0;
+  uint8_t fabric_data[64] = {};
+};
+
+struct IpcSubAlloc {
+  size_t slab_offset = 0;
+  size_t aligned_bytes = 0;
+  size_t total_bytes = 0;
+  size_t stateful_prefix_bytes = 0; // <= 4 KiB header (ncclSendMem / ncclRecvMem) or 0 for PXN scratch
+  size_t host_buf_offset = 0;
+  size_t backup_bytes = 0;
+  bool active = true;
+};
+
+struct MappedPeerChunk {
+  size_t offset_bytes = 0;
+  size_t size_bytes = 0;
+  CUmemGenericAllocationHandle imp_handle = 0;
+};
+
+struct PeerIpcSlab {
+  int peer_rank = -1;
+  uint64_t owner_slab_base = 0;
+  CUdeviceptr peer_va_base = 0;
+  size_t peer_va_cap = 0;
+  int active_sub_refs = 0;
+  std::vector<MappedPeerChunk> chunks;
+};
+
 } // namespace
 
 struct vcommPool {
@@ -448,6 +485,19 @@ struct vcommPool {
   size_t stateful_host_cap = 0;
   size_t stateful_backup_bytes = 0;
   bool stateful_offloaded = false;
+
+  // Intra-Node IPC SuperSlab (Owner exported P2P / PXN slab + Header-Only stateful backup + Peer mirror slabs)
+  CUdeviceptr ipc_va_base = 0;
+  size_t ipc_va_cap = 0;
+  size_t ipc_mapped_bytes = 0;
+  size_t ipc_high_water = 0;
+  int ipc_handle_type = 0;
+  std::vector<IpcBackingChunk> ipc_chunks;
+  std::vector<IpcSubAlloc> ipc_allocs;
+  void* ipc_host_buf = nullptr;
+  size_t ipc_host_cap = 0;
+  size_t ipc_backup_bytes = 0;
+  std::vector<PeerIpcSlab> peer_ipc_slabs;
 
   // Registered RDMA MRs & SuperSlab Umbrella leaf MRs
   std::vector<std::unique_ptr<RegisteredMrSlot>> mr_slots;
@@ -489,6 +539,16 @@ static vcommPool* findPoolContainingPtr(const void* ptr, size_t size) {
       uintptr_t stb = (uintptr_t)p->stateful_va_base;
       if (a >= stb && e <= stb + p->stateful_va_cap) return p;
     }
+    if (p->ipc_va_base != 0) {
+      uintptr_t ib = (uintptr_t)p->ipc_va_base;
+      if (a >= ib && e <= ib + p->ipc_va_cap) return p;
+    }
+    for (const auto& ps : p->peer_ipc_slabs) {
+      if (ps.peer_va_base != 0) {
+        uintptr_t pb = (uintptr_t)ps.peer_va_base;
+        if (a >= pb && e <= pb + ps.peer_va_cap) return p;
+      }
+    }
     for (const auto& ent : p->allocs) {
       uintptr_t eb = (uintptr_t)ent->ptr;
       if (a >= eb && e <= eb + ent->aligned_size) return p;
@@ -513,6 +573,14 @@ static bool querySuperSlabLocked(vcommPool* p, const void* ptr, size_t size, CUd
     if (a >= sb && e <= sb + s.bytes) {
       *out_base = s.va_base;
       *out_bytes = s.bytes;
+      return true;
+    }
+  }
+  for (const auto& ic : p->ipc_chunks) {
+    uintptr_t sb = (uintptr_t)ic.va_base;
+    if (a >= sb && e <= sb + ic.bytes) {
+      *out_base = ic.va_base;
+      *out_bytes = ic.bytes;
       return true;
     }
   }
@@ -664,6 +732,127 @@ static bool freeFromStatefulPoolLocked(vcommPool* p, void* ptr) {
   return true;
 }
 
+static vcommResult_t ensureIpcHostBufLocked(vcommPool* p, size_t needed) {
+  if (needed == 0) return VCOMM_SUCCESS;
+  if (p->ipc_host_buf != nullptr && p->ipc_host_cap >= needed) return VCOMM_SUCCESS;
+  size_t cap = alignUp(needed, VCOMM_HOST_BUF_ALIGN);
+  void* new_buf = nullptr;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  cudaThreadExchangeStreamCaptureMode(&mode);
+  cudaError_t ce = cudaHostAlloc(&new_buf, cap, cudaHostAllocDefault);
+  cudaThreadExchangeStreamCaptureMode(&mode);
+  if (ce != cudaSuccess || !new_buf) return VCOMM_ERR_NOMEM;
+  if (p->ipc_host_buf) cudaFreeHost(p->ipc_host_buf);
+  p->ipc_host_buf = new_buf;
+  p->ipc_host_cap = cap;
+  return VCOMM_SUCCESS;
+}
+
+static vcommResult_t createIpcPhysicalChunkLocked(vcommPool* p, size_t off_bytes, size_t chunk_bytes,
+                                                  IpcBackingChunk* out_chunk) {
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = p->cu_dev;
+  prop.requestedHandleTypes = (CUmemAllocationHandleType)p->ipc_handle_type;
+  if (p->gdr_vmm_supported) prop.allocFlags.gpuDirectRDMACapable = 1;
+
+  size_t gran = p->granularity;
+  if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
+    gran = p->granularity;
+  }
+  chunk_bytes = alignUp(chunk_bytes, gran);
+
+  CUmemGenericAllocationHandle h = 0;
+  CUresult cr = cuMemCreate(&h, chunk_bytes, &prop, 0);
+  if (cr != CUDA_SUCCESS && prop.allocFlags.gpuDirectRDMACapable) {
+    prop.allocFlags.gpuDirectRDMACapable = 0;
+    cr = cuMemCreate(&h, chunk_bytes, &prop, 0);
+  }
+  if (cr != CUDA_SUCCESS) return VCOMM_ERR_CUDA;
+
+  CUmemAccessDesc acc = {};
+  acc.location = prop.location;
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  CUdeviceptr va = p->ipc_va_base + off_bytes;
+  if (cuMemMap(va, chunk_bytes, 0, h, 0) != CUDA_SUCCESS ||
+      cuMemSetAccess(va, chunk_bytes, &acc, 1) != CUDA_SUCCESS) {
+    cuMemUnmap(va, chunk_bytes);
+    cuMemRelease(h);
+    return VCOMM_ERR_CUDA;
+  }
+
+  IpcBackingChunk c = {};
+  c.va_base = va;
+  c.offset_bytes = off_bytes;
+  c.bytes = chunk_bytes;
+  c.handle = h;
+  if (p->ipc_handle_type == VCOMM_CU_HANDLE_FABRIC) {
+    if (cuMemExportToShareableHandle(c.fabric_data, h, (CUmemAllocationHandleType)p->ipc_handle_type, 0) !=
+        CUDA_SUCCESS) {
+      cuMemUnmap(va, chunk_bytes);
+      cuMemRelease(h);
+      return VCOMM_ERR_CUDA;
+    }
+  }
+  *out_chunk = c;
+  return VCOMM_SUCCESS;
+}
+
+static bool freeFromIpcOwnerLocked(vcommPool* p, void* ptr) {
+  if (p->ipc_va_base == 0) return false;
+  uintptr_t a = (uintptr_t)ptr;
+  uintptr_t b = (uintptr_t)p->ipc_va_base;
+  if (a < b || a >= b + p->ipc_va_cap) return false;
+  size_t off = (size_t)(a - b);
+  bool matched = false;
+  size_t new_hw = 0;
+  for (auto& sub : p->ipc_allocs) {
+    if (sub.active && sub.slab_offset == off) {
+      sub.active = false;
+      matched = true;
+    }
+    if (sub.active && sub.slab_offset + sub.aligned_bytes > new_hw) {
+      new_hw = sub.slab_offset + sub.aligned_bytes;
+    }
+  }
+  if (!matched) return true; // Still owned by IPC slab VA range
+  p->ipc_high_water = new_hw;
+  if (new_hw == 0) {
+    p->ipc_allocs.clear();
+    if (!p->is_suspended) {
+      for (auto& ic : p->ipc_chunks) {
+        if (ic.bytes > 0) cuMemUnmap(ic.va_base, ic.bytes);
+        if (ic.handle != 0) cuMemRelease(ic.handle);
+      }
+      p->ipc_chunks.clear();
+    }
+    p->ipc_mapped_bytes = 0;
+  }
+  return true;
+}
+
+static bool freeFromPeerIpcLocked(vcommPool* p, void* ptr) {
+  uintptr_t a = (uintptr_t)ptr;
+  for (auto it = p->peer_ipc_slabs.begin(); it != p->peer_ipc_slabs.end(); ++it) {
+    if (it->peer_va_base == 0) continue;
+    uintptr_t pb = (uintptr_t)it->peer_va_base;
+    if (a >= pb && a < pb + it->peer_va_cap) {
+      if (--it->active_sub_refs <= 0) {
+        for (auto& mc : it->chunks) {
+          if (mc.size_bytes > 0) cuMemUnmap(it->peer_va_base + mc.offset_bytes, mc.size_bytes);
+          if (mc.imp_handle != 0) cuMemRelease(mc.imp_handle);
+        }
+        it->chunks.clear();
+        cuMemAddressFree(it->peer_va_base, it->peer_va_cap);
+        p->peer_ipc_slabs.erase(it);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 static struct ibv_mr* getOrRegUmbrellaLeafLocked(vcommPool* p, struct ibv_pd* pd, CUdeviceptr slab_base,
                                                  size_t slab_bytes, int access_flags) {
   int full_flags = access_flags | IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
@@ -747,6 +936,22 @@ static void unmapSinglePoolVmm(vcommPool* p) {
   cudaSetDevice(p->cfg.cuda_dev);
   std::lock_guard<std::mutex> lk(p->mtx);
 
+  // Unmap peer-imported mirror IPC slabs first (drops local mappings & imported handle refs)
+  for (auto& ps : p->peer_ipc_slabs) {
+    for (auto& mc : ps.chunks) {
+      if (mc.size_bytes > 0) cuMemUnmap(ps.peer_va_base + mc.offset_bytes, mc.size_bytes);
+      if (mc.imp_handle != 0) cuMemRelease(mc.imp_handle);
+    }
+    ps.chunks.clear();
+  }
+
+  // Tear down local exported IPC SuperSlab chunks
+  for (auto& ic : p->ipc_chunks) {
+    if (ic.bytes > 0) cuMemUnmap(ic.va_base, ic.bytes);
+    if (ic.handle != 0) cuMemRelease(ic.handle);
+  }
+  p->ipc_chunks.clear();
+
   // Fast O(1) SuperSlab teardown (SCRATCH)
   for (auto& s : p->superslabs) {
     if (s.bytes > 0) cuMemUnmap(s.va_base, s.bytes);
@@ -814,6 +1019,24 @@ static vcommResult_t mapSinglePoolVmm(vcommPool* p) {
       }
     }
     p->stateful_mapped_bytes = target;
+  }
+
+  // Exported IPC SuperSlab remap: coalesces ALL local P2P/PXN chunks into O(1) physical
+  // SuperSlab handle(s) when Opt 2 is ON (eliminating hundreds of VMM & UDS FD ioctls!)
+  if (p->ipc_high_water > 0 && p->ipc_va_base != 0) {
+    p->ipc_chunks.clear();
+    size_t target = alignUp(p->ipc_high_water, p->granularity);
+    size_t step = p->cfg.enable_opt_superslab_vmm ? p->cfg.max_superslab_bytes : p->granularity;
+    size_t cur = 0;
+    while (cur < target) {
+      size_t want = std::min(step, target - cur);
+      IpcBackingChunk ic = {};
+      vcommResult_t rc = createIpcPhysicalChunkLocked(p, cur, want, &ic);
+      if (rc != VCOMM_SUCCESS) return rc;
+      p->ipc_chunks.push_back(ic);
+      cur += ic.bytes;
+    }
+    p->ipc_mapped_bytes = cur;
   }
 
   // Opt 2: Coalesce contiguous VA slab runs into O(1) physical SuperSlabs
@@ -1039,6 +1262,34 @@ vcommResult_t vcommPoolDestroy(vcommPool_t pool) {
       pool->stateful_va_base = 0;
     }
 
+    for (auto& ps : pool->peer_ipc_slabs) {
+      for (auto& mc : ps.chunks) {
+        if (mc.size_bytes > 0) cuMemUnmap(ps.peer_va_base + mc.offset_bytes, mc.size_bytes);
+        if (mc.imp_handle != 0) cuMemRelease(mc.imp_handle);
+      }
+      ps.chunks.clear();
+      if (ps.peer_va_base != 0) cuMemAddressFree(ps.peer_va_base, ps.peer_va_cap);
+    }
+    pool->peer_ipc_slabs.clear();
+
+    for (auto& ic : pool->ipc_chunks) {
+      if (ic.bytes > 0) cuMemUnmap(ic.va_base, ic.bytes);
+      if (ic.handle != 0) cuMemRelease(ic.handle);
+    }
+    pool->ipc_chunks.clear();
+    pool->ipc_allocs.clear();
+    pool->ipc_mapped_bytes = 0;
+    pool->ipc_high_water = 0;
+    if (pool->ipc_host_buf) {
+      cudaFreeHost(pool->ipc_host_buf);
+      pool->ipc_host_buf = nullptr;
+      pool->ipc_host_cap = 0;
+    }
+    if (pool->ipc_va_base != 0) {
+      cuMemAddressFree(pool->ipc_va_base, pool->ipc_va_cap);
+      pool->ipc_va_base = 0;
+    }
+
     if (pool->va_slab_base != 0) {
       cuMemAddressFree(pool->va_slab_base, pool->va_slab_cap);
       pool->va_slab_base = 0;
@@ -1139,6 +1390,8 @@ vcommResult_t vcommPoolFree(vcommPool_t pool, void* ptr) {
   if (!pool || !ptr) return VCOMM_ERR_INVALID;
   std::lock_guard<std::mutex> lk(pool->mtx);
   if (freeFromStatefulPoolLocked(pool, ptr)) return VCOMM_SUCCESS;
+  if (freeFromIpcOwnerLocked(pool, ptr)) return VCOMM_SUCCESS;
+  if (freeFromPeerIpcLocked(pool, ptr)) return VCOMM_SUCCESS;
   for (auto it = pool->allocs.begin(); it != pool->allocs.end(); ++it) {
     if ((*it)->ptr == ptr) {
       AllocEntry* ent = it->get();
@@ -1171,9 +1424,282 @@ vcommResult_t vcommPoolTryFree(void* ptr) {
 vcommResult_t vcommPoolMarkIpcExported(vcommPool_t pool, void* ptr) {
   if (!pool || !ptr) return VCOMM_ERR_INVALID;
   std::lock_guard<std::mutex> lk(pool->mtx);
+  if (pool->ipc_va_base != 0 && (uintptr_t)ptr >= (uintptr_t)pool->ipc_va_base &&
+      (uintptr_t)ptr < (uintptr_t)pool->ipc_va_base + pool->ipc_va_cap) {
+    return VCOMM_SUCCESS;
+  }
   for (auto& ent : pool->allocs) {
     if (ent->ptr == ptr) {
       ent->ipc_exported = true;
+      return VCOMM_SUCCESS;
+    }
+  }
+  return VCOMM_NOT_MANAGED;
+}
+
+vcommResult_t vcommPoolAllocIpc(vcommPool_t pool, size_t total_bytes, size_t stateful_prefix_bytes,
+                                int handle_type, void** out_ptr,
+                                CUmemGenericAllocationHandle* out_chunk_handle,
+                                void* out_fabric_handle_64b, uint64_t* out_ipc_tag) {
+  if (!pool || total_bytes == 0 || !out_ptr) return VCOMM_ERR_INVALID;
+  if (cudaSetDevice(pool->cfg.cuda_dev) != cudaSuccess) return VCOMM_ERR_CUDA;
+
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  if (pool->is_suspended) return VCOMM_ERR_STATE;
+
+  if (pool->ipc_va_base == 0) {
+    CUdeviceptr base = 0;
+    if (cuMemAddressReserve(&base, VCOMM_IPC_SLAB_CAP, VCOMM_IPC_SLAB_CAP, 0, 0) != CUDA_SUCCESS || base == 0) {
+      return VCOMM_ERR_CUDA;
+    }
+    pool->ipc_va_base = base;
+    pool->ipc_va_cap = VCOMM_IPC_SLAB_CAP;
+    pool->ipc_handle_type = handle_type;
+  } else if (pool->ipc_handle_type != handle_type) {
+    return VCOMM_ERR_INVALID;
+  }
+
+  const bool use_compact = (pool->cfg.enable_opt_ctrl_compaction != 0);
+  const bool use_superslab = (pool->cfg.enable_opt_superslab_vmm != 0);
+  size_t sub_align = use_compact ? VCOMM_IPC_SUB_ALIGN : pool->granularity;
+  size_t aligned_req = alignUp(total_bytes, sub_align);
+  if (stateful_prefix_bytes > total_bytes) stateful_prefix_bytes = total_bytes;
+
+  size_t alloc_off = alignUp(pool->ipc_high_water, sub_align);
+  IpcBackingChunk chosen = {};
+  bool found_chunk = false;
+
+  // Reuse current tail chunk if this sub-allocation fits wholly inside it (zero extra cuMemCreate!)
+  if (use_superslab && !pool->ipc_chunks.empty()) {
+    const IpcBackingChunk& tail = pool->ipc_chunks.back();
+    if (alloc_off >= tail.offset_bytes && alloc_off + aligned_req <= tail.offset_bytes + tail.bytes) {
+      chosen = tail;
+      found_chunk = true;
+    }
+  }
+
+  if (!found_chunk) {
+    alloc_off = pool->ipc_mapped_bytes;
+    size_t min_chunk = alignUp(aligned_req, pool->granularity);
+    size_t want_chunk = use_superslab ? std::max<size_t>(VCOMM_IPC_INIT_CHUNK, min_chunk) : min_chunk;
+    if (alloc_off + want_chunk > pool->ipc_va_cap) return VCOMM_ERR_NOMEM;
+    vcommResult_t rc = createIpcPhysicalChunkLocked(pool, alloc_off, want_chunk, &chosen);
+    if (rc != VCOMM_SUCCESS) return rc;
+    pool->ipc_chunks.push_back(chosen);
+    pool->ipc_mapped_bytes = alloc_off + chosen.bytes;
+  }
+
+  pool->ipc_high_water = alloc_off + aligned_req;
+  IpcSubAlloc sub = {};
+  sub.slab_offset = alloc_off;
+  sub.aligned_bytes = aligned_req;
+  sub.total_bytes = total_bytes;
+  sub.stateful_prefix_bytes = stateful_prefix_bytes;
+  sub.active = true;
+  pool->ipc_allocs.push_back(sub);
+
+  *out_ptr = (void*)(pool->ipc_va_base + alloc_off);
+  if (out_chunk_handle) *out_chunk_handle = chosen.handle;
+  if (out_fabric_handle_64b && handle_type == VCOMM_CU_HANDLE_FABRIC) {
+    memcpy(out_fabric_handle_64b, chosen.fabric_data, 64);
+  }
+  if (out_ipc_tag) {
+    uint64_t off_mb = chosen.offset_bytes >> 20;
+    uint64_t sz_mb = chosen.bytes >> 20;
+    *out_ipc_tag = (VCOMM_IPC_TAG_MAGIC << 48) | ((off_mb & 0xFFFFFFULL) << 24) | (sz_mb & 0xFFFFFFULL);
+  }
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolLookupSamePidIpcChunk(const void* owner_ptr, uint64_t* out_owner_slab_base,
+                                             size_t* out_sub_offset, size_t* out_chunk_offset,
+                                             size_t* out_chunk_bytes,
+                                             CUmemGenericAllocationHandle* out_retained_handle) {
+  if (!owner_ptr) return VCOMM_ERR_INVALID;
+  uintptr_t a = (uintptr_t)owner_ptr;
+  std::lock_guard<std::mutex> lk(g_registry_mtx);
+  for (vcommPool* p : g_all_pools) {
+    std::lock_guard<std::mutex> plk(p->mtx);
+    if (p->ipc_va_base == 0) continue;
+    uintptr_t ib = (uintptr_t)p->ipc_va_base;
+    if (a < ib || a >= ib + p->ipc_va_cap) continue;
+    size_t sub_off = (size_t)(a - ib);
+    for (const auto& ic : p->ipc_chunks) {
+      if (sub_off >= ic.offset_bytes && sub_off < ic.offset_bytes + ic.bytes) {
+        if (out_retained_handle) {
+          CUmemGenericAllocationHandle rh = 0;
+          if (cuMemRetainAllocationHandle(&rh, (void*)ic.va_base) != CUDA_SUCCESS) return VCOMM_ERR_CUDA;
+          *out_retained_handle = rh;
+        }
+        if (out_owner_slab_base) *out_owner_slab_base = (uint64_t)p->ipc_va_base;
+        if (out_sub_offset) *out_sub_offset = sub_off;
+        if (out_chunk_offset) *out_chunk_offset = ic.offset_bytes;
+        if (out_chunk_bytes) *out_chunk_bytes = ic.bytes;
+        return VCOMM_SUCCESS;
+      }
+    }
+  }
+  return VCOMM_NOT_MANAGED;
+}
+
+vcommResult_t vcommPoolPreparePeerIpcImport(vcommPool_t pool, int peer_rank, const void* owner_ptr,
+                                            uint64_t ipc_tag, void** out_dev_ptr, int* out_need_import,
+                                            uint64_t* out_owner_slab_base, size_t* out_sub_offset,
+                                            size_t* out_chunk_offset, size_t* out_chunk_bytes) {
+  if (!pool || !owner_ptr || !out_dev_ptr || !out_need_import) return VCOMM_ERR_INVALID;
+  if ((ipc_tag >> 48) != VCOMM_IPC_TAG_MAGIC) return VCOMM_NOT_MANAGED;
+
+  uint64_t owner_slab_base = (uint64_t)((uintptr_t)owner_ptr & ~(VCOMM_IPC_SLAB_CAP - 1ULL));
+  size_t sub_offset = (size_t)((uintptr_t)owner_ptr - (uintptr_t)owner_slab_base);
+  size_t chunk_offset = (size_t)((ipc_tag >> 24) & 0xFFFFFFULL) << 20;
+  size_t chunk_bytes = (size_t)(ipc_tag & 0xFFFFFFULL) << 20;
+  if (chunk_bytes == 0 || sub_offset < chunk_offset || sub_offset >= chunk_offset + chunk_bytes) {
+    return VCOMM_ERR_INVALID;
+  }
+
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  PeerIpcSlab* ps = nullptr;
+  for (auto& s : pool->peer_ipc_slabs) {
+    if (s.peer_rank == peer_rank && s.owner_slab_base == owner_slab_base) {
+      ps = &s;
+      break;
+    }
+  }
+  if (!ps) {
+    CUdeviceptr pbase = 0;
+    size_t align = std::max<size_t>(pool->granularity, 2ULL << 20);
+    if (cuMemAddressReserve(&pbase, VCOMM_IPC_SLAB_CAP, align, 0, 0) != CUDA_SUCCESS || pbase == 0) {
+      return VCOMM_ERR_CUDA;
+    }
+    PeerIpcSlab ns = {};
+    ns.peer_rank = peer_rank;
+    ns.owner_slab_base = owner_slab_base;
+    ns.peer_va_base = pbase;
+    ns.peer_va_cap = VCOMM_IPC_SLAB_CAP;
+    pool->peer_ipc_slabs.push_back(std::move(ns));
+    ps = &pool->peer_ipc_slabs.back();
+  }
+
+  if (out_owner_slab_base) *out_owner_slab_base = owner_slab_base;
+  if (out_sub_offset) *out_sub_offset = sub_offset;
+  if (out_chunk_offset) *out_chunk_offset = chunk_offset;
+  if (out_chunk_bytes) *out_chunk_bytes = chunk_bytes;
+
+  for (const auto& mc : ps->chunks) {
+    if (sub_offset >= mc.offset_bytes && sub_offset < mc.offset_bytes + mc.size_bytes) {
+      ps->active_sub_refs++;
+      *out_dev_ptr = (void*)(ps->peer_va_base + sub_offset);
+      *out_need_import = 0;
+      return VCOMM_SUCCESS;
+    }
+  }
+
+  *out_dev_ptr = nullptr;
+  *out_need_import = 1;
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolBindPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                        size_t sub_offset, size_t chunk_offset, size_t chunk_bytes,
+                                        CUmemGenericAllocationHandle imported_handle, void** out_dev_ptr) {
+  if (!pool || imported_handle == 0 || chunk_bytes == 0 || !out_dev_ptr) return VCOMM_ERR_INVALID;
+  if (cudaSetDevice(pool->cfg.cuda_dev) != cudaSuccess) return VCOMM_ERR_CUDA;
+
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  PeerIpcSlab* ps = nullptr;
+  for (auto& s : pool->peer_ipc_slabs) {
+    if (s.peer_rank == peer_rank && s.owner_slab_base == owner_slab_base) {
+      ps = &s;
+      break;
+    }
+  }
+  if (!ps || chunk_offset + chunk_bytes > ps->peer_va_cap) return VCOMM_ERR_STATE;
+
+  CUdeviceptr map_va = ps->peer_va_base + chunk_offset;
+  CUmemAccessDesc acc = {};
+  acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  acc.location.id = pool->cu_dev;
+  acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  if (cuMemMap(map_va, chunk_bytes, 0, imported_handle, 0) != CUDA_SUCCESS ||
+      cuMemSetAccess(map_va, chunk_bytes, &acc, 1) != CUDA_SUCCESS) {
+    cuMemUnmap(map_va, chunk_bytes);
+    return VCOMM_ERR_CUDA;
+  }
+
+  ps->chunks.push_back({chunk_offset, chunk_bytes, imported_handle});
+  ps->active_sub_refs++;
+  *out_dev_ptr = (void*)(ps->peer_va_base + sub_offset);
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolGetIpcExportHeader(vcommPool_t pool, vcommIpcExportHeader_t* out_hdr) {
+  if (!pool || !out_hdr) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  memset(out_hdr, 0, sizeof(*out_hdr));
+  if (pool->ipc_va_base != 0 && pool->ipc_mapped_bytes > 0 && !pool->ipc_chunks.empty()) {
+    out_hdr->owner_slab_base = (uint64_t)pool->ipc_va_base;
+    out_hdr->total_mapped_bytes = (uint64_t)pool->ipc_mapped_bytes;
+    out_hdr->handle_type = pool->ipc_handle_type;
+    out_hdr->num_chunks = (int32_t)pool->ipc_chunks.size();
+  }
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolGetIpcExportChunks(vcommPool_t pool, vcommIpcExportChunk_t* out_chunks, int max_chunks) {
+  if (!pool || (max_chunks > 0 && !out_chunks)) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  int n = std::min<int>((int)pool->ipc_chunks.size(), max_chunks);
+  for (int i = 0; i < n; i++) {
+    memset(&out_chunks[i], 0, sizeof(out_chunks[i]));
+    out_chunks[i].offset_bytes = pool->ipc_chunks[i].offset_bytes;
+    out_chunks[i].size_bytes = pool->ipc_chunks[i].bytes;
+    out_chunks[i].raw_handle = (uint64_t)pool->ipc_chunks[i].handle;
+    memcpy(out_chunks[i].fabric_data, pool->ipc_chunks[i].fabric_data, 64);
+  }
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolGetPeerIpcImportCount(vcommPool_t pool, int* out_count) {
+  if (!pool || !out_count) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  *out_count = pool->cfg.enable_offload ? (int)pool->peer_ipc_slabs.size() : 0;
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolGetPeerIpcImportReqs(vcommPool_t pool, vcommPeerIpcImportReq_t* out_reqs, int max_reqs) {
+  if (!pool || (max_reqs > 0 && !out_reqs)) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  int n = std::min<int>((int)pool->peer_ipc_slabs.size(), max_reqs);
+  for (int i = 0; i < n; i++) {
+    out_reqs[i].peer_rank = pool->peer_ipc_slabs[i].peer_rank;
+    out_reqs[i].reserved = 0;
+    out_reqs[i].owner_slab_base = pool->peer_ipc_slabs[i].owner_slab_base;
+    out_reqs[i].peer_va_base = pool->peer_ipc_slabs[i].peer_va_base;
+  }
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolRemapPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                         size_t chunk_offset, size_t chunk_bytes,
+                                         CUmemGenericAllocationHandle imported_handle) {
+  if (!pool || imported_handle == 0 || chunk_bytes == 0) return VCOMM_ERR_INVALID;
+  if (cudaSetDevice(pool->cfg.cuda_dev) != cudaSuccess) return VCOMM_ERR_CUDA;
+
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  for (auto& ps : pool->peer_ipc_slabs) {
+    if (ps.peer_rank == peer_rank && ps.owner_slab_base == owner_slab_base) {
+      if (chunk_offset + chunk_bytes > ps.peer_va_cap) return VCOMM_ERR_INVALID;
+      CUdeviceptr map_va = ps.peer_va_base + chunk_offset;
+      CUmemAccessDesc acc = {};
+      acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      acc.location.id = pool->cu_dev;
+      acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+      if (cuMemMap(map_va, chunk_bytes, 0, imported_handle, 0) != CUDA_SUCCESS ||
+          cuMemSetAccess(map_va, chunk_bytes, &acc, 1) != CUDA_SUCCESS) {
+        cuMemUnmap(map_va, chunk_bytes);
+        return VCOMM_ERR_CUDA;
+      }
+      ps.chunks.push_back({chunk_offset, chunk_bytes, imported_handle});
       return VCOMM_SUCCESS;
     }
   }
@@ -1351,7 +1877,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
   const bool use_overlap = (pools[0]->cfg.enable_opt_umbrella_mr != 0);
 
   // Decide per-pool whether the packed STATEFUL slab should be offloaded or kept resident,
-  // and check if any standalone dynamic STATEFUL entries exist.
+  // compute IPC SuperSlab header-only backup offsets, and check if any backup DMA is needed.
   auto t_pack0 = Clock::now();
   bool has_any_backup = false;
   for (int k = 0; k < n_pools; k++) {
@@ -1361,6 +1887,20 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
     p->stateful_offloaded = shouldOffloadStatefulLocked(p);
     p->stateful_backup_bytes = 0;
     if (p->stateful_offloaded && p->stateful_high_water > 0) has_any_backup = true;
+
+    size_t ipc_off = 0;
+    for (auto& sub : p->ipc_allocs) {
+      if (!sub.active) {
+        sub.backup_bytes = 0;
+        continue;
+      }
+      sub.backup_bytes = use_compact ? std::min(sub.stateful_prefix_bytes, sub.aligned_bytes) : sub.aligned_bytes;
+      sub.host_buf_offset = ipc_off;
+      ipc_off += sub.backup_bytes;
+    }
+    p->ipc_backup_bytes = ipc_off;
+    if (p->ipc_backup_bytes > 0) has_any_backup = true;
+
     for (const auto& ent : p->allocs) {
       if (ent->active && (ent->flags & VCOMM_ALLOC_STATEFUL)) {
         has_any_backup = true;
@@ -1384,7 +1924,43 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
         p->stateful_backup_bytes = p->stateful_high_water;
         *out_sync = true;
       }
-      // 2. Any standalone (e.g. IPC-exportable or overflow) STATEFUL allocations
+      // 2. Exported IPC SuperSlab header-only backup (merges adjacent 4 KiB ncclSendMem headers into 1 DMA!)
+      if (p->ipc_backup_bytes > 0 && p->ipc_va_base != 0) {
+        vcommResult_t rc = ensureIpcHostBufLocked(p, p->ipc_backup_bytes);
+        if (rc != VCOMM_SUCCESS) return rc;
+        size_t i = 0;
+        while (i < p->ipc_allocs.size()) {
+          const auto& s0 = p->ipc_allocs[i];
+          if (!s0.active || s0.backup_bytes == 0) {
+            i++;
+            continue;
+          }
+          size_t gpu_off = s0.slab_offset;
+          size_t host_off = s0.host_buf_offset;
+          size_t copy_len = s0.backup_bytes;
+          size_t j = i + 1;
+          while (j < p->ipc_allocs.size()) {
+            const auto& sj = p->ipc_allocs[j];
+            if (!sj.active || sj.backup_bytes == 0) {
+              j++;
+              continue;
+            }
+            if (sj.slab_offset == gpu_off + copy_len && sj.host_buf_offset == host_off + copy_len) {
+              copy_len += sj.backup_bytes;
+              j++;
+            } else {
+              break;
+            }
+          }
+          if (cudaMemcpyAsync((char*)p->ipc_host_buf + host_off, (const void*)(p->ipc_va_base + gpu_off), copy_len,
+                              cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+            return VCOMM_ERR_CUDA;
+          }
+          *out_sync = true;
+          i = j;
+        }
+      }
+      // 3. Any standalone STATEFUL allocations
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
         size_t copy_bytes = ent->payload_size;
@@ -1439,6 +2015,17 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
     for (int k = 0; k < n_pools; k++) {
       vcommPool* p = pools[k];
       std::lock_guard<std::mutex> lk(p->mtx);
+      if (p->ipc_backup_bytes > 0 && p->ipc_va_base != 0) {
+        vcommResult_t rc = ensureIpcHostBufLocked(p, p->ipc_backup_bytes);
+        if (rc != VCOMM_SUCCESS) return rc;
+        for (const auto& sub : p->ipc_allocs) {
+          if (!sub.active || sub.backup_bytes == 0) continue;
+          if (cudaMemcpy((char*)p->ipc_host_buf + sub.host_buf_offset, (const void*)(p->ipc_va_base + sub.slab_offset),
+                         sub.backup_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return VCOMM_ERR_CUDA;
+          }
+        }
+      }
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
         if (cudaHostAlloc(&ent->cpu_backup, ent->aligned_size, cudaHostAllocDefault) != cudaSuccess) {
@@ -1527,11 +2114,19 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
   for (int k = 0; k < n_pools; k++) {
     vcommPool* p = pools[k];
     std::lock_guard<std::mutex> lk(p->mtx);
-    // 2a. Zero-scrub SuperSlabs & standalone SCRATCH regions FIRST
+    // 2a. Zero-scrub SuperSlabs, IPC SuperSlabs & standalone SCRATCH regions FIRST
     for (const auto& s : p->superslabs) {
       if (s.bytes > 0) {
         if (cudaMemsetAsync((void*)s.va_base, 0, s.bytes, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
         need_sync = true;
+      }
+    }
+    if (use_compact) {
+      for (const auto& ic : p->ipc_chunks) {
+        if (ic.bytes > 0) {
+          if (cudaMemsetAsync((void*)ic.va_base, 0, ic.bytes, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+          need_sync = true;
+        }
       }
     }
     for (const auto& ent : p->allocs) {
@@ -1550,7 +2145,56 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
       need_sync = true;
     }
 
-    // 2c. Restore any standalone (non-packed) STATEFUL buffers
+    // 2c. Restore IPC SuperSlab headers (overlaps with Stage 3 MR rebind!)
+    if (p->ipc_backup_bytes > 0 && p->ipc_host_buf != nullptr && p->ipc_va_base != 0) {
+      if (use_compact) {
+        size_t i = 0;
+        while (i < p->ipc_allocs.size()) {
+          const auto& s0 = p->ipc_allocs[i];
+          if (!s0.active || s0.backup_bytes == 0) {
+            i++;
+            continue;
+          }
+          size_t gpu_off = s0.slab_offset;
+          size_t host_off = s0.host_buf_offset;
+          size_t copy_len = s0.backup_bytes;
+          size_t j = i + 1;
+          while (j < p->ipc_allocs.size()) {
+            const auto& sj = p->ipc_allocs[j];
+            if (!sj.active || sj.backup_bytes == 0) {
+              j++;
+              continue;
+            }
+            if (sj.slab_offset == gpu_off + copy_len && sj.host_buf_offset == host_off + copy_len) {
+              copy_len += sj.backup_bytes;
+              j++;
+            } else {
+              break;
+            }
+          }
+          if (cudaMemcpyAsync((void*)(p->ipc_va_base + gpu_off), (const char*)p->ipc_host_buf + host_off, copy_len,
+                              cudaMemcpyHostToDevice, scrub_stream) != cudaSuccess) {
+            return VCOMM_ERR_CUDA;
+          }
+          need_sync = true;
+          i = j;
+        }
+      } else {
+        if (need_sync) {
+          cudaStreamSynchronize(scrub_stream);
+          need_sync = false;
+        }
+        for (const auto& sub : p->ipc_allocs) {
+          if (!sub.active || sub.backup_bytes == 0) continue;
+          if (cudaMemcpy((void*)(p->ipc_va_base + sub.slab_offset), (const char*)p->ipc_host_buf + sub.host_buf_offset,
+                         sub.backup_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            return VCOMM_ERR_CUDA;
+          }
+        }
+      }
+    }
+
+    // 2d. Restore any standalone (non-packed) STATEFUL buffers
     for (auto& ent : p->allocs) {
       if (!(ent->flags & VCOMM_ALLOC_STATEFUL) || !ent->cpu_backup) continue;
       if (use_compact) {
@@ -1600,6 +2244,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
     std::lock_guard<std::mutex> lk(p->mtx);
     p->stateful_offloaded = false;
     p->stateful_backup_bytes = 0;
+    p->ipc_backup_bytes = 0;
     for (auto& ent : p->allocs) {
       if (ent->cpu_backup) {
         cudaFreeHost(ent->cpu_backup);
@@ -1641,7 +2286,7 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   s.total_scratch_bytes = 0;
   s.total_stateful_bytes = 0;
   s.total_live_payload = 0;
-  s.host_arena_bytes = pool->stateful_host_cap;
+  s.host_arena_bytes = pool->stateful_host_cap + pool->ipc_host_cap;
   for (const auto& ent : pool->allocs) {
     s.total_aligned_bytes += ent->aligned_size;
     s.host_arena_bytes += ent->cpu_backup_bytes;
@@ -1654,6 +2299,27 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   }
   size_t active_stateful_slab = 0;
   for (const auto& sc : pool->stateful_chunks) active_stateful_slab += sc.bytes;
+
+  size_t active_ipc_exp = 0;
+  for (const auto& ic : pool->ipc_chunks) active_ipc_exp += ic.bytes;
+  size_t ipc_hdr_payload = 0;
+  for (const auto& sub : pool->ipc_allocs) {
+    if (sub.active) ipc_hdr_payload += std::min(sub.stateful_prefix_bytes, sub.aligned_bytes);
+  }
+  size_t active_ipc_imp = 0;
+  for (const auto& ps : pool->peer_ipc_slabs) {
+    for (const auto& mc : ps.chunks) active_ipc_imp += mc.size_bytes;
+  }
+
+  s.total_aligned_bytes += pool->ipc_mapped_bytes;
+  s.total_scratch_bytes += (pool->ipc_mapped_bytes > ipc_hdr_payload) ? (pool->ipc_mapped_bytes - ipc_hdr_payload) : 0;
+  s.total_stateful_bytes += ipc_hdr_payload;
+  s.total_live_payload += ipc_hdr_payload;
+  s.ipc_exported_slab_bytes = active_ipc_exp;
+  s.ipc_exported_header_payload = ipc_hdr_payload;
+  s.ipc_imported_slab_bytes = active_ipc_imp;
+  s.num_ipc_exported_chunks = (int)pool->ipc_chunks.size();
+  s.num_ipc_imported_slabs = (int)pool->peer_ipc_slabs.size();
 
   const bool will_offload_stateful = shouldOffloadStatefulLocked(pool);
   s.total_stateful_bytes += pool->stateful_mapped_bytes;
@@ -1668,7 +2334,7 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   s.num_ctrl_compacted_allocs = (int)pool->stateful_allocs.size();
 
   s.num_allocs = (int)pool->allocs.size();
-  s.num_superslabs = (int)pool->superslabs.size() + (int)pool->stateful_chunks.size();
+  s.num_superslabs = (int)pool->superslabs.size() + (int)pool->stateful_chunks.size() + (int)pool->ipc_chunks.size();
   s.num_registered_mrs = (int)pool->mr_slots.size();
   int leaf_cnt = (int)pool->umbrella_mrs.size();
   int imkey_cnt = 0;

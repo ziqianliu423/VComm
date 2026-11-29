@@ -500,21 +500,22 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
   } else if (!(map->sameProcess && map->cudaDev == comm->cudaDev)) {
     if (!map->sameProcess) NCCLCHECK(netMapShm(comm, &send->proxyConn, map->mems + NCCL_NET_MAP_HOSTMEM));
     if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
+      void* ownerGpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
       map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr = NULL;
-      // NET transport import: No ownerVA available, mark as Persist (do not release)
       NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                              &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                             (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, nullptr, ncclMemPersist));
+                                             (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, ownerGpuPtr,
+                                             ownerGpuPtr ? ncclMemScratch : ncclMemPersist));
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = NULL;
     }
     if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
       void** sharedDevMemPtr = comm->proxyState->sharedDevMems + send->proxyConn.tpLocalRank;
       if (*sharedDevMemPtr == NULL) {
+        void* ownerSharedPtr = map->mems[NCCL_NET_MAP_SHARED_DEVMEM].cpuPtr;
         map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = NULL;
-        // NET transport shared import: No ownerVA, mark as Persist (do not release)
         NCCLCHECK(ncclP2pImportShareableBuffer(comm, send->proxyConn.rank, map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size,
-                                               &map->mems[NCCL_NET_MAP_SHARED_DEVMEM].ipcDesc, sharedDevMemPtr, nullptr,
-                                               ncclMemPersist));
+                                               &map->mems[NCCL_NET_MAP_SHARED_DEVMEM].ipcDesc, sharedDevMemPtr,
+                                               ownerSharedPtr, ownerSharedPtr ? ncclMemScratch : ncclMemPersist));
       }
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = (char*)(*sharedDevMemPtr);
       map->mems[NCCL_NET_MAP_SHARED_DEVMEM].cpuPtr = NULL;
@@ -639,7 +640,7 @@ static ncclResult_t sendFree(struct ncclComm* comm, struct ncclConnector* send) 
   if (map) {
     int cudaDev;
     CUDACHECK(cudaGetDevice(&cudaDev));
-    if (map->cudaDev != cudaDev && map->mems[NCCL_NET_MAP_DEVMEM].size) {
+    if (!(map->sameProcess && map->cudaDev == cudaDev) && map->mems[NCCL_NET_MAP_DEVMEM].size) {
       if (ncclCuMemEnable()) {
         // cuMem API support
         NCCLCHECK(ncclP2pFreeShareableBuffer(&map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
@@ -690,8 +691,9 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      bool canOffload = (sameProcess && ncclCuMemEnable());
-      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff, -1,
+      bool canOffload = (ncclCuMemEnable() != 0);
+      int ipcMode = sameProcess ? -2 : -1;
+      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff, ipcMode,
                                                canOffload ? proxyState->memManager : nullptr,
                                                canOffload ? ncclMemScratch : ncclMemPersist));
     } else {
@@ -966,10 +968,11 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     if (resources->shared == 0) {
       if (!map->sameProcess || ncclCuMemEnable()) {
         ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
-        bool canOffload = (map->sameProcess && resources->sameDevice && ncclCuMemEnable());
+        bool canOffload = (ncclCuMemEnable() != 0);
+        int ipcMode = (map->sameProcess && resources->sameDevice) ? -2 : -1;
         NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
                                                  &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1,
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, ipcMode,
                                                  canOffload ? proxyState->memManager : nullptr,
                                                  canOffload ? ncclMemScratch : ncclMemPersist));
       } else {
@@ -1153,7 +1156,7 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
         bool canOffload = (map->sameProcess && resources->sameDevice);
         NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
                                                  &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -1,
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, -2,
                                                  canOffload ? proxyState->memManager : nullptr,
                                                  canOffload ? ncclMemScratch : ncclMemPersist));
       } else {

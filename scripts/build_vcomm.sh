@@ -26,6 +26,7 @@ make -C "${ROOT_DIR}/vcomm_nccl" -j "${JOBS}" src.build \
   CUDA_HOME="${CUDA_HOME}" \
   CXX="${CXX}" \
   NVCC_GENCODE="${NVCC_GENCODE}"
+cp -f "${ROOT_DIR}/vcomm_pool/build/libvcomm_pool.so" "${ROOT_DIR}/vcomm_nccl/build/lib/libvcomm_pool.so"
 
 echo "=== [3/4] Building VComm Python Runtime Hooks (libvcomm_pg_hook.so + libvcomm_symm_ep.so) ==="
 make -C "${ROOT_DIR}/python/vcomm" -j 2 all \

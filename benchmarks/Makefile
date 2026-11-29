@@ -16,6 +16,8 @@ NVCCFLAGS := -ccbin $(CXX) -O3 -std=c++17 -arch=$(GPU_ARCH)
 
 INC_FLAGS := -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
 LIB_FLAGS := -L$(NCCL_HOME)/lib -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
+CXX_RPATH := -Wl,-rpath-link,$(NCCL_HOME)/lib -Wl,-rpath,$(NCCL_HOME)/lib
+NVCC_RPATH := -Xlinker -rpath-link,$(NCCL_HOME)/lib -Xlinker -rpath,$(NCCL_HOME)/lib
 
 BINS := vcomm_invariant_rkey_bench \
         vcomm_symm_ep_bench \
@@ -37,15 +39,15 @@ vcomm_symm_ep_bench: vcomm_symm_ep_bench.cu
 		-lcuda -lcudart -libverbs -lmlx5 -lpthread -o $@
 
 vcomm_nccl_e2e_bench: vcomm_nccl_e2e_bench.cpp
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) $(CXX_RPATH) \
 		-lnccl -lcudart -ldl -lpthread -o $@
 
 vcomm_colocated_rl_e2e: vcomm_colocated_rl_e2e.cu
-	$(NVCC) $(NVCCFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
+	$(NVCC) $(NVCCFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) $(NVCC_RPATH) \
 		-lnccl -lcuda -lcudart -libverbs -lmlx5 -ldl -lpthread -o $@
 
 vcomm_hetero_ortho_bench: vcomm_hetero_ortho_bench.cpp
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) \
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) $(CXX_RPATH) \
 		-lnccl -lcudart -ldl -lpthread -o $@
 
 vcomm_p2p_ipc_bench: vcomm_p2p_ipc_bench.cpp

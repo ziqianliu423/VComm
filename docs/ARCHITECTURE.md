@@ -76,14 +76,18 @@ Implemented in [`vcomm_nccl/`](../vcomm_nccl/) (clean patch in [`patches/vcomm_n
 - `commPeerSetEquals()` performs exact physical membership equivalence checks across `(nRanks, rank, hostHash, pidHash, cudaDev)` for every peer (eliminating false matches between equal-size orthogonal groups such as `TP=4` and `DP=4`).
 - When a superset `worldComm` is supplied via `ncclCommSuspendBatchWithWorld` / `ncclCommResumeBatchWithWorld`, all heterogeneous subgroups collapse into **1 global `O(1)`-RTT barrier**. When `worldComm == NULL`, identical peer-set equivalence classes are deterministically deduplicated via `argmin(commHash)` and all distinct orthogonal barriers run **concurrently on worker threads**, preventing Dining-Philosophers cyclic deadlocks regardless of per-rank communicator ordering.
 
-### 4.2 Multi-Comm & Multi-Entry Parallel Intra-Node NVLink P2P IPC Re-Import
-- **Files**: [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc) (`ncclVCommCollectP2pImportTasks`, `ncclCommMemResumeP2pBatchParallel`)
-- On 8-GPU nodes (NVLink / NVSwitch / MNNVL), TP groups export intra-node peer buffers via `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` (UDS `SCM_RIGHTS`) or `CU_MEM_HANDLE_TYPE_FABRIC`.
-- Rather than serially exchanging and importing handles one communicator and one buffer at a time, VComm:
-  1. Executes a single P2P-scoped pre-barrier (`0xBEEF`) strictly over P2P-bearing communicators (preventing cross-group tag mismatches on non-P2P ranks);
-  2. Exchanges P2P metadata concurrently across all P2P communicators;
-  3. Serially pre-initializes lazy `comm->gproxyConn[ownerRank]` connections so concurrent `ncclProxyClientGetFdBlocking()` calls (each using a private stack `ncclIpcSocket`) are 100% lock-free;
-  4. Runs `std::thread` workers (`min(numTasks, 8)`) concurrently across all `(comm, peer_entry)` pairs to perform UDS FD retrieval / FABRIC import, `cuMemImportFromShareableHandle`, and `ncclCuMemMapAndSetAccess`.
+### 4.2 Full-Coverage Intra-Node NVLink P2P (`IPC SuperSlab`), Hopper/Blackwell NVLS & PXN Offload
+- **Files**: [`vcomm_pool/src/vcomm_pool.cpp`](../vcomm_pool/src/vcomm_pool.cpp), [`vcomm_nccl/src/transport/p2p.cc`](../vcomm_nccl/src/transport/p2p.cc), [`vcomm_nccl/src/transport/nvls.cc`](../vcomm_nccl/src/transport/nvls.cc), [`vcomm_nccl/src/transport/net.cc`](../vcomm_nccl/src/transport/net.cc), [`vcomm_nccl/src/mem_manager.cc`](../vcomm_nccl/src/mem_manager.cc)
+- **4-GiB-Aligned `IPC SuperSlab` + 1:1 Peer Mirror VA Slabs**:
+  - CUDA VMM `cuMemMap` requires `offset == 0` and mapping an entire physical handle. Each pool reserves a `4 GiB`-aligned owner `ipc_va_base` (`4 KiB` sub-alignment) and each peer reserves a 1:1 mirror `peer_va_base` per `(peer_rank, owner_slab_base)`.
+  - Cold P2P/PXN buffers pack densely into `64 MiB` shared physical chunks (deduplicating dozens of channel exports per peer into 1–2 imports) and coalesce into **1 physical `IPC SuperSlab` handle** on `Resume()`, mapped at `peer_va_base + 0` (`offset = 0`) so all pre-captured CUDA Graph pointers remain bit-invariant.
+- **`4 KiB` Header-Only P2P Backup (`>99.9%` PCIe Reduction)**:
+  - Only the `4 KiB` stateful `ncclSendMem` / `ncclRecvMem` header (`head`, `tail`, `connFifo`, `offsFifo`) is copied to a persistent pinned `ipc_host_buf` (with adjacent headers merged into a single async DMA), while `LL / LL128 / SIMPLE` data regions are scrubbed on-GPU via `cudaMemsetAsync(0)`.
+- **Single-Round Intra-Node Exchange + Parallel Per-Peer UDS / FABRIC Re-Import**:
+  - `ncclVCommResumeIpcBatch()` exchanges all pools' `IPC SuperSlab` descriptors in **1 `bootstrapIntraNodeAllGather` (`VCommNodePacket`)** per local endpoint group (`rawHostHash / rawPidHash` + `argmin(commHash)` carrier), then fetches `POSIX_FD` handles concurrently per peer PID (`ncclProxyClientGetFdBlocking`) or imports `CU_MEM_HANDLE_TYPE_FABRIC` directly.
+- **Hopper / Blackwell NVLS Multicast (`cuMulticastUnbind` / `cuMulticastBindMem`) & PXN**:
+  - `ncclVCommSuspendNvlsBatch()` / `ncclVCommResumeNvlsBatch()` unbinds and releases `nvlsResources->dataUc` (`0 B` PCIe copy) and `creditUc` (`<= 4 KiB` credit header copy) across `refCount`-shared communicators and rebinds `ncclMcPartitionBindMem` on wake-up, while `channel.cc` / `genk_runtime.cc` compact `nvlsDevPeers`, `collnetDevPeers`, and `genkComm` tables into the `STATEFUL` slab (`0 B` `Persist` leak).
+  - Single-communicator `ncclCommSuspend` / `ncclCommResume` routes directly onto `ncclCommSuspendBatchWithWorld` / `ncclCommResumeBatchWithWorld` so both single-comm loops and batched calls get identical full-coverage acceleration.
 
 ### 4.3 PyTorch `ProcessGroupNCCL`, DeepEP & `veRL` / `slime` Production Integration
 - **Zero-Recompile PyTorch Interceptor**: [`python/vcomm/csrc/vcomm_pg_hook.cpp`](../python/vcomm/csrc/vcomm_pg_hook.cpp) (`libvcomm_pg_hook.so`) interposes `ncclCommInitRank*`, `ncclCommSplit`, `ncclCommShrink`, `ncclCommGrow`, and `ncclCommDestroy` via `LD_PRELOAD`, exposing `VCommProcessGroupHook.suspend_batch()` / `resume_batch()` (`dist.suspend_batch` / `dist.resume_batch`) directly on stock PyTorch wheels. For source builds, [`patches/pytorch_pg_nccl_vcomm.patch`](../patches/pytorch_pg_nccl_vcomm.patch) provides the native pybind11 bindings on `c10d::ProcessGroupNCCL`.

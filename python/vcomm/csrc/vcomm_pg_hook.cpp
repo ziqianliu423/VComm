@@ -1,10 +1,18 @@
 /*************************************************************************
- * VComm ProcessGroupNCCL Zero-Recompile Interceptor (libvcomm_pg_hook.so)
+ * VComm Zero-Recompile Runtime Interceptor (libvcomm_pg_hook.so)
  *
- * Preload before libnccl.so.2.32.7 to transparently track all ncclComm_t
- * communicators created by PyTorch ProcessGroupNCCL / Megatron-LM / veRL
- * / slime and expose batched Suspend/Resume (with optional worldComm
- * single-RTT barrier) directly to Python without recompiling PyTorch.
+ * Preload before libnccl.so.2.32.7 to transparently virtualize & offload:
+ *   1. PyTorch ProcessGroupNCCL / Megatron / veRL / slime ncclComm_t groups
+ *      (including DeepEP V2 / V2.5 `EPBuffer`, `BucketBuffer`, `ElasticBuffer`
+ *      NCCL GIN/GDAKI + LSA + NVLS symmetric windows).
+ *   2. Real DeepEP V1 (`deep_ep.Buffer` in slime / SGLang / Megatron-Core):
+ *      - Scoped CUDA VMM + SCM_RIGHTS IPC virtualization for `num_nvl_bytes`
+ *        (`buffer_ptrs[0..7]` + 160B trailer) and 32 MiB `workspace`.
+ *      - Scoped ConnectX-7 VA-based Indirect MKey (`vcommSymmMrReg`) + VMM
+ *        offload for NVSHMEM IBGDA symmetric GPU heaps (`num_rdma_bytes`),
+ *        preserving NVSHMEM `pSync` prefix while zero-copy reclaiming 100%
+ *        of RDMA scratch HBM with invariant VAs, invariant lkey/rkey, and
+ *        0 CUDA Graph re-capture.
  *
  * Usage:
  *   LD_PRELOAD="/path/to/libvcomm_pg_hook.so:/path/to/libnccl.so.2.32.7" \
@@ -15,23 +23,58 @@
 #define _GNU_SOURCE
 #endif
 
+#include "vcomm_pool.h"
+
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
+#include <infiniband/verbs.h>
 #include <nccl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
 namespace {
+
+using FnDlsym = void* (*)(void*, const char*);
+
+static FnDlsym getRealDlsym() {
+  static FnDlsym fn = nullptr;
+  if (!fn) {
+    fn = reinterpret_cast<FnDlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34"));
+    if (!fn) fn = reinterpret_cast<FnDlsym>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5"));
+    if (!fn) fn = reinterpret_cast<FnDlsym>(dlvsym(RTLD_DEFAULT, "dlsym", "GLIBC_2.34"));
+    if (!fn) fn = reinterpret_cast<FnDlsym>(dlvsym(RTLD_DEFAULT, "dlsym", "GLIBC_2.2.5"));
+  }
+  return fn;
+}
+
+static inline size_t alignUpSz(size_t v, size_t a) {
+  return (v + a - 1) & ~(a - 1);
+}
+
+static double nowUs() {
+  auto t = std::chrono::steady_clock::now().time_since_epoch();
+  return std::chrono::duration<double, std::micro>(t).count();
+}
+
+// =========================================================================
+// Part 1: ProcessGroupNCCL Communicator Registry
+// =========================================================================
 
 struct CommRecord {
   ncclComm_t comm = nullptr;
@@ -55,17 +98,34 @@ struct HookGuard {
 
 template <typename Fn>
 static Fn resolveNcclSym(const char* name) {
-  void* sym = dlsym(RTLD_NEXT, name);
+  FnDlsym rdlsym = getRealDlsym();
+  if (!rdlsym) return nullptr;
+  void* sym = rdlsym(RTLD_NEXT, name);
   if (!sym) {
-    sym = dlsym(RTLD_DEFAULT, name);
+    sym = rdlsym(RTLD_DEFAULT, name);
   }
   if (!sym) {
-    // Try already-loaded libnccl.so.2 if hook was loaded via ctypes instead of LD_PRELOAD
     void* h = dlopen("libnccl.so.2", RTLD_NOLOAD | RTLD_NOW);
     if (!h) h = dlopen("libnccl.so", RTLD_NOLOAD | RTLD_NOW);
     if (h) {
-      sym = dlsym(h, name);
+      sym = rdlsym(h, name);
       dlclose(h);
+    }
+  }
+  return reinterpret_cast<Fn>(sym);
+}
+
+template <typename Fn>
+static Fn resolveNextSym(const char* name, const char* fallbackSoname = nullptr) {
+  FnDlsym rdlsym = getRealDlsym();
+  if (!rdlsym) return nullptr;
+  void* sym = rdlsym(RTLD_NEXT, name);
+  if (!sym) sym = rdlsym(RTLD_DEFAULT, name);
+  if (!sym && fallbackSoname) {
+    void* h = dlopen(fallbackSoname, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) h = dlopen(fallbackSoname, RTLD_LAZY);
+    if (h) {
+      sym = rdlsym(h, name);
     }
   }
   return reinterpret_cast<Fn>(sym);
@@ -123,13 +183,9 @@ static void recordCommLocked(ncclComm_t comm, int cudaDev, int nRanks, int rank)
 static void registerComm(ncclComm_t comm, int knownDev, int knownNRanks, int knownRank) {
   if (!comm) return;
   int dev = knownDev;
-  int nr = knownNRanks;
-  int rk = knownRank;
-  if (dev < 0) {
-    cudaGetDevice(&dev);
-  }
+  if (dev < 0) cudaGetDevice(&dev);
   std::lock_guard<std::mutex> lk(g_regMtx);
-  recordCommLocked(comm, dev, nr, rk);
+  recordCommLocked(comm, dev, knownNRanks, knownRank);
 }
 
 static void refreshCommMetadata(CommRecord& rec) {
@@ -159,8 +215,6 @@ static void unregisterComm(ncclComm_t comm) {
   if (g_explicitWorldComm == comm) g_explicitWorldComm = nullptr;
 }
 
-// Pick superset worldComm on `deviceId`: explicit worldComm if valid on device,
-// else the oldest communicator with maximum nRanks (strictly > 1).
 static ncclComm_t selectWorldCommLocked(int deviceId, const std::vector<ncclComm_t>& batch) {
   if (g_explicitWorldComm != nullptr) {
     auto it = g_comms.find(g_explicitWorldComm);
@@ -180,7 +234,6 @@ static ncclComm_t selectWorldCommLocked(int deviceId, const std::vector<ncclComm
       best = rec.comm;
     }
   }
-  // Only use worldComm if it covers at least as many ranks as every comm in `batch`
   for (ncclComm_t c : batch) {
     auto it = g_comms.find(c);
     if (it != g_comms.end() && it->second.nRanks > bestNRanks) {
@@ -190,9 +243,863 @@ static ncclComm_t selectWorldCommLocked(int deviceId, const std::vector<ncclComm
   return (bestNRanks > 1) ? best : nullptr;
 }
 
+// =========================================================================
+// Part 2: DeepEP V1 (NVSHMEM IBGDA + NVLink VMM/IPC) Virtualization Engine
+// =========================================================================
+
+static constexpr uint64_t VCOMM_EP_IPC_MAGIC = 0x56434F4D49504331ULL; // "VCOMIPC1"
+
+struct VCommEpIpcWire {
+  uint64_t magic;
+  uint64_t alloc_uid;
+  uint64_t aligned_size;
+  int32_t owner_pid;
+  int32_t buffer_id;
+  uint8_t pad[32];
+};
+static_assert(sizeof(VCommEpIpcWire) == 64, "VCommEpIpcWire must fit inside 64B cudaIpcMemHandle_t");
+
+struct EpExportSlot {
+  uint64_t alloc_uid = 0;
+  uint64_t init_inode = 0;
+  int share_fd = -1; // Closed during pause so kernel releases CUmemGenericAllocationHandle!
+  CUdeviceptr local_va = 0;
+  size_t aligned_size = 0;
+  int buffer_id = 0;
+};
+
+struct EpLocalVmmAlloc {
+  int buffer_id = 0;
+  int cuda_dev = 0;
+  CUdeviceptr va = 0;
+  size_t requested_size = 0;
+  size_t aligned_size = 0;
+  CUmemGenericAllocationHandle handle = 0;
+  uint64_t export_uid = 0;
+  size_t stateful_tail_bytes = 0; // 160B trailer for buffer_ptrs_gpu + barrier_signal_ptrs_gpu
+  void* host_tail_backup = nullptr;
+  bool unmapped = false;
+};
+
+struct EpNvshmemChunk {
+  int buffer_id = 0;
+  int cuda_dev = 0;
+  CUdeviceptr va_base = 0;
+  size_t size = 0;
+  uint64_t export_uid = 0; // Non-zero if NVSHMEM exported POSIX_FD for intra-node P2P
+  bool owner_held_handle_ref = true;
+  bool unmapped = false;
+  // Stateful prefix [va_base, prefix_bytes) & suffix [suffix_off, suffix_off + suffix_bytes)
+  void* host_prefix_buf = nullptr;
+  size_t prefix_bytes = 0;
+  void* host_suffix_buf = nullptr;
+  size_t suffix_offset = 0;
+  size_t suffix_bytes = 0;
+};
+
+struct EpPeerImport {
+  int buffer_id = 0;
+  int cuda_dev = 0;
+  CUdeviceptr peer_va = 0;
+  size_t aligned_size = 0;
+  size_t map_offset = 0;
+  int owner_pid = 0;
+  uint64_t alloc_uid = 0;
+  uint64_t init_inode = 0;
+  bool from_cuda_ipc = false;
+  bool unmapped = false;
+};
+
+struct EpBufferMeta {
+  int buffer_id = 0;
+  int cuda_dev = 0;
+  uintptr_t rdma_scratch_ptr = 0;
+  size_t rdma_scratch_bytes = 0;
+  bool paused = false;
+  double last_pause_us = 0.0;
+  double last_resume_us = 0.0;
+};
+
+static std::mutex g_epMtx;
+static std::atomic<uint64_t> g_epUidGen{1};
+static std::unordered_map<int, EpBufferMeta> g_epBuffers;
+static std::unordered_map<uint64_t, EpExportSlot> g_epExports; // alloc_uid -> slot
+static std::unordered_map<uint64_t, uint64_t> g_handleToExportUid;
+static std::unordered_map<uint64_t, CUdeviceptr> g_localHandleToVa;
+static std::unordered_map<uint64_t, size_t> g_localHandleToSize;
+static std::unordered_map<uint64_t, uint64_t> g_importedHandleToInode;
+static std::vector<std::unique_ptr<EpLocalVmmAlloc>> g_epLocalAllocs;
+static std::vector<std::unique_ptr<EpNvshmemChunk>> g_epNvshmemChunks;
+static std::vector<EpPeerImport> g_epPeerImports;
+
+static std::atomic<int> g_epInitBufId{0};
+static thread_local int g_epRemainingCudaMallocs = 0;
+static thread_local int g_epHookBypass = 0;
+
+struct EpBypassGuard {
+  EpBypassGuard() { g_epHookBypass++; }
+  ~EpBypassGuard() { g_epHookBypass--; }
+};
+
+// Lightweight Unix Domain Socket SCM_RIGHTS FD Server (`/tmp/vcomm_ep_fd_<pid>.sock`)
+static std::mutex g_fdSrvMtx;
+static bool g_fdSrvStarted = false;
+static int g_fdSrvListenSock = -1;
+static char g_fdSrvPath[108] = {};
+
+static void makeFdSockPath(int pid, char* out, size_t cap) {
+  snprintf(out, cap, "/tmp/vcomm_ep_fd_%d.sock", pid);
+}
+
+static int sendFdOverUds(int sock, int fdToSend, int32_t status) {
+  struct msghdr msg = {};
+  struct iovec iov = {};
+  iov.iov_base = &status;
+  iov.iov_len = sizeof(status);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+
+  char cmsgbuf[CMSG_SPACE(sizeof(int))];
+  memset(cmsgbuf, 0, sizeof(cmsgbuf));
+  if (fdToSend >= 0 && status == 0) {
+    msg.msg_control = cmsgbuf;
+    msg.msg_controllen = sizeof(cmsgbuf);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fdToSend, sizeof(int));
+  }
+  return (sendmsg(sock, &msg, MSG_NOSIGNAL) >= 0) ? 0 : -1;
+}
+
+static int requestFdFromPeerUds(int ownerPid, uint64_t allocUid) {
+  char path[108] = {};
+  makeFdSockPath(ownerPid, path, sizeof(path));
+  for (int retry = 0; retry < 200; retry++) {
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+      if (send(s, &allocUid, sizeof(allocUid), MSG_NOSIGNAL) != (ssize_t)sizeof(allocUid)) {
+        close(s);
+        return -1;
+      }
+      int32_t status = -1;
+      struct iovec iov = {&status, sizeof(status)};
+      char cmsgbuf[CMSG_SPACE(sizeof(int))];
+      memset(cmsgbuf, 0, sizeof(cmsgbuf));
+      struct msghdr msg = {};
+      msg.msg_iov = &iov;
+      msg.msg_iovlen = 1;
+      msg.msg_control = cmsgbuf;
+      msg.msg_controllen = sizeof(cmsgbuf);
+      ssize_t n = recvmsg(s, &msg, 0);
+      close(s);
+      if (n <= 0 || status != 0) return -1;
+      struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+      if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        int recvFd = -1;
+        memcpy(&recvFd, CMSG_DATA(cmsg), sizeof(int));
+        return recvFd;
+      }
+      return -1;
+    }
+    close(s);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return -1;
+}
+
+static void ensureFdServerStarted() {
+  std::lock_guard<std::mutex> lk(g_fdSrvMtx);
+  if (g_fdSrvStarted) return;
+  makeFdSockPath((int)getpid(), g_fdSrvPath, sizeof(g_fdSrvPath));
+  unlink(g_fdSrvPath);
+  int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (lfd < 0) return;
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_fdSrvPath);
+  if (bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
+    close(lfd);
+    return;
+  }
+  g_fdSrvListenSock = lfd;
+  g_fdSrvStarted = true;
+  std::thread([lfd]() {
+    while (true) {
+      int cfd = accept(lfd, nullptr, nullptr);
+      if (cfd < 0) break;
+      uint64_t reqUid = 0;
+      if (recv(cfd, &reqUid, sizeof(reqUid), 0) == (ssize_t)sizeof(reqUid)) {
+        int fdDup = -1;
+        {
+          std::lock_guard<std::mutex> elk(g_epMtx);
+          auto it = g_epExports.find(reqUid);
+          if (it != g_epExports.end() && it->second.share_fd >= 0) {
+            fdDup = dup(it->second.share_fd);
+          }
+        }
+        sendFdOverUds(cfd, fdDup, (fdDup >= 0) ? 0 : -1);
+        if (fdDup >= 0) close(fdDup);
+      }
+      close(cfd);
+    }
+  }).detach();
+}
+
+static CUresult createGdrVmmHandle(int cudaDev, size_t bytes, CUmemGenericAllocationHandle* outH, size_t* outGran) {
+  CUdevice cuDev = 0;
+  CUresult cr = cuDeviceGet(&cuDev, cudaDev);
+  if (cr != CUDA_SUCCESS) return cr;
+
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = cuDev;
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  int gdr = 0;
+  if (cuDeviceGetAttribute(&gdr, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cuDev) == CUDA_SUCCESS &&
+      gdr) {
+    prop.allocFlags.gpuDirectRDMACapable = 1;
+  }
+  size_t gran = 2ULL << 20;
+  (void)cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED);
+  if (outGran) *outGran = gran;
+  if (!outH) return CUDA_SUCCESS;
+  size_t aligned = alignUpSz(bytes, gran);
+  return cuMemCreate(outH, aligned, &prop, 0);
+}
+
+static void setLocalAndPeerAccess(CUdeviceptr va, size_t bytes, int ownerDev) {
+  int nDevs = 1;
+  if (cudaGetDeviceCount(&nDevs) != cudaSuccess || nDevs <= 0) nDevs = 1;
+  CUmemAccessDesc desc = {};
+  desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  for (int d = 0; d < nDevs; d++) {
+    int can = 0;
+    if (d == ownerDev || (cudaDeviceCanAccessPeer(&can, d, ownerDev) == cudaSuccess && can)) {
+      desc.location.id = d;
+      (void)cuMemSetAccess(va, bytes, &desc, 1);
+    }
+  }
+}
+
+// =========================================================================
+// Interposed Verbs & CUDA Driver Callbacks (Returned via Scoped dlsym)
+// =========================================================================
+
+using FnMlx5dvRegDmabufMr = struct ibv_mr* (*)(struct ibv_pd*, uint64_t, size_t, uint64_t, int, int, int);
+using FnIbvRegDmabufMr = struct ibv_mr* (*)(struct ibv_pd*, uint64_t, size_t, uint64_t, int, int);
+using FnIbvRegMrIova2 = struct ibv_mr* (*)(struct ibv_pd*, void*, size_t, uint64_t, unsigned int);
+using FnIbvRegMrIova = struct ibv_mr* (*)(struct ibv_pd*, void*, size_t, uint64_t, int);
+using FnIbvRegMr = struct ibv_mr* (*)(struct ibv_pd*, void*, size_t, int);
+using FnIbvDeregMr = int (*)(struct ibv_mr*);
+using FnCuMemExport = CUresult (*)(void*, CUmemGenericAllocationHandle, CUmemAllocationHandleType, unsigned long long);
+using FnCuMemImport = CUresult (*)(CUmemGenericAllocationHandle*, void*, CUmemAllocationHandleType);
+using FnCuMemMap = CUresult (*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+using FnCuGetProcAddrV2 = CUresult (*)(const char*, void**, int, cuuint64_t, CUdriverProcAddressQueryResult*);
+using FnCuGetProcAddrV1 = CUresult (*)(const char*, void**, int, cuuint64_t);
+
+static size_t getMinNvshmemHeapBytes() {
+  const char* s = getenv("VCOMM_NVSHMEM_MIN_HEAP_MB");
+  int mb = (s && *s) ? atoi(s) : 64;
+  if (mb < 4) mb = 4;
+  return (size_t)mb << 20;
+}
+
+static void recordNvshmemHeapChunkIfNeeded(int bufId, CUdeviceptr vmmBase, size_t vmmSize) {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  for (const auto& ch : g_epNvshmemChunks) {
+    if (ch->va_base == vmmBase) return;
+  }
+  auto ch = std::make_unique<EpNvshmemChunk>();
+  ch->buffer_id = bufId;
+  ch->cuda_dev = dev;
+  ch->va_base = vmmBase;
+  ch->size = vmmSize;
+  // Link if this chunk was already exported via cuMemExportToShareableHandle
+  for (auto& kv : g_epExports) {
+    if (kv.second.local_va == vmmBase) {
+      ch->export_uid = kv.first;
+      break;
+    }
+  }
+  g_epNvshmemChunks.push_back(std::move(ch));
+}
+
+static std::atomic<FnMlx5dvRegDmabufMr> g_realMlx5dvRegDmabufMr{nullptr};
+static std::atomic<FnIbvRegDmabufMr> g_realIbvRegDmabufMr{nullptr};
+static std::atomic<FnIbvRegMrIova2> g_realIbvRegMrIova2{nullptr};
+static std::atomic<FnIbvRegMrIova> g_realIbvRegMrIova{nullptr};
+static std::atomic<FnIbvRegMr> g_realIbvRegMr{nullptr};
+static std::atomic<FnIbvDeregMr> g_realIbvDeregMr{nullptr};
+static std::atomic<FnCuMemExport> g_realCuMemExport{nullptr};
+static std::atomic<FnCuMemImport> g_realCuMemImport{nullptr};
+static std::atomic<FnCuMemMap> g_realCuMemMap{nullptr};
+static std::atomic<FnCuGetProcAddrV2> g_realCuGetProcAddrV2{nullptr};
+static std::atomic<FnCuGetProcAddrV1> g_realCuGetProcAddrV1{nullptr};
+
+static struct ibv_mr* vcomm_hook_mlx5dv_reg_dmabuf_mr(struct ibv_pd* pd, uint64_t offset, size_t length, uint64_t iova,
+                                                      int fd, int access, int mlx5_access) {
+  FnMlx5dvRegDmabufMr realFn = g_realMlx5dvRegDmabufMr.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnMlx5dvRegDmabufMr>("mlx5dv_reg_dmabuf_mr", "libmlx5.so.1");
+    if (realFn) g_realMlx5dvRegDmabufMr.store(realFn, std::memory_order_relaxed);
+  }
+  int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+  if (curBufId > 0 && g_epHookBypass == 0 && pd != nullptr && iova != 0) {
+    EpBypassGuard guard;
+    CUdeviceptr vmmBase = 0;
+    size_t vmmSize = 0;
+    if (cuMemGetAddressRange(&vmmBase, &vmmSize, (CUdeviceptr)iova) == CUDA_SUCCESS &&
+        vmmSize >= getMinNvshmemHeapBytes()) {
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(pd, (void*)(uintptr_t)iova, length, iova, access, &vmr) == VCOMM_SUCCESS) {
+        recordNvshmemHeapChunkIfNeeded(curBufId, vmmBase, vmmSize);
+        return vmr;
+      }
+    }
+  }
+  return realFn ? realFn(pd, offset, length, iova, fd, access, mlx5_access) : nullptr;
+}
+
+static struct ibv_mr* vcomm_hook_ibv_reg_dmabuf_mr(struct ibv_pd* pd, uint64_t offset, size_t length, uint64_t iova,
+                                                   int fd, int access) {
+  FnIbvRegDmabufMr realFn = g_realIbvRegDmabufMr.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnIbvRegDmabufMr>("ibv_reg_dmabuf_mr", "libibverbs.so.1");
+    if (realFn) g_realIbvRegDmabufMr.store(realFn, std::memory_order_relaxed);
+  }
+  if (g_epInitBufId > 0 && g_epHookBypass == 0 && pd != nullptr && iova != 0) {
+    EpBypassGuard guard;
+    CUdeviceptr vmmBase = 0;
+    size_t vmmSize = 0;
+    if (cuMemGetAddressRange(&vmmBase, &vmmSize, (CUdeviceptr)iova) == CUDA_SUCCESS &&
+        vmmSize >= getMinNvshmemHeapBytes()) {
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(pd, (void*)(uintptr_t)iova, length, iova, access, &vmr) == VCOMM_SUCCESS) {
+        recordNvshmemHeapChunkIfNeeded(g_epInitBufId, vmmBase, vmmSize);
+        return vmr;
+      }
+    }
+  }
+  return realFn ? realFn(pd, offset, length, iova, fd, access) : nullptr;
+}
+
+static struct ibv_mr* vcomm_hook_ibv_reg_mr_iova2(struct ibv_pd* pd, void* addr, size_t length, uint64_t iova,
+                                                  unsigned int access) {
+  FnIbvRegMrIova2 realFn = g_realIbvRegMrIova2.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnIbvRegMrIova2>("ibv_reg_mr_iova2", "libibverbs.so.1");
+    if (realFn) g_realIbvRegMrIova2.store(realFn, std::memory_order_relaxed);
+  }
+  if (g_epInitBufId > 0 && g_epHookBypass == 0 && pd != nullptr && addr != nullptr) {
+    EpBypassGuard guard;
+    CUdeviceptr vmmBase = 0;
+    size_t vmmSize = 0;
+    if (cuMemGetAddressRange(&vmmBase, &vmmSize, (CUdeviceptr)addr) == CUDA_SUCCESS &&
+        vmmSize >= getMinNvshmemHeapBytes()) {
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(pd, addr, length, iova, (int)access, &vmr) == VCOMM_SUCCESS) {
+        recordNvshmemHeapChunkIfNeeded(g_epInitBufId, vmmBase, vmmSize);
+        return vmr;
+      }
+    }
+  }
+  return realFn ? realFn(pd, addr, length, iova, access) : nullptr;
+}
+
+static struct ibv_mr* vcomm_hook_ibv_reg_mr_iova(struct ibv_pd* pd, void* addr, size_t length, uint64_t iova,
+                                                 int access) {
+  FnIbvRegMrIova realFn = g_realIbvRegMrIova.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnIbvRegMrIova>("ibv_reg_mr_iova", "libibverbs.so.1");
+    if (realFn) g_realIbvRegMrIova.store(realFn, std::memory_order_relaxed);
+  }
+  if (g_epInitBufId > 0 && g_epHookBypass == 0 && pd != nullptr && addr != nullptr) {
+    EpBypassGuard guard;
+    CUdeviceptr vmmBase = 0;
+    size_t vmmSize = 0;
+    if (cuMemGetAddressRange(&vmmBase, &vmmSize, (CUdeviceptr)addr) == CUDA_SUCCESS &&
+        vmmSize >= getMinNvshmemHeapBytes()) {
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(pd, addr, length, iova, access, &vmr) == VCOMM_SUCCESS) {
+        recordNvshmemHeapChunkIfNeeded(g_epInitBufId, vmmBase, vmmSize);
+        return vmr;
+      }
+    }
+  }
+  return realFn ? realFn(pd, addr, length, iova, access) : nullptr;
+}
+
+static struct ibv_mr* vcomm_hook_ibv_reg_mr(struct ibv_pd* pd, void* addr, size_t length, int access) {
+  FnIbvRegMr realFn = g_realIbvRegMr.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnIbvRegMr>("ibv_reg_mr", "libibverbs.so.1");
+    if (realFn) g_realIbvRegMr.store(realFn, std::memory_order_relaxed);
+  }
+  if (g_epInitBufId > 0 && g_epHookBypass == 0 && pd != nullptr && addr != nullptr) {
+    EpBypassGuard guard;
+    CUdeviceptr vmmBase = 0;
+    size_t vmmSize = 0;
+    if (cuMemGetAddressRange(&vmmBase, &vmmSize, (CUdeviceptr)addr) == CUDA_SUCCESS &&
+        vmmSize >= getMinNvshmemHeapBytes()) {
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(pd, addr, length, (uint64_t)(uintptr_t)addr, access, &vmr) == VCOMM_SUCCESS) {
+        recordNvshmemHeapChunkIfNeeded(g_epInitBufId, vmmBase, vmmSize);
+        return vmr;
+      }
+    }
+  }
+  return realFn ? realFn(pd, addr, length, access) : nullptr;
+}
+
+static int vcomm_hook_ibv_dereg_mr(struct ibv_mr* mr) {
+  FnIbvDeregMr realFn = g_realIbvDeregMr.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnIbvDeregMr>("ibv_dereg_mr", "libibverbs.so.1");
+    if (realFn) g_realIbvDeregMr.store(realFn, std::memory_order_relaxed);
+  }
+  if (g_epHookBypass == 0 && mr != nullptr) {
+    EpBypassGuard guard;
+    if (vcommSymmMrDereg(mr) == VCOMM_SUCCESS) return 0;
+  }
+  return realFn ? realFn(mr) : -1;
+}
+
+static CUresult vcomm_hook_cuMemExportToShareableHandle(void* shHandle, CUmemGenericAllocationHandle hdl,
+                                                        CUmemAllocationHandleType shType, unsigned long long flags) {
+  FnCuMemExport realFn = g_realCuMemExport.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCuMemExport>("cuMemExportToShareableHandle", "libcuda.so.1");
+    if (realFn) g_realCuMemExport.store(realFn, std::memory_order_relaxed);
+  }
+  if (!realFn) return CUDA_ERROR_NOT_INITIALIZED;
+  CUresult rc = realFn(shHandle, hdl, shType, flags);
+  int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+  if (rc == CUDA_SUCCESS && curBufId > 0 && g_epHookBypass == 0 &&
+      shType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && shHandle != nullptr) {
+    int fd = *reinterpret_cast<int*>(shHandle);
+    struct stat st = {};
+    if (fd >= 0 && fstat(fd, &st) == 0) {
+      ensureFdServerStarted();
+      uint64_t uid = g_epUidGen.fetch_add(1, std::memory_order_relaxed);
+      EpExportSlot slot = {};
+      slot.alloc_uid = uid;
+      slot.init_inode = (uint64_t)st.st_ino;
+      slot.share_fd = dup(fd);
+      slot.buffer_id = curBufId;
+      std::lock_guard<std::mutex> lk(g_epMtx);
+      auto vit = g_localHandleToVa.find((uint64_t)hdl);
+      if (vit != g_localHandleToVa.end()) {
+        slot.local_va = vit->second;
+        slot.aligned_size = g_localHandleToSize[(uint64_t)hdl];
+        for (auto& ch : g_epNvshmemChunks) {
+          if (ch->va_base == vit->second) ch->export_uid = uid;
+        }
+      }
+      g_epExports[uid] = slot;
+      g_handleToExportUid[(uint64_t)hdl] = uid;
+    }
+  }
+  return rc;
+}
+
+static CUresult vcomm_hook_cuMemImportFromShareableHandle(CUmemGenericAllocationHandle* outHdl, void* osHandle,
+                                                          CUmemAllocationHandleType shType) {
+  FnCuMemImport realFn = g_realCuMemImport.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCuMemImport>("cuMemImportFromShareableHandle", "libcuda.so.1");
+    if (realFn) g_realCuMemImport.store(realFn, std::memory_order_relaxed);
+  }
+  if (!realFn) return CUDA_ERROR_NOT_INITIALIZED;
+  uint64_t ino = 0;
+  int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+  if (curBufId > 0 && g_epHookBypass == 0 && shType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
+    int fd = (int)(uintptr_t)osHandle;
+    struct stat st = {};
+    if (fd >= 0 && fstat(fd, &st) == 0) ino = (uint64_t)st.st_ino;
+  }
+  CUresult rc = realFn(outHdl, osHandle, shType);
+  if (rc == CUDA_SUCCESS && ino != 0 && outHdl != nullptr) {
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    g_importedHandleToInode[(uint64_t)(*outHdl)] = ino;
+  }
+  return rc;
+}
+
+static CUresult vcomm_hook_cuMemMap(CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle hdl,
+                                    unsigned long long flags) {
+  FnCuMemMap realFn = g_realCuMemMap.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCuMemMap>("cuMemMap", "libcuda.so.1");
+    if (realFn) g_realCuMemMap.store(realFn, std::memory_order_relaxed);
+  }
+  if (!realFn) return CUDA_ERROR_NOT_INITIALIZED;
+  CUresult rc = realFn(ptr, size, offset, hdl, flags);
+  int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+  if (rc == CUDA_SUCCESS && curBufId > 0 && g_epHookBypass == 0 && size >= getMinNvshmemHeapBytes()) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    auto impIt = g_importedHandleToInode.find((uint64_t)hdl);
+    if (impIt != g_importedHandleToInode.end()) {
+      EpPeerImport pi = {};
+      pi.buffer_id = curBufId;
+      pi.cuda_dev = dev;
+      pi.peer_va = ptr;
+      pi.aligned_size = size;
+      pi.map_offset = offset;
+      pi.init_inode = impIt->second;
+      pi.from_cuda_ipc = false;
+      g_epPeerImports.push_back(pi);
+    } else if (offset == 0) {
+      g_localHandleToVa[(uint64_t)hdl] = ptr;
+      g_localHandleToSize[(uint64_t)hdl] = size;
+      bool exists = false;
+      for (const auto& ch : g_epNvshmemChunks) {
+        if (ch->va_base == ptr) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        auto ch = std::make_unique<EpNvshmemChunk>();
+        ch->buffer_id = curBufId;
+        ch->cuda_dev = dev;
+        ch->va_base = ptr;
+        ch->size = size;
+        g_epNvshmemChunks.push_back(std::move(ch));
+      }
+      auto expIt = g_handleToExportUid.find((uint64_t)hdl);
+      if (expIt != g_handleToExportUid.end()) {
+        auto sit = g_epExports.find(expIt->second);
+        if (sit != g_epExports.end()) {
+          sit->second.local_va = ptr;
+          sit->second.aligned_size = size;
+        }
+        for (auto& ch : g_epNvshmemChunks) {
+          if (ch->va_base == ptr) ch->export_uid = expIt->second;
+        }
+      }
+    }
+  }
+  return rc;
+}
+
+static void* mapHookedCudaDriverSym(const char* symbol, void* realPtr) {
+  if (!symbol || !realPtr || g_epHookBypass != 0) return realPtr;
+  if (strcmp(symbol, "cuMemExportToShareableHandle") == 0) {
+    g_realCuMemExport.store(reinterpret_cast<FnCuMemExport>(realPtr), std::memory_order_relaxed);
+    return reinterpret_cast<void*>(&vcomm_hook_cuMemExportToShareableHandle);
+  }
+  if (strcmp(symbol, "cuMemImportFromShareableHandle") == 0) {
+    g_realCuMemImport.store(reinterpret_cast<FnCuMemImport>(realPtr), std::memory_order_relaxed);
+    return reinterpret_cast<void*>(&vcomm_hook_cuMemImportFromShareableHandle);
+  }
+  if (strcmp(symbol, "cuMemMap") == 0) {
+    g_realCuMemMap.store(reinterpret_cast<FnCuMemMap>(realPtr), std::memory_order_relaxed);
+    return reinterpret_cast<void*>(&vcomm_hook_cuMemMap);
+  }
+  return realPtr;
+}
+
+static CUresult vcomm_hook_cuGetProcAddress_v2(const char* symbol, void** pfn, int cudaVersion, cuuint64_t flags,
+                                               CUdriverProcAddressQueryResult* symbolStatus) {
+  FnCuGetProcAddrV2 realFn = g_realCuGetProcAddrV2.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCuGetProcAddrV2>("cuGetProcAddress_v2", "libcuda.so.1");
+    if (realFn) g_realCuGetProcAddrV2.store(realFn, std::memory_order_relaxed);
+  }
+  if (!realFn) return CUDA_ERROR_NOT_INITIALIZED;
+  CUresult rc = realFn(symbol, pfn, cudaVersion, flags, symbolStatus);
+  if (rc == CUDA_SUCCESS && pfn != nullptr && *pfn != nullptr) {
+    *pfn = mapHookedCudaDriverSym(symbol, *pfn);
+  }
+  return rc;
+}
+
+static CUresult vcomm_hook_cuGetProcAddress_v1(const char* symbol, void** pfn, int cudaVersion, cuuint64_t flags) {
+  FnCuGetProcAddrV1 realFn = g_realCuGetProcAddrV1.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCuGetProcAddrV1>("cuGetProcAddress", "libcuda.so.1");
+    if (realFn) g_realCuGetProcAddrV1.store(realFn, std::memory_order_relaxed);
+  }
+  if (!realFn) {
+    return vcomm_hook_cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, nullptr);
+  }
+  CUresult rc = realFn(symbol, pfn, cudaVersion, flags);
+  if (rc == CUDA_SUCCESS && pfn != nullptr && *pfn != nullptr) {
+    *pfn = mapHookedCudaDriverSym(symbol, *pfn);
+  }
+  return rc;
+}
+
 } // namespace
 
 extern "C" {
+
+// =========================================================================
+// Scoped dlsym + CUDA Runtime / Verbs Preload Symbols
+// =========================================================================
+
+void* dlsym(void* handle, const char* symbol) {
+  FnDlsym rdlsym = getRealDlsym();
+  void* realSym = rdlsym ? rdlsym(handle, symbol) : nullptr;
+  const char* volatile symPtr = symbol;
+  if (symPtr != nullptr && realSym != nullptr && g_epHookBypass == 0) {
+    if (strcmp(symbol, "mlx5dv_reg_dmabuf_mr") == 0) {
+      g_realMlx5dvRegDmabufMr.store(reinterpret_cast<FnMlx5dvRegDmabufMr>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_mlx5dv_reg_dmabuf_mr);
+    }
+    if (strcmp(symbol, "ibv_reg_dmabuf_mr") == 0) {
+      g_realIbvRegDmabufMr.store(reinterpret_cast<FnIbvRegDmabufMr>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_ibv_reg_dmabuf_mr);
+    }
+    if (strcmp(symbol, "ibv_reg_mr_iova2") == 0) {
+      g_realIbvRegMrIova2.store(reinterpret_cast<FnIbvRegMrIova2>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_ibv_reg_mr_iova2);
+    }
+    if (strcmp(symbol, "ibv_reg_mr_iova") == 0) {
+      g_realIbvRegMrIova.store(reinterpret_cast<FnIbvRegMrIova>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_ibv_reg_mr_iova);
+    }
+    if (strcmp(symbol, "ibv_reg_mr") == 0) {
+      g_realIbvRegMr.store(reinterpret_cast<FnIbvRegMr>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_ibv_reg_mr);
+    }
+    if (strcmp(symbol, "ibv_dereg_mr") == 0) {
+      g_realIbvDeregMr.store(reinterpret_cast<FnIbvDeregMr>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_ibv_dereg_mr);
+    }
+    if (strcmp(symbol, "cuGetProcAddress_v2") == 0) {
+      g_realCuGetProcAddrV2.store(reinterpret_cast<FnCuGetProcAddrV2>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_cuGetProcAddress_v2);
+    }
+    if (strcmp(symbol, "cuGetProcAddress") == 0) {
+      g_realCuGetProcAddrV1.store(reinterpret_cast<FnCuGetProcAddrV1>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_cuGetProcAddress_v1);
+    }
+    if (strcmp(symbol, "cuMemExportToShareableHandle") == 0) {
+      g_realCuMemExport.store(reinterpret_cast<FnCuMemExport>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_cuMemExportToShareableHandle);
+    }
+    if (strcmp(symbol, "cuMemImportFromShareableHandle") == 0) {
+      g_realCuMemImport.store(reinterpret_cast<FnCuMemImport>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_cuMemImportFromShareableHandle);
+    }
+    if (strcmp(symbol, "cuMemMap") == 0) {
+      g_realCuMemMap.store(reinterpret_cast<FnCuMemMap>(realSym), std::memory_order_relaxed);
+      return reinterpret_cast<void*>(&vcomm_hook_cuMemMap);
+    }
+  }
+  return realSym;
+}
+
+using FnCudaMalloc = cudaError_t (*)(void**, size_t);
+using FnCudaFree = cudaError_t (*)(void*);
+using FnCudaIpcGet = cudaError_t (*)(cudaIpcMemHandle_t*, void*);
+using FnCudaIpcOpen = cudaError_t (*)(void**, cudaIpcMemHandle_t, unsigned int);
+using FnCudaIpcClose = cudaError_t (*)(void*);
+
+cudaError_t cudaMalloc(void** devPtr, size_t size) {
+  static FnCudaMalloc realFn = nullptr;
+  if (!realFn) realFn = resolveNextSym<FnCudaMalloc>("cudaMalloc");
+  if (g_epInitBufId > 0 && g_epRemainingCudaMallocs > 0 && g_epHookBypass == 0 && devPtr != nullptr && size > 0) {
+    EpBypassGuard guard;
+    g_epRemainingCudaMallocs--;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    size_t gran = 2ULL << 20;
+    CUmemGenericAllocationHandle h = 0;
+    if (createGdrVmmHandle(dev, size, &h, &gran) == CUDA_SUCCESS) {
+      size_t aligned = alignUpSz(size, gran);
+      CUdeviceptr va = 0;
+      if (cuMemAddressReserve(&va, aligned, gran, 0, 0) == CUDA_SUCCESS) {
+        if (cuMemMap(va, aligned, 0, h, 0) == CUDA_SUCCESS) {
+          setLocalAndPeerAccess(va, aligned, dev);
+          auto ent = std::make_unique<EpLocalVmmAlloc>();
+          ent->buffer_id = g_epInitBufId;
+          ent->cuda_dev = dev;
+          ent->va = va;
+          ent->requested_size = size;
+          ent->aligned_size = aligned;
+          ent->handle = h;
+          *devPtr = reinterpret_cast<void*>(va);
+          std::lock_guard<std::mutex> lk(g_epMtx);
+          g_epLocalAllocs.push_back(std::move(ent));
+          return cudaSuccess;
+        }
+        cuMemAddressFree(va, aligned);
+      }
+      cuMemRelease(h);
+    }
+  }
+  return realFn ? realFn(devPtr, size) : cudaErrorInitializationError;
+}
+
+cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr) {
+  static FnCudaIpcGet realFn = nullptr;
+  if (!realFn) realFn = resolveNextSym<FnCudaIpcGet>("cudaIpcGetMemHandle");
+  if (handle != nullptr && devPtr != nullptr) {
+    EpBypassGuard guard;
+    std::unique_lock<std::mutex> lk(g_epMtx);
+    for (auto& ent : g_epLocalAllocs) {
+      if (ent->va == (CUdeviceptr)devPtr) {
+        if (ent->export_uid == 0) {
+          lk.unlock();
+          ensureFdServerStarted();
+          lk.lock();
+          int shareFd = -1;
+          if (cuMemExportToShareableHandle(&shareFd, ent->handle, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) !=
+                  CUDA_SUCCESS ||
+              shareFd < 0) {
+            return cudaErrorNotSupported;
+          }
+          uint64_t uid = g_epUidGen.fetch_add(1, std::memory_order_relaxed);
+          EpExportSlot slot = {};
+          slot.alloc_uid = uid;
+          slot.share_fd = shareFd;
+          slot.local_va = ent->va;
+          slot.aligned_size = ent->aligned_size;
+          slot.buffer_id = ent->buffer_id;
+          g_epExports[uid] = slot;
+          ent->export_uid = uid;
+          // DeepEP legacy Buffer stores 160B of device pointer tables & barrier signals at the tail of buffer_ptrs[nvl_rank]
+          ent->stateful_tail_bytes = std::min<size_t>(ent->requested_size, 256);
+        }
+        VCommEpIpcWire wire = {};
+        wire.magic = VCOMM_EP_IPC_MAGIC;
+        wire.alloc_uid = ent->export_uid;
+        wire.aligned_size = ent->aligned_size;
+        wire.owner_pid = (int32_t)getpid();
+        wire.buffer_id = ent->buffer_id;
+        memcpy(handle, &wire, sizeof(wire));
+        return cudaSuccess;
+      }
+    }
+  }
+  return realFn ? realFn(handle, devPtr) : cudaErrorInitializationError;
+}
+
+cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags) {
+  static FnCudaIpcOpen realFn = nullptr;
+  if (!realFn) realFn = resolveNextSym<FnCudaIpcOpen>("cudaIpcOpenMemHandle");
+  VCommEpIpcWire wire = {};
+  memcpy(&wire, &handle, sizeof(wire));
+  if (wire.magic == VCOMM_EP_IPC_MAGIC && devPtr != nullptr) {
+    EpBypassGuard guard;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    size_t gran = 2ULL << 20;
+    (void)createGdrVmmHandle(dev, wire.aligned_size, nullptr, &gran);
+
+    CUmemGenericAllocationHandle impH = 0;
+    if (wire.owner_pid == (int32_t)getpid()) {
+      std::lock_guard<std::mutex> lk(g_epMtx);
+      for (const auto& ent : g_epLocalAllocs) {
+        if (ent->export_uid == wire.alloc_uid) {
+          if (cuMemRetainAllocationHandle(&impH, (void*)ent->va) != CUDA_SUCCESS) return cudaErrorMapBufferObjectFailed;
+          break;
+        }
+      }
+    } else {
+      int recvFd = requestFdFromPeerUds(wire.owner_pid, wire.alloc_uid);
+      if (recvFd < 0) return cudaErrorInvalidResourceHandle;
+      CUresult cr = cuMemImportFromShareableHandle(&impH, (void*)(uintptr_t)recvFd,
+                                                   CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+      close(recvFd);
+      if (cr != CUDA_SUCCESS) return cudaErrorMapBufferObjectFailed;
+    }
+    if (impH == 0) return cudaErrorInvalidResourceHandle;
+
+    CUdeviceptr peerVa = 0;
+    if (cuMemAddressReserve(&peerVa, wire.aligned_size, gran, 0, 0) != CUDA_SUCCESS) {
+      cuMemRelease(impH);
+      return cudaErrorMemoryAllocation;
+    }
+    if (cuMemMap(peerVa, wire.aligned_size, 0, impH, 0) != CUDA_SUCCESS) {
+      cuMemAddressFree(peerVa, wire.aligned_size);
+      cuMemRelease(impH);
+      return cudaErrorMapBufferObjectFailed;
+    }
+    setLocalAndPeerAccess(peerVa, wire.aligned_size, dev);
+    cuMemRelease(impH); // Mapping retains reference until cuMemUnmap
+
+    EpPeerImport pi = {};
+    int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+    pi.buffer_id = (curBufId > 0) ? curBufId : wire.buffer_id;
+    pi.cuda_dev = dev;
+    pi.peer_va = peerVa;
+    pi.aligned_size = wire.aligned_size;
+    pi.map_offset = 0;
+    pi.owner_pid = wire.owner_pid;
+    pi.alloc_uid = wire.alloc_uid;
+    pi.from_cuda_ipc = true;
+    {
+      std::lock_guard<std::mutex> lk(g_epMtx);
+      g_epPeerImports.push_back(pi);
+    }
+    *devPtr = reinterpret_cast<void*>(peerVa);
+    return cudaSuccess;
+  }
+  return realFn ? realFn(devPtr, handle, flags) : cudaErrorInitializationError;
+}
+
+cudaError_t cudaIpcCloseMemHandle(void* devPtr) {
+  static FnCudaIpcClose realFn = nullptr;
+  if (!realFn) realFn = resolveNextSym<FnCudaIpcClose>("cudaIpcCloseMemHandle");
+  if (devPtr != nullptr) {
+    EpBypassGuard guard;
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    for (auto it = g_epPeerImports.begin(); it != g_epPeerImports.end(); ++it) {
+      if (it->from_cuda_ipc && it->peer_va == (CUdeviceptr)devPtr) {
+        if (!it->unmapped) cuMemUnmap(it->peer_va, it->aligned_size);
+        cuMemAddressFree(it->peer_va, it->aligned_size);
+        g_epPeerImports.erase(it);
+        return cudaSuccess;
+      }
+    }
+  }
+  return realFn ? realFn(devPtr) : cudaErrorInitializationError;
+}
+
+cudaError_t cudaFree(void* devPtr) {
+  static FnCudaFree realFn = nullptr;
+  if (!realFn) realFn = resolveNextSym<FnCudaFree>("cudaFree");
+  if (devPtr != nullptr) {
+    EpBypassGuard guard;
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    for (auto it = g_epLocalAllocs.begin(); it != g_epLocalAllocs.end(); ++it) {
+      if ((*it)->va == (CUdeviceptr)devPtr) {
+        EpLocalVmmAlloc* ent = it->get();
+        if (ent->export_uid != 0) {
+          auto eit = g_epExports.find(ent->export_uid);
+          if (eit != g_epExports.end()) {
+            if (eit->second.share_fd >= 0) close(eit->second.share_fd);
+            g_epExports.erase(eit);
+          }
+        }
+        if (ent->host_tail_backup) cudaFreeHost(ent->host_tail_backup);
+        if (!ent->unmapped) {
+          cuMemUnmap(ent->va, ent->aligned_size);
+          if (ent->handle != 0) cuMemRelease(ent->handle);
+        }
+        cuMemAddressFree(ent->va, ent->aligned_size);
+        g_epLocalAllocs.erase(it);
+        return cudaSuccess;
+      }
+    }
+  }
+  return realFn ? realFn(devPtr) : cudaErrorInitializationError;
+}
 
 // =========================================================================
 // Interposed NCCL Lifecycle Symbols (LD_PRELOAD)
@@ -320,7 +1227,7 @@ ncclResult_t ncclCommAbort(ncclComm_t comm) {
 }
 
 // =========================================================================
-// Python / C-ABI Control Plane for ProcessGroupNCCL / veRL / slime
+// Python / C-ABI Control Plane for ProcessGroupNCCL
 // =========================================================================
 
 struct VCommTrackedCommInfo {
@@ -616,6 +1523,376 @@ int vcomm_pg_get_stats(int deviceId, uint64_t* outTotalBytes, uint64_t* outSuspe
   if (outArenaBytes) *outArenaBytes = arena;
   if (outActiveComms) *outActiveComms = nAct;
   if (outSuspendedComms) *outSuspendedComms = nSusp;
+  return 0;
+}
+
+// =========================================================================
+// Python / C-ABI Control Plane for Real DeepEP V1 (NVSHMEM + NVLink IPC)
+// =========================================================================
+
+struct VCommEpInodeEntry {
+  int32_t owner_pid;
+  int32_t reserved;
+  uint64_t alloc_uid;
+  uint64_t init_inode;
+};
+
+int vcomm_deepep_enter_init(int bufferId, int expectedCudaMallocs) {
+  if (bufferId <= 0) return -1;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  {
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    EpBufferMeta& meta = g_epBuffers[bufferId];
+    meta.buffer_id = bufferId;
+    meta.cuda_dev = dev;
+  }
+  g_epInitBufId = bufferId;
+  g_epRemainingCudaMallocs = expectedCudaMallocs;
+  return 0;
+}
+
+int vcomm_deepep_exit_init() {
+  g_epInitBufId = 0;
+  g_epRemainingCudaMallocs = 0;
+  return 0;
+}
+
+int vcomm_deepep_bind_rdma_scratch(int bufferId, uint64_t rdmaPtr, uint64_t rdmaBytes) {
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  auto it = g_epBuffers.find(bufferId);
+  if (it == g_epBuffers.end()) return -1;
+  it->second.rdma_scratch_ptr = (uintptr_t)rdmaPtr;
+  it->second.rdma_scratch_bytes = (size_t)rdmaBytes;
+  return 0;
+}
+
+int vcomm_deepep_get_export_inodes(int bufferId, VCommEpInodeEntry* outEntries, int maxEntries) {
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  int cnt = 0;
+  int myPid = (int)getpid();
+  for (const auto& kv : g_epExports) {
+    if (kv.second.buffer_id == bufferId && kv.second.init_inode != 0) {
+      if (outEntries && cnt < maxEntries) {
+        outEntries[cnt].owner_pid = myPid;
+        outEntries[cnt].reserved = 0;
+        outEntries[cnt].alloc_uid = kv.second.alloc_uid;
+        outEntries[cnt].init_inode = kv.second.init_inode;
+      }
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
+int vcomm_deepep_resolve_import_inodes(int bufferId, const VCommEpInodeEntry* allEntries, int nEntries) {
+  if (!allEntries || nEntries <= 0) return 0;
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  int matched = 0;
+  for (auto& pi : g_epPeerImports) {
+    if (pi.buffer_id != bufferId || pi.from_cuda_ipc || pi.alloc_uid != 0) continue;
+    for (int i = 0; i < nEntries; i++) {
+      if (allEntries[i].init_inode == pi.init_inode) {
+        pi.owner_pid = allEntries[i].owner_pid;
+        pi.alloc_uid = allEntries[i].alloc_uid;
+        matched++;
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+// Phase 1 of Pause (before intra-group barrier): unmap all peer-imported VMM ranges
+int vcomm_deepep_pause_unmap_peers(int bufferId) {
+  EpBypassGuard guard;
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  auto bit = g_epBuffers.find(bufferId);
+  if (bit == g_epBuffers.end()) return -1;
+  if (bit->second.paused) return 0;
+  cudaSetDevice(bit->second.cuda_dev);
+  cudaDeviceSynchronize();
+
+  for (auto& pi : g_epPeerImports) {
+    if (pi.buffer_id == bufferId && !pi.unmapped) {
+      cuMemUnmap(pi.peer_va, pi.aligned_size);
+      pi.unmapped = true;
+    }
+  }
+  return 0;
+}
+
+// Phase 2 of Pause (after intra-group barrier): backup tiny headers/prefixes, fence MKeys, release 100% HBM
+int vcomm_deepep_pause_release_local(int bufferId, uint64_t* outReclaimedBytes, double* outElapsedUs) {
+  EpBypassGuard guard;
+  double t0 = nowUs();
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  auto bit = g_epBuffers.find(bufferId);
+  if (bit == g_epBuffers.end()) return -1;
+  if (bit->second.paused) return 0;
+  cudaSetDevice(bit->second.cuda_dev);
+  cudaDeviceSynchronize();
+
+  uint64_t reclaimed = 0;
+
+  // 1. Local NVLink IPC & workspace VMM allocations
+  for (auto& ent : g_epLocalAllocs) {
+    if (ent->buffer_id != bufferId || ent->unmapped) continue;
+    if (ent->stateful_tail_bytes > 0) {
+      if (!ent->host_tail_backup) {
+        cudaHostAlloc(&ent->host_tail_backup, ent->stateful_tail_bytes, cudaHostAllocDefault);
+      }
+      if (ent->host_tail_backup) {
+        size_t off = ent->requested_size - ent->stateful_tail_bytes;
+        cudaMemcpy(ent->host_tail_backup, reinterpret_cast<const char*>(ent->va) + off, ent->stateful_tail_bytes,
+                   cudaMemcpyDeviceToHost);
+      }
+    }
+    if (ent->export_uid != 0) {
+      auto eit = g_epExports.find(ent->export_uid);
+      if (eit != g_epExports.end() && eit->second.share_fd >= 0) {
+        close(eit->second.share_fd);
+        eit->second.share_fd = -1;
+      }
+    }
+    cuMemUnmap(ent->va, ent->aligned_size);
+    if (ent->handle != 0) {
+      cuMemRelease(ent->handle);
+      ent->handle = 0;
+    }
+    ent->unmapped = true;
+    reclaimed += ent->aligned_size;
+  }
+
+  // 2. NVSHMEM symmetric VMM heap chunks + ConnectX-7 VA-based Indirect MKeys
+  uintptr_t scratchLo = bit->second.rdma_scratch_ptr;
+  uintptr_t scratchHi = scratchLo + bit->second.rdma_scratch_bytes;
+  for (auto& ch : g_epNvshmemChunks) {
+    if (ch->buffer_id != bufferId || ch->unmapped) continue;
+    uintptr_t cLo = (uintptr_t)ch->va_base;
+    uintptr_t cHi = cLo + ch->size;
+
+    // Backup NVSHMEM internal pSync / team header prefix [cLo, min(cHi, scratchLo))
+    size_t pref = 0;
+    if (scratchLo > cLo) {
+      pref = std::min<size_t>(ch->size, (size_t)(scratchLo - cLo));
+    } else if (scratchLo == 0) {
+      pref = std::min<size_t>(ch->size, 16ULL << 20); // Conservative fallback if scratch range unbound
+    }
+    ch->prefix_bytes = pref;
+    if (pref > 0) {
+      if (!ch->host_prefix_buf) cudaHostAlloc(&ch->host_prefix_buf, pref, cudaHostAllocDefault);
+      if (ch->host_prefix_buf) {
+        cudaMemcpy(ch->host_prefix_buf, reinterpret_cast<const void*>(cLo), pref, cudaMemcpyDeviceToHost);
+      }
+    }
+
+    // Backup optional shrink mask/sync tail right after scratchHi (up to 1 MiB)
+    ch->suffix_bytes = 0;
+    if (scratchHi >= cLo && scratchHi < cHi) {
+      size_t suff = std::min<size_t>(cHi - scratchHi, 1ULL << 20);
+      ch->suffix_offset = scratchHi - cLo;
+      ch->suffix_bytes = suff;
+      if (!ch->host_suffix_buf) cudaHostAlloc(&ch->host_suffix_buf, suff, cudaHostAllocDefault);
+      if (ch->host_suffix_buf) {
+        cudaMemcpy(ch->host_suffix_buf, reinterpret_cast<const void*>(scratchHi), suff, cudaMemcpyDeviceToHost);
+      }
+    }
+
+    // Fence ConnectX-7 Indirect MKey (~1.5 us Local_Inv) & unpin leaf dma-buf MR
+    if (vcommSymmMrSuspendRange(reinterpret_cast<void*>(ch->va_base), ch->size) != VCOMM_SUCCESS) {
+      return -2;
+    }
+
+    if (ch->export_uid != 0) {
+      auto eit = g_epExports.find(ch->export_uid);
+      if (eit != g_epExports.end() && eit->second.share_fd >= 0) {
+        close(eit->second.share_fd);
+        eit->second.share_fd = -1;
+      }
+    }
+
+    CUmemGenericAllocationHandle origH = 0;
+    if (cuMemRetainAllocationHandle(&origH, reinterpret_cast<void*>(ch->va_base)) == CUDA_SUCCESS) {
+      cuMemRelease(origH);
+      cuMemUnmap(ch->va_base, ch->size);
+      ch->owner_held_handle_ref = (cuMemRelease(origH) == CUDA_SUCCESS);
+    } else {
+      cuMemUnmap(ch->va_base, ch->size);
+    }
+    ch->unmapped = true;
+    reclaimed += ch->size;
+  }
+
+  bit->second.paused = true;
+  double dt = nowUs() - t0;
+  bit->second.last_pause_us = dt;
+  if (outReclaimedBytes) *outReclaimedBytes = reclaimed;
+  if (outElapsedUs) *outElapsedUs = dt;
+  return 0;
+}
+
+// Phase 1 of Resume (before intra-group barrier): remap local VAs, export fresh FDs, UMR-rebind Indirect MKeys
+int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* outElapsedUs) {
+  EpBypassGuard guard;
+  double t0 = nowUs();
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  auto bit = g_epBuffers.find(bufferId);
+  if (bit == g_epBuffers.end()) return -1;
+  if (!bit->second.paused) return 0;
+  cudaSetDevice(bit->second.cuda_dev);
+
+  uint64_t restored = 0;
+
+  // 1. Remap local NVLink IPC & workspace VMM allocations at exact original VAs
+  for (auto& ent : g_epLocalAllocs) {
+    if (ent->buffer_id != bufferId || !ent->unmapped) continue;
+    CUmemGenericAllocationHandle newH = 0;
+    if (createGdrVmmHandle(ent->cuda_dev, ent->aligned_size, &newH, nullptr) != CUDA_SUCCESS) return -2;
+    if (cuMemMap(ent->va, ent->aligned_size, 0, newH, 0) != CUDA_SUCCESS) {
+      cuMemRelease(newH);
+      return -3;
+    }
+    setLocalAndPeerAccess(ent->va, ent->aligned_size, ent->cuda_dev);
+    cudaMemset(reinterpret_cast<void*>(ent->va), 0, ent->aligned_size);
+    if (ent->stateful_tail_bytes > 0 && ent->host_tail_backup != nullptr) {
+      size_t off = ent->requested_size - ent->stateful_tail_bytes;
+      cudaMemcpy(reinterpret_cast<char*>(ent->va) + off, ent->host_tail_backup, ent->stateful_tail_bytes,
+                 cudaMemcpyHostToDevice);
+    }
+    ent->handle = newH;
+    if (ent->export_uid != 0) {
+      int newFd = -1;
+      if (cuMemExportToShareableHandle(&newFd, newH, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) != CUDA_SUCCESS ||
+          newFd < 0) {
+        return -4;
+      }
+      g_epExports[ent->export_uid].share_fd = newFd;
+    }
+    ent->unmapped = false;
+    restored += ent->aligned_size;
+  }
+
+  // 2. Remap NVSHMEM symmetric VMM heap chunks & locally UMR-rebind Indirect MKeys (0 B RKey exchange!)
+  for (auto& ch : g_epNvshmemChunks) {
+    if (ch->buffer_id != bufferId || !ch->unmapped) continue;
+    CUmemGenericAllocationHandle newH = 0;
+    if (createGdrVmmHandle(ch->cuda_dev, ch->size, &newH, nullptr) != CUDA_SUCCESS) return -5;
+    if (cuMemMap(ch->va_base, ch->size, 0, newH, 0) != CUDA_SUCCESS) {
+      cuMemRelease(newH);
+      return -6;
+    }
+    setLocalAndPeerAccess(ch->va_base, ch->size, ch->cuda_dev);
+    cudaMemset(reinterpret_cast<void*>(ch->va_base), 0, ch->size);
+
+    if (ch->prefix_bytes > 0 && ch->host_prefix_buf != nullptr) {
+      cudaMemcpy(reinterpret_cast<void*>(ch->va_base), ch->host_prefix_buf, ch->prefix_bytes, cudaMemcpyHostToDevice);
+    }
+    if (ch->suffix_bytes > 0 && ch->host_suffix_buf != nullptr) {
+      cudaMemcpy(reinterpret_cast<char*>(ch->va_base) + ch->suffix_offset, ch->host_suffix_buf, ch->suffix_bytes,
+                 cudaMemcpyHostToDevice);
+    }
+
+    if (ch->export_uid != 0) {
+      int newFd = -1;
+      if (cuMemExportToShareableHandle(&newFd, newH, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) == CUDA_SUCCESS &&
+          newFd >= 0) {
+        g_epExports[ch->export_uid].share_fd = newFd;
+      }
+    }
+    if (!ch->owner_held_handle_ref) {
+      cuMemRelease(newH);
+    }
+
+    if (vcommSymmMrResumeRange(reinterpret_cast<void*>(ch->va_base), ch->size) != VCOMM_SUCCESS) {
+      return -7;
+    }
+    ch->unmapped = false;
+    restored += ch->size;
+  }
+
+  cudaDeviceSynchronize();
+  double dt = nowUs() - t0;
+  bit->second.last_resume_us = dt;
+  if (outRestoredBytes) *outRestoredBytes = restored;
+  if (outElapsedUs) *outElapsedUs = dt;
+  return 0;
+}
+
+// Phase 2 of Resume (after intra-group barrier): re-import intra-node peer FDs at exact original peer VAs
+int vcomm_deepep_resume_peers(int bufferId) {
+  EpBypassGuard guard;
+  std::vector<EpPeerImport> todo;
+  int cudaDev = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    auto bit = g_epBuffers.find(bufferId);
+    if (bit == g_epBuffers.end()) return -1;
+    cudaDev = bit->second.cuda_dev;
+    for (const auto& pi : g_epPeerImports) {
+      if (pi.buffer_id == bufferId && pi.unmapped && pi.alloc_uid != 0) {
+        todo.push_back(pi);
+      }
+    }
+  }
+
+  cudaSetDevice(cudaDev);
+  for (const auto& pi : todo) {
+    CUmemGenericAllocationHandle impH = 0;
+    if (pi.owner_pid == (int)getpid()) {
+      std::lock_guard<std::mutex> lk(g_epMtx);
+      auto eit = g_epExports.find(pi.alloc_uid);
+      if (eit == g_epExports.end() ||
+          cuMemRetainAllocationHandle(&impH, reinterpret_cast<void*>(eit->second.local_va)) != CUDA_SUCCESS) {
+        return -2;
+      }
+    } else {
+      int recvFd = requestFdFromPeerUds(pi.owner_pid, pi.alloc_uid);
+      if (recvFd < 0) return -3;
+      CUresult cr = cuMemImportFromShareableHandle(&impH, (void*)(uintptr_t)recvFd,
+                                                   CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+      close(recvFd);
+      if (cr != CUDA_SUCCESS) return -4;
+    }
+    if (cuMemMap(pi.peer_va, pi.aligned_size, pi.map_offset, impH, 0) != CUDA_SUCCESS) {
+      cuMemRelease(impH);
+      return -5;
+    }
+    setLocalAndPeerAccess(pi.peer_va, pi.aligned_size, pi.cuda_dev);
+    cuMemRelease(impH);
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    for (auto& pi : g_epPeerImports) {
+      if (pi.buffer_id == bufferId) pi.unmapped = false;
+    }
+    auto bit = g_epBuffers.find(bufferId);
+    if (bit != g_epBuffers.end()) bit->second.paused = false;
+  }
+  return 0;
+}
+
+int vcomm_deepep_get_buffer_stats(int bufferId, uint64_t* outLocalBytes, uint64_t* outNvshmemBytes,
+                                  uint64_t* outPeerBytes, int* outIsPaused) {
+  std::lock_guard<std::mutex> lk(g_epMtx);
+  uint64_t locB = 0, nvB = 0, peerB = 0;
+  for (const auto& ent : g_epLocalAllocs) {
+    if (ent->buffer_id == bufferId) locB += ent->aligned_size;
+  }
+  for (const auto& ch : g_epNvshmemChunks) {
+    if (ch->buffer_id == bufferId) nvB += ch->size;
+  }
+  for (const auto& pi : g_epPeerImports) {
+    if (pi.buffer_id == bufferId) peerB += pi.aligned_size;
+  }
+  int paused = 0;
+  auto bit = g_epBuffers.find(bufferId);
+  if (bit != g_epBuffers.end() && bit->second.paused) paused = 1;
+  if (outLocalBytes) *outLocalBytes = locB;
+  if (outNvshmemBytes) *outNvshmemBytes = nvB;
+  if (outPeerBytes) *outPeerBytes = peerB;
+  if (outIsPaused) *outIsPaused = paused;
   return 0;
 }
 

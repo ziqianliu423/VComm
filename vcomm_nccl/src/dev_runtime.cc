@@ -25,7 +25,15 @@
 #include "gin/gin_host.h"
 #endif
 #include "argcheck.h"
+#include "register.h"
+#ifndef VCOMM_POOL_NO_VERBS_INCLUDE
+#define VCOMM_POOL_NO_VERBS_INCLUDE
+#endif
+#include "vcomm_pool.h"
+#include <algorithm>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 
 int64_t ncclParamEnqueueRearchEnable();
 
@@ -990,28 +998,33 @@ static void symMemoryDropRef(struct ncclComm* comm, struct ncclDevrMemory* mem) 
     bool counted = mem->winFlags & NCCL_WIN_CFT_COUNTED;
     ncclCftLeId leUcSelf =
       devr->le[counted].baseId == NCCL_LE_ID_INVALID ? NCCL_LE_ID_INVALID : devr->le[counted].baseId + devr->cftSelf;
-    symUnbindTeamLe(comm, mem, leUcSelf);
-    for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
-      symUnbindTeamMemory(comm, t, mem);
-      symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
-    }
-    if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
-      for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
-        symMemoryUnmapLsaRank(devr, mem, rank);
+    if (!mem->vcommSuspended) {
+      symUnbindTeamLe(comm, mem, leUcSelf);
+      for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+        symUnbindTeamMemory(comm, t, mem);
+        symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
       }
-    } else {
-      symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
+      if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
+        for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
+          symMemoryUnmapLsaRank(devr, mem, rank);
+        }
+      } else {
+        symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
+      }
     }
 
     ncclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->lsaMaxSize);
-    for (int segment = 0; segment < mem->numSegments; segment++) {
-      CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
+    if (!mem->vcommSuspended) {
+      for (int segment = 0; segment < mem->numSegments; segment++) {
+        if (mem->memHandles[segment] != 0) CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
+      }
     }
 
     struct ncclDevrMemory** ptr = &devr->memHead;
     while (*ptr != mem) ptr = &(*ptr)->next;
     *ptr = mem->next; // Remove from list.
 
+    free(mem->vcommHostBackup);
     free(mem->ginSegmentInfos);
     free(mem->lsaNumSegments);
     free(mem->segmentSizes);
@@ -2529,4 +2542,367 @@ static void listRemove(Obj* list, int* count, int index) {
     list[i] = list[i + 1];
   }
   *count -= 1;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// VComm Symmetric Window & GIN/GDAKI/RMA Offload Engine
+////////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+struct VCommExtSymSegment {
+  CUdeviceptr base = 0;
+  size_t size = 0;
+  int cudaDev = 0;
+  CUdevice cuDev = 0;
+  CUmemAllocationHandleType handleType = CU_MEM_HANDLE_TYPE_NONE;
+  int gpuDirectRdma = 0;
+  int activeMemRefs = 0;
+  bool unmapped = false;
+  void* hostHeaderBackup = nullptr;
+  size_t headerBytes = 0;
+};
+
+static std::mutex g_vcommSymSegMtx;
+static std::unordered_map<uint64_t, VCommExtSymSegment> g_vcommSymSegs;
+
+static void vcommSetPeerAccessForSymSegment(CUdeviceptr addr, size_t size, int ownerCudaDev) {
+  int nDevs = 0;
+  if (cudaGetDeviceCount(&nDevs) != cudaSuccess || nDevs <= 0) nDevs = 1;
+  CUmemAccessDesc desc = {};
+  desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  for (int d = 0; d < nDevs; d++) {
+    int canAccess = 0;
+    if (d == ownerCudaDev || (cudaDeviceCanAccessPeer(&canAccess, d, ownerCudaDev) == cudaSuccess && canAccess)) {
+      desc.location.id = d;
+      (void)cuMemSetAccess(addr, size, &desc, 1);
+    }
+  }
+}
+
+static ncclResult_t vcommCreateDeviceSegmentHandle(size_t size, int cudaDev, CUmemAllocationHandleType reqHandleType,
+                                                   int gpuDirectRdma, CUmemGenericAllocationHandle* outHandle) {
+  CUdevice cuDev = 0;
+  CUCHECK(cuDeviceGet(&cuDev, cudaDev));
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = cuDev;
+  prop.requestedHandleTypes = reqHandleType;
+  if (gpuDirectRdma) prop.allocFlags.gpuDirectRDMACapable = 1;
+
+#if CUDART_VERSION >= 12030
+  if (prop.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) {
+    CUresult err = CUPFN(cuMemCreate(outHandle, size, &prop, 0));
+    if (err == CUDA_ERROR_NOT_PERMITTED || err == CUDA_ERROR_NOT_SUPPORTED) {
+      prop.requestedHandleTypes =
+          (CUmemAllocationHandleType)(prop.requestedHandleTypes & ~CU_MEM_HANDLE_TYPE_FABRIC);
+      CUCHECK(cuMemCreate(outHandle, size, &prop, 0));
+      return ncclSuccess;
+    } else if (err == CUDA_SUCCESS) {
+      return ncclSuccess;
+    }
+  }
+#endif
+  CUCHECK(cuMemCreate(outHandle, size, &prop, 0));
+  return ncclSuccess;
+}
+
+} // namespace
+
+ncclResult_t ncclDevrTryFreeSuspendedUserMem(void* ptr) {
+  if (ptr == nullptr) return ncclInvalidArgument;
+  std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
+  auto it = g_vcommSymSegs.find((uint64_t)(uintptr_t)ptr);
+  if (it == g_vcommSymSegs.end() || !it->second.unmapped) return ncclInvalidUsage;
+  size_t totalSize = it->second.size;
+  CUdeviceptr cur = it->second.base;
+  free(it->second.hostHeaderBackup);
+  g_vcommSymSegs.erase(it);
+  // Also erase any contiguous multi-segment entries starting right after cur
+  while (true) {
+    auto nit = g_vcommSymSegs.find((uint64_t)(cur + totalSize));
+    if (nit == g_vcommSymSegs.end() || !nit->second.unmapped) break;
+    totalSize += nit->second.size;
+    free(nit->second.hostHeaderBackup);
+    g_vcommSymSegs.erase(nit);
+  }
+  CUCHECKIGNORE(cuMemAddressFree(cur, totalSize));
+  return ncclSuccess;
+}
+
+void ncclDevrWindowMemStats(struct ncclComm* comm, uint64_t* outTotalBytes, uint64_t* outSuspendableBytes) {
+  uint64_t totalB = 0;
+  uint64_t suspB = 0;
+  if (comm != nullptr && comm->devrState.bigSize != 0) {
+    std::vector<uint64_t> seenAddrs;
+    for (struct ncclDevrMemory* mem = comm->devrState.memHead; mem != nullptr; mem = mem->next) {
+      if (mem->globalHasSysmemSegment || mem->primaryAddr == nullptr) continue;
+      uint64_t addr = (uint64_t)(uintptr_t)mem->primaryAddr;
+      if (std::find(seenAddrs.begin(), seenAddrs.end(), addr) != seenAddrs.end()) continue;
+      seenAddrs.push_back(addr);
+      totalB += mem->size;
+      suspB += mem->size;
+    }
+  }
+  if (outTotalBytes) *outTotalBytes = totalB;
+  if (outSuspendableBytes) *outSuspendableBytes = suspB;
+}
+
+ncclResult_t ncclDevrSuspendWindowsBatch(struct ncclComm** comms, int nComms) {
+  if (nComms <= 0 || comms == nullptr) return ncclSuccess;
+  const char* offEnv = getenv("VCOMM_POOL_ENABLE_OFFLOAD");
+  if (offEnv && *offEnv && atoi(offEnv) == 0) return ncclSuccess;
+
+  cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
+  ncclResult_t ret = ncclSuccess;
+
+  std::vector<uint64_t> candidateExtBases;
+  for (int k = 0; k < nComms; k++) {
+    struct ncclComm* comm = comms[k];
+    if (comm == nullptr || comm->devrState.bigSize == 0 || comm->devrState.memHead == nullptr) continue;
+    struct ncclDevrState* devr = &comm->devrState;
+
+    // 1. Evict comm->regCache entries created by ncclCommWindowRegister so no stale dma-buf MR pins HBM
+    for (int w = 0; w < devr->winSortedCount; w++) {
+      struct ncclDevrWindow* winHost = devr->winSorted[w].win;
+      if (winHost != nullptr && winHost->localRegHandle != nullptr) {
+        NCCLCHECKGOTO(ncclRegEvictForSuspend(comm, winHost->localRegHandle), ret, exit);
+      }
+    }
+
+    // 2. Fence RDMA Indirect MKeys, unbind NVLS multicast, unmap LSA flat VA, and release window handles
+    for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
+      if (mem->vcommSuspended || mem->globalHasSysmemSegment) continue;
+
+      void* selfFlatAddr = (char*)devr->lsaFlatBase + devr->lsaDomainSelf * devr->bigSize + mem->bigOffset;
+      mem->vcommHasExtUserMapping = (mem->primaryAddr != nullptr && mem->primaryAddr != selfFlatAddr);
+
+      if (vcommSymmMrSuspendRange(mem->primaryAddr, mem->size) != VCOMM_SUCCESS) {
+        ret = ncclInternalError;
+        goto exit;
+      }
+
+      for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+        NCCLCHECKGOTO(symUnbindTeamMemory(comm, t, mem), ret, exit);
+      }
+
+      if (mem->vcommHasExtUserMapping) {
+        std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
+        size_t off = 0;
+        for (int s = 0; s < mem->numSegments; s++) {
+          CUdeviceptr segBase = (CUdeviceptr)((char*)mem->primaryAddr + off);
+          size_t segSize = mem->segmentSizes[s];
+          auto& entry = g_vcommSymSegs[(uint64_t)segBase];
+          if (entry.base == 0) {
+            CUmemAllocationProp prop = {};
+            if (mem->memHandles[s] != 0) {
+              (void)cuMemGetAllocationPropertiesFromHandle(&prop, mem->memHandles[s]);
+            }
+            entry.base = segBase;
+            entry.size = segSize;
+            entry.cudaDev = comm->cudaDev;
+            entry.handleType = (prop.requestedHandleTypes != CU_MEM_HANDLE_TYPE_NONE) ? prop.requestedHandleTypes
+                                                                                      : ncclCuMemHandleType;
+            entry.gpuDirectRdma = prop.allocFlags.gpuDirectRDMACapable ? 1 : (comm->ginState.supported ? 1 : 0);
+            int gdrAttr = 0;
+            CUdevice cuDev = 0;
+            if (cuDeviceGet(&cuDev, comm->cudaDev) == CUDA_SUCCESS &&
+                cuDeviceGetAttribute(&gdrAttr, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cuDev) ==
+                    CUDA_SUCCESS &&
+                gdrAttr) {
+              entry.gpuDirectRdma = 1;
+            }
+            int fabAttr = 0;
+#if CUDART_VERSION >= 12030
+            if (cuDeviceGet(&cuDev, comm->cudaDev) == CUDA_SUCCESS &&
+                CUPFN(cuDeviceGetAttribute(&fabAttr, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, cuDev)) ==
+                    CUDA_SUCCESS &&
+                fabAttr) {
+              entry.handleType =
+                  (CUmemAllocationHandleType)(entry.handleType | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR |
+                                              CU_MEM_HANDLE_TYPE_FABRIC);
+            } else
+#endif
+            {
+              entry.handleType =
+                  (CUmemAllocationHandleType)(entry.handleType | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+            }
+          }
+          if (s == 0 && segSize > 0) {
+            size_t hdrSz = std::min<size_t>(segSize, 2ULL << 20);
+            if (entry.hostHeaderBackup == nullptr || entry.headerBytes < hdrSz) {
+              free(entry.hostHeaderBackup);
+              entry.hostHeaderBackup = malloc(hdrSz);
+              entry.headerBytes = entry.hostHeaderBackup ? hdrSz : 0;
+            }
+            if (entry.hostHeaderBackup != nullptr && entry.headerBytes > 0) {
+              CUDACHECKGOTO(cudaMemcpy(entry.hostHeaderBackup, (const void*)(uintptr_t)segBase, entry.headerBytes,
+                                       cudaMemcpyDeviceToHost),
+                            ret, exit);
+            }
+          }
+          candidateExtBases.push_back((uint64_t)segBase);
+          off += segSize;
+        }
+      } else if (mem->primaryAddr != nullptr && mem->size > 0) {
+        // Internal resourceWindow (ginSignalShadows + hybridLsaBarrier + lsaPeerDelta4G): preserve stateful contents!
+        if (mem->vcommHostBackup == nullptr || mem->vcommHostBackupBytes < mem->size) {
+          free(mem->vcommHostBackup);
+          mem->vcommHostBackup = malloc(mem->size);
+          mem->vcommHostBackupBytes = mem->vcommHostBackup ? mem->size : 0;
+        }
+        if (mem->vcommHostBackup != nullptr && mem->vcommHostBackupBytes == mem->size) {
+          CUDACHECKGOTO(cudaMemcpy(mem->vcommHostBackup, mem->primaryAddr, mem->size, cudaMemcpyDeviceToHost), ret,
+                        exit);
+        }
+      }
+
+      if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
+        for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
+          symMemoryUnmapLsaRank(devr, mem, rank);
+        }
+      } else {
+        symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
+      }
+
+      for (int s = 0; s < mem->numSegments; s++) {
+        if (mem->memHandles[s] != 0) {
+          CUCHECKIGNORE(cuMemRelease(mem->memHandles[s]));
+          mem->memHandles[s] = 0;
+        }
+      }
+      mem->vcommSuspended = true;
+    }
+  }
+
+  // 3. Unmap & release deduplicated external ncclMemAlloc segments so physical HBM drops to 0 B
+  if (!candidateExtBases.empty()) {
+    std::sort(candidateExtBases.begin(), candidateExtBases.end());
+    candidateExtBases.erase(std::unique(candidateExtBases.begin(), candidateExtBases.end()), candidateExtBases.end());
+    std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
+    for (uint64_t key : candidateExtBases) {
+      auto it = g_vcommSymSegs.find(key);
+      if (it == g_vcommSymSegs.end() || it->second.unmapped) continue;
+      CUmemGenericAllocationHandle origH = 0;
+      if (cuMemRetainAllocationHandle(&origH, (void*)(uintptr_t)it->second.base) == CUDA_SUCCESS) {
+        CUCHECKIGNORE(cuMemRelease(origH));
+        CUCHECKIGNORE(cuMemUnmap(it->second.base, it->second.size));
+        CUCHECKIGNORE(cuMemRelease(origH));
+        it->second.unmapped = true;
+      }
+    }
+  }
+
+exit:
+  cudaThreadExchangeStreamCaptureMode(&captureMode);
+  return ret;
+}
+
+ncclResult_t ncclDevrResumeWindowsBatch(struct ncclComm** comms, int nComms) {
+  if (nComms <= 0 || comms == nullptr) return ncclSuccess;
+  const char* offEnv = getenv("VCOMM_POOL_ENABLE_OFFLOAD");
+  if (offEnv && *offEnv && atoi(offEnv) == 0) return ncclSuccess;
+
+  cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
+  ncclResult_t ret = ncclSuccess;
+
+  // 1. Recreate & map deduplicated external ncclMemAlloc segments at their exact original VAs
+  {
+    std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
+    for (auto& kv : g_vcommSymSegs) {
+      VCommExtSymSegment& seg = kv.second;
+      if (!seg.unmapped) continue;
+      // Only resume segments belonging to this batch's CUDA device
+      if (seg.cudaDev != comms[0]->cudaDev) continue;
+      CUmemGenericAllocationHandle newH = 0;
+      NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(seg.size, seg.cudaDev, seg.handleType, seg.gpuDirectRdma, &newH),
+                    ret, exit);
+      if (cuMemMap(seg.base, seg.size, 0, newH, 0) != CUDA_SUCCESS) {
+        CUCHECKIGNORE(cuMemRelease(newH));
+        ret = ncclUnhandledCudaError;
+        goto exit;
+      }
+      vcommSetPeerAccessForSymSegment(seg.base, seg.size, seg.cudaDev);
+      if (seg.hostHeaderBackup != nullptr && seg.headerBytes > 0) {
+        CUDACHECKGOTO(cudaMemcpy((void*)(uintptr_t)seg.base, seg.hostHeaderBackup, seg.headerBytes,
+                                 cudaMemcpyHostToDevice),
+                      ret, exit);
+        if (seg.size > seg.headerBytes) {
+          CUDACHECKGOTO(cudaMemset((char*)(uintptr_t)seg.base + seg.headerBytes, 0, seg.size - seg.headerBytes), ret,
+                        exit);
+        }
+      } else {
+        CUDACHECKGOTO(cudaMemset((void*)(uintptr_t)seg.base, 0, seg.size), ret, exit);
+      }
+      CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
+      seg.unmapped = false;
+    }
+  }
+
+  // 2. Deterministic communicator ordering (by commHash, then ascending mem->registryId) for lockstep LSA AllGather!
+  {
+    std::vector<struct ncclComm*> sortedComms;
+    for (int k = 0; k < nComms; k++) {
+      if (comms[k] != nullptr && comms[k]->devrState.bigSize != 0 && comms[k]->devrState.memHead != nullptr) {
+        sortedComms.push_back(comms[k]);
+      }
+    }
+    std::sort(sortedComms.begin(), sortedComms.end(),
+              [](struct ncclComm* a, struct ncclComm* b) { return a->commHash < b->commHash; });
+
+    for (struct ncclComm* comm : sortedComms) {
+      struct ncclDevrState* devr = &comm->devrState;
+      std::vector<struct ncclDevrMemory*> mems;
+      for (struct ncclDevrMemory* m = devr->memHead; m != nullptr; m = m->next) {
+        if (m->vcommSuspended) mems.push_back(m);
+      }
+      if (mems.empty()) continue;
+      std::sort(mems.begin(), mems.end(),
+                [](struct ncclDevrMemory* a, struct ncclDevrMemory* b) { return a->registryId < b->registryId; });
+
+      for (struct ncclDevrMemory* mem : mems) {
+        size_t off = 0;
+        for (int s = 0; s < mem->numSegments; s++) {
+          if (mem->vcommHasExtUserMapping) {
+            CUCHECKGOTO(cuMemRetainAllocationHandle(&mem->memHandles[s], (char*)mem->primaryAddr + off), ret, exit);
+          } else {
+            int gdr = comm->ginState.supported ? 1 : 0;
+            NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(mem->segmentSizes[s], comm->cudaDev, ncclCuMemHandleType, gdr,
+                                                         &mem->memHandles[s]),
+                          ret, exit);
+          }
+          off += mem->segmentSizes[s];
+        }
+
+        NCCLCHECKGOTO(symMemoryMapLsa(comm, mem), ret, exit);
+        if (!mem->vcommHasExtUserMapping) {
+          if (mem->vcommHostBackup != nullptr && mem->vcommHostBackupBytes == mem->size) {
+            CUDACHECKGOTO(cudaMemcpy(mem->primaryAddr, mem->vcommHostBackup, mem->size, cudaMemcpyHostToDevice), ret,
+                          exit);
+          } else {
+            CUDACHECKGOTO(cudaMemset(mem->primaryAddr, 0, mem->size), ret, exit);
+          }
+          CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
+        }
+
+        for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+          NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, exit);
+        }
+
+        if (vcommSymmMrResumeRange(mem->primaryAddr, mem->size) != VCOMM_SUCCESS) {
+          ret = ncclInternalError;
+          goto exit;
+        }
+        mem->vcommSuspended = false;
+      }
+    }
+  }
+
+exit:
+  cudaThreadExchangeStreamCaptureMode(&captureMode);
+  return ret;
 }

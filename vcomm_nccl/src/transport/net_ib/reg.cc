@@ -114,6 +114,7 @@ ncclResult_t ncclIbRegMr(void* comm, void* data, size_t size, int type, void** m
 
 ncclResult_t ncclIbDeregMrInternal(ncclIbNetCommDevBase* base, ibv_mr* mhandle) {
   if (vcommPoolTryDeregMr(mhandle) == VCOMM_SUCCESS) return ncclSuccess;
+  if (vcommSymmMrDereg(mhandle) == VCOMM_SUCCESS) return ncclSuccess;
   struct ncclIbMrCache* cache = &ncclIbDevs[base->ibDevN].mrCache;
   std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
   for (int i = 0; i < cache->population; i++) {

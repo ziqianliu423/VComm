@@ -1,14 +1,15 @@
 # Builds VComm Python runtime shared libraries:
-#   - lib/libvcomm_pg_hook.so   (LD_PRELOAD PyTorch ProcessGroupNCCL interceptor)
+#   - lib/libvcomm_pg_hook.so   (LD_PRELOAD PyTorch ProcessGroupNCCL + DeepEP V1/V2 interceptor)
 #   - lib/libvcomm_symm_ep.so   (ConnectX-7 mlx5dv Indirect MKey + CUDA VMM DeepEP backend)
 
-CUDA_HOME ?= /usr/local/cuda
-NCCL_HOME ?= ../../vcomm_nccl/build
-CXX       ?= g++
+CUDA_HOME      ?= /usr/local/cuda
+NCCL_HOME      ?= ../../vcomm_nccl/build
+VCOMM_POOL_DIR ?= ../../vcomm_pool
+CXX            ?= g++
 
 CXXFLAGS  := -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function
-INC_FLAGS := -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
-LIB_FLAGS := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
+INC_FLAGS := -I$(VCOMM_POOL_DIR)/include -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
+LIB_FLAGS := -L$(VCOMM_POOL_DIR)/build -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
 
 LIBS := lib/libvcomm_pg_hook.so lib/libvcomm_symm_ep.so
 
@@ -18,7 +19,8 @@ all: $(LIBS)
 
 lib/libvcomm_pg_hook.so: csrc/vcomm_pg_hook.cpp
 	@mkdir -p lib
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -lcudart -ldl -lpthread -o $@
+	@if [ -f "$(VCOMM_POOL_DIR)/build/libvcomm_pool.so" ]; then cp -f "$(VCOMM_POOL_DIR)/build/libvcomm_pool.so" lib/libvcomm_pool.so; fi
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -Wl,-rpath,'$$ORIGIN' -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread -o $@
 
 lib/libvcomm_symm_ep.so: csrc/vcomm_symm_ep_lib.cpp
 	@mkdir -p lib

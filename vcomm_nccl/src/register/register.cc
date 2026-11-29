@@ -148,6 +148,22 @@ ncclResult_t ncclRegCleanup(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+ncclResult_t ncclRegEvictForSuspend(struct ncclComm* comm, void* handle) {
+  if (comm == nullptr || handle == nullptr) return ncclSuccess;
+  struct ncclReg* reg = (struct ncclReg*)handle;
+  if (reg->state == 0) return ncclSuccess;
+  NCCLCHECK(regCleanup(comm, reg));
+  reg->state = 0;
+  reg->netHandleHead = nullptr;
+  reg->nvlsUbReg = nullptr;
+  reg->collnetHandle = nullptr;
+  reg->collnetProxyconn = nullptr;
+  memset(&reg->regIpcAddrs, 0, sizeof(reg->regIpcAddrs));
+  reg->ipcInfos = nullptr;
+  reg->ipcInfosSize = 0;
+  return ncclSuccess;
+}
+
 NCCL_API(ncclResult_t, ncclCommRegister, const ncclComm_t comm, void* buff, size_t size, void** handle);
 ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff, size_t size, void** handle) {
   NCCLCHECK(PtrCheck(handle, "ncclCommRegister", "handle"));

@@ -84,6 +84,10 @@ struct ncclDevrMemory {
   // GIN registration state.
   int numGinSegments;                              // 1 unless GIN needs multiple per-segment windows
   struct ncclDevrGinSegmentInfo* ginSegmentInfos;  // per-GIN-segment info
+  bool vcommSuspended;
+  bool vcommHasExtUserMapping;
+  void* vcommHostBackup;
+  size_t vcommHostBackupBytes;
 };
 
 ncclResult_t ncclDevrPopulateSegmentSizes(struct ncclDevrMemory* mem, int numSegments);

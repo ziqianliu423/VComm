@@ -20,6 +20,7 @@
 #include "mlx5/mlx5dvwrap.h"
 #include "gin/gin_host.h"
 #include "gin_host_gdaki.h"
+#include "vcomm_pool.h"
 #include "plugin/nccl_net.h"
 #include "param.h"
 
@@ -1470,11 +1471,19 @@ ncclResult_t ncclGinGdakiRegMrSym(void* collComm, void* data, size_t size, int t
   gdaki_mhandle = (struct gdaki_mem_handle*)calloc(1, sizeof(*gdaki_mhandle));
   EQCHECKGOTO(gdaki_mhandle, nullptr, status, out);
 
-  NCCLCHECKGOTO(gdakiRegMr(&mr, cComm->ib.pd, data, size,
-                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
-                             IBV_ACCESS_REMOTE_ATOMIC,
-                           force_strict_ordering),
-                status, out);
+  {
+    int vcomm_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+                       IBV_ACCESS_REMOTE_ATOMIC;
+    if (!force_strict_ordering && gdakiRelaxedOrderingEnabled()) vcomm_access |= IBV_ACCESS_RELAXED_ORDERING;
+    if (type != NCCL_PTR_CUDA ||
+        vcommSymmMrReg(cComm->ib.pd, data, size, /*iova=*/0ULL, vcomm_access, &mr) != VCOMM_SUCCESS) {
+      NCCLCHECKGOTO(gdakiRegMr(&mr, cComm->ib.pd, data, size,
+                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+                                 IBV_ACCESS_REMOTE_ATOMIC,
+                               force_strict_ordering),
+                    status, out);
+    }
+  }
 
   rkey = htobe32(mr->rkey);
   NCCLCHECKGOTO(rkeys_hd_mhandle->allocate(cComm->nranks), status, out);
@@ -1499,7 +1508,7 @@ ncclResult_t ncclGinGdakiRegMrSym(void* collComm, void* data, size_t size, int t
 
 out:
   if (status != ncclSuccess) {
-    if (mr) wrap_ibv_dereg_mr(mr);
+    if (mr && vcommSymmMrDereg(mr) != VCOMM_SUCCESS) wrap_ibv_dereg_mr(mr);
     free(gdaki_mhandle);
     delete gdaki_mhandle_hd_mhandle;
     delete rkeys_hd_mhandle;
@@ -1515,7 +1524,9 @@ ncclResult_t ncclGinGdakiDeregMrSym(void* collComm, void* mhandle) {
   INFO(NCCL_NET, "[%d] Unregistering MR: lkey(be32)=%#x, rkey(be32)=%#x", cComm->rank, htobe32(mr->lkey),
        htobe32(mr->rkey));
 
-  NCCLCHECK(wrap_ibv_dereg_mr(mr));
+  if (vcommSymmMrDereg(mr) != VCOMM_SUCCESS) {
+    NCCLCHECK(wrap_ibv_dereg_mr(mr));
+  }
 
   NCCLCHECK(gdaki_mhandle->gdaki_mhandle_hd_mhandle->deallocate());
   delete gdaki_mhandle->gdaki_mhandle_hd_mhandle;

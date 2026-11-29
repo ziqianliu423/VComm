@@ -192,4 +192,10 @@ size_t ncclDevrGetWinOffset(struct ncclDevrWindow* winHost);
 ncclResult_t ncclDevrGetLsaTeamPtrMC(struct ncclComm* comm, struct ncclDevrWindow* winHost, size_t offset,
                                      struct ncclTeam lsaTeam, void** outPtr);
 
+// VComm symmetric window & GIN/RMA offload hooks
+ncclResult_t ncclDevrSuspendWindowsBatch(struct ncclComm** comms, int nComms);
+ncclResult_t ncclDevrResumeWindowsBatch(struct ncclComm** comms, int nComms);
+void ncclDevrWindowMemStats(struct ncclComm* comm, uint64_t* outTotalBytes, uint64_t* outSuspendableBytes);
+ncclResult_t ncclDevrTryFreeSuspendedUserMem(void* ptr);
+
 #endif

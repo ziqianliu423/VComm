@@ -233,6 +233,19 @@ vcommResult_t vcommPoolTryRegMr(struct ibv_pd* pd, void* ptr, size_t size, int a
                                 vcommMrMode_t mr_mode, struct ibv_mr** out_ibv_mr);
 vcommResult_t vcommPoolTryDeregMr(struct ibv_mr* ibv_mr);
 
+// Standalone Symmetric / One-Sided RDMA Invariant-MKey API (for NCCL GIN/GDAKI, RMA Proxy, DeepEP/NVSHMEM IBGDA):
+// Wraps any VMM-backed GPU range [addr, addr + size) in a ConnectX Indirect MKey at `iova`
+// (`iova == 0` for zero-based NCCL GDAKI; `iova == (uint64_t)addr` for VA-based NVSHMEM IBGDA / RMA Proxy).
+// Guarantees 100% bitwise-invariant `lkey` and `rkey` across Suspend (1.48 us Local_Inv + dmabuf unpin)
+// and Resume (fresh dmabuf leaf MR + 2.83 us local UMR KLM rebind, 0 B cross-node RKey exchange).
+vcommResult_t vcommSymmMrReg(struct ibv_pd* pd, void* addr, size_t size, uint64_t iova,
+                             int access_flags, struct ibv_mr** out_mr);
+vcommResult_t vcommSymmMrSuspend(struct ibv_mr* mr);
+vcommResult_t vcommSymmMrResume(struct ibv_mr* mr);
+vcommResult_t vcommSymmMrDereg(struct ibv_mr* mr);
+vcommResult_t vcommSymmMrSuspendRange(void* addr, size_t size);
+vcommResult_t vcommSymmMrResumeRange(void* addr, size_t size);
+
 // Unified pool-level suspend & resume (single pool or multi-pool batch)
 vcommResult_t vcommPoolSuspend(vcommPool_t pool);
 vcommResult_t vcommPoolResume(vcommPool_t pool);

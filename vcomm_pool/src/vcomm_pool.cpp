@@ -9,6 +9,7 @@
 
 #include "vcomm_pool.h"
 
+#include <endian.h>
 #include <infiniband/mlx5dv.h>
 #include <infiniband/verbs.h>
 #include <unistd.h>
@@ -184,11 +185,19 @@ struct NicPdUmrCtx {
   int port_num = 1;
   int gid_index = 3;
   bool umr_supported = false;
+  bool raw_wqe_supported = false;
   bool initialized = false;
 };
 
 static std::mutex g_nic_pd_mtx;
 static std::unordered_map<struct ibv_pd*, std::unique_ptr<NicPdUmrCtx>> g_nic_pd_map;
+
+static bool isNonZeroGid(const union ibv_gid& g) {
+  for (int i = 0; i < 16; i++) {
+    if (g.raw[i] != 0) return true;
+  }
+  return false;
+}
 
 static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
   std::lock_guard<std::mutex> lk(g_nic_pd_mtx);
@@ -197,12 +206,12 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
     up = std::make_unique<NicPdUmrCtx>();
     up->pd = pd;
     up->port_num = readEnvInt("VCOMM_IB_PORT", 1);
-    up->gid_index = readEnvInt("NCCL_IB_GID_INDEX", 3);
+    up->gid_index = readEnvInt("NCCL_IB_GID_INDEX", -1);
   }
   NicPdUmrCtx* ctx = up.get();
   if (ctx->initialized || !require_umr) return ctx;
 
-  // Attempt to set up ConnectX mlx5dv loopback UMR QP on this PD
+  // Attempt to set up ConnectX mlx5dv loopback UMR QP on this PD (supports both InfiniBand and RoCE v2)
   ctx->initialized = true;
   if (!pd || !pd->context || !mlx5dv_is_supported(pd->context->device)) {
     ctx->umr_supported = false;
@@ -210,9 +219,7 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
   }
 
   struct ibv_port_attr pattr = {};
-  union ibv_gid gid = {};
-  if (ibv_query_port(pd->context, ctx->port_num, &pattr) != 0 ||
-      ibv_query_gid(pd->context, ctx->port_num, ctx->gid_index, &gid) != 0) {
+  if (ibv_query_port(pd->context, ctx->port_num, &pattr) != 0) {
     ctx->umr_supported = false;
     return ctx;
   }
@@ -227,7 +234,7 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
   qa.cap.max_recv_wr = 16;
   qa.cap.max_send_sge = 16;
   qa.cap.max_recv_sge = 1;
-  qa.cap.max_inline_data = 512;
+  qa.cap.max_inline_data = 896;
   qa.qp_type = IBV_QPT_RC;
   qa.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
   qa.pd = pd;
@@ -235,13 +242,20 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
 
   struct mlx5dv_qp_init_attr mqa = {};
   mqa.comp_mask = MLX5DV_QP_INIT_ATTR_MASK_SEND_OPS_FLAGS;
-  mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE;
+  mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE | MLX5DV_QP_EX_WITH_RAW_WQE;
 
   ctx->umr_qp = mlx5dv_create_qp(pd->context, &qa, &mqa);
-  if (!ctx->umr_qp) {
-    ibv_destroy_cq(ctx->umr_cq);
-    ctx->umr_cq = nullptr;
-    return ctx;
+  if (ctx->umr_qp) {
+    ctx->raw_wqe_supported = true;
+  } else {
+    qa.cap.max_inline_data = 512;
+    mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE;
+    ctx->umr_qp = mlx5dv_create_qp(pd->context, &qa, &mqa);
+    if (!ctx->umr_qp) {
+      ibv_destroy_cq(ctx->umr_cq);
+      ctx->umr_cq = nullptr;
+      return ctx;
+    }
   }
 
   // Loopback connect umr_qp to itself: INIT -> RTR -> RTS
@@ -249,29 +263,59 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
   attr.qp_state = IBV_QPS_INIT;
   attr.pkey_index = 0;
   attr.port_num = ctx->port_num;
-  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                         IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
   if (ibv_modify_qp(ctx->umr_qp, &attr,
                     IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
     goto fail_qp;
   }
 
-  memset(&attr, 0, sizeof(attr));
-  attr.qp_state = IBV_QPS_RTR;
-  attr.path_mtu = pattr.active_mtu;
-  attr.dest_qp_num = ctx->umr_qp->qp_num;
-  attr.rq_psn = 0;
-  attr.max_dest_rd_atomic = 8;
-  attr.min_rnr_timer = 12;
-  attr.ah_attr.is_global = 1;
-  memcpy(&attr.ah_attr.grh.dgid, &gid, 16);
-  attr.ah_attr.grh.sgid_index = ctx->gid_index;
-  attr.ah_attr.grh.hop_limit = 64;
-  attr.ah_attr.dlid = pattr.lid;
-  attr.ah_attr.port_num = ctx->port_num;
-  if (ibv_modify_qp(ctx->umr_qp, &attr,
-                    IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
-                        IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
-    goto fail_qp;
+  if (pattr.link_layer == IBV_LINK_LAYER_INFINIBAND && pattr.lid != 0) {
+    memset(&attr, 0, sizeof(attr));
+    attr.qp_state = IBV_QPS_RTR;
+    attr.path_mtu = pattr.active_mtu;
+    attr.dest_qp_num = ctx->umr_qp->qp_num;
+    attr.rq_psn = 0;
+    attr.max_dest_rd_atomic = 8;
+    attr.min_rnr_timer = 12;
+    attr.ah_attr.is_global = 0;
+    attr.ah_attr.dlid = pattr.lid;
+    attr.ah_attr.port_num = ctx->port_num;
+    if (ibv_modify_qp(ctx->umr_qp, &attr,
+                      IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                          IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) != 0) {
+      goto fail_qp;
+    }
+  } else {
+    int candidates[5] = {ctx->gid_index, 3, 0, 1, 2};
+    bool rtr_ok = false;
+    for (int ci = 0; ci < 5; ci++) {
+      int gidx = candidates[ci];
+      if (gidx < 0) continue;
+      union ibv_gid gid = {};
+      if (ibv_query_gid(pd->context, ctx->port_num, gidx, &gid) != 0 || !isNonZeroGid(gid)) continue;
+      memset(&attr, 0, sizeof(attr));
+      attr.qp_state = IBV_QPS_RTR;
+      attr.path_mtu = pattr.active_mtu;
+      attr.dest_qp_num = ctx->umr_qp->qp_num;
+      attr.rq_psn = 0;
+      attr.max_dest_rd_atomic = 8;
+      attr.min_rnr_timer = 12;
+      attr.ah_attr.is_global = 1;
+      memcpy(&attr.ah_attr.grh.dgid, &gid, 16);
+      attr.ah_attr.grh.sgid_index = (uint8_t)gidx;
+      attr.ah_attr.grh.hop_limit = 64;
+      attr.ah_attr.dlid = pattr.lid;
+      attr.ah_attr.port_num = ctx->port_num;
+      if (ibv_modify_qp(ctx->umr_qp, &attr,
+                        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
+                            IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) == 0) {
+        ctx->gid_index = gidx;
+        rtr_ok = true;
+        break;
+      }
+    }
+    if (!rtr_ok) goto fail_qp;
   }
 
   memset(&attr, 0, sizeof(attr));
@@ -296,6 +340,7 @@ fail_qp:
   ctx->umr_qp = nullptr;
   ctx->umr_cq = nullptr;
   ctx->umr_supported = false;
+  ctx->raw_wqe_supported = false;
   return ctx;
 }
 
@@ -308,9 +353,9 @@ static vcommResult_t pollUmrCqOne(NicPdUmrCtx* nic) {
   }
 }
 
-static vcommResult_t umrBindRegion(NicPdUmrCtx* nic, struct mlx5dv_mkey* imkey, CUdeviceptr va, size_t bytes,
-                                   struct ibv_mr* leaf_mr, int access_flags) {
-  const size_t max_chunk = 1ULL << 30; // 1 GiB per SGE (< uint32_t limit)
+static vcommResult_t umrBindRegionWithIova(NicPdUmrCtx* nic, struct mlx5dv_mkey* imkey, CUdeviceptr va,
+                                           size_t bytes, uint64_t iova, struct ibv_mr* leaf_mr, int access_flags) {
+  const size_t max_chunk = 1ULL << 30; // 1 GiB per SGE (< uint32_t / 2 GiB KLM limit)
   std::vector<ibv_sge> sges;
   for (size_t off = 0; off < bytes; off += max_chunk) {
     ibv_sge s = {};
@@ -319,18 +364,81 @@ static vcommResult_t umrBindRegion(NicPdUmrCtx* nic, struct mlx5dv_mkey* imkey, 
     s.lkey = leaf_mr->lkey;
     sges.push_back(s);
   }
+  const int umr_access = access_flags & (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                                         IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC);
+
   std::lock_guard<std::mutex> lk(nic->mtx);
   struct ibv_qp_ex* qpx = ibv_qp_to_qp_ex(nic->umr_qp);
   struct mlx5dv_qp_ex* mqpx = mlx5dv_qp_ex_from_ibv_qp_ex(qpx);
+
+  if (iova == 0ULL) {
+    ibv_wr_start(qpx);
+    qpx->wr_id = 1;
+    qpx->wr_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+    struct mlx5dv_mkey_conf_attr conf = {};
+    mlx5dv_wr_mkey_configure(mqpx, imkey, 2, &conf);
+    mlx5dv_wr_set_mkey_access_flags(mqpx, umr_access);
+    mlx5dv_wr_set_mkey_layout_list(mqpx, (uint16_t)sges.size(), sges.data());
+    if (ibv_wr_complete(qpx) != 0) return VCOMM_ERR_RDMA;
+    return pollUmrCqOne(nic);
+  }
+
+  // Non-zero IOVA (VA-based Indirect MKey for NVSHMEM IBGDA / RMA Proxy / standard Verbs):
+  if (!nic->raw_wqe_supported || sges.size() > 48) return VCOMM_ERR_UNSUPPORTED;
+
+  const size_t n_klms = sges.size();
+  const size_t klm_oct = alignUp(n_klms, 4); // 4 octowords (64 B WQEBB) alignment
+  const size_t ds = 8 + klm_oct;             // 16B ctrl + 48B uctrl + 64B mctx + klm_oct * 16B
+  std::vector<uint8_t> raw_wqe(ds * 16, 0);
+
+  auto* ctrl = reinterpret_cast<struct mlx5_wqe_ctrl_seg*>(raw_wqe.data());
+  auto* uctrl = reinterpret_cast<struct mlx5_wqe_umr_ctrl_seg*>(raw_wqe.data() + 16);
+  auto* mctx = reinterpret_cast<struct mlx5_wqe_mkey_context_seg*>(raw_wqe.data() + 64);
+  auto* klm = reinterpret_cast<struct mlx5_wqe_umr_klm_seg*>(raw_wqe.data() + 128);
+
+  mlx5dv_set_ctrl_seg(ctrl, /*pi=*/0, MLX5_OPCODE_UMR, /*opmod=*/0, nic->umr_qp->qp_num,
+                      MLX5_WQE_CTRL_CQ_UPDATE, (uint8_t)ds, /*sig=*/0, htobe32(imkey->lkey));
+
+  uctrl->flags = MLX5_WQE_UMR_CTRL_FLAG_INLINE;
+  uctrl->klm_octowords = htobe16((uint16_t)klm_oct);
+  uint64_t mkey_mask = (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_LEN |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_START_ADDR |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_MKEY |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_ACCESS_LOCAL_WRITE |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_ACCESS_REMOTE_READ |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_ACCESS_REMOTE_WRITE |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_ACCESS_ATOMIC |
+                       (uint64_t)MLX5_WQE_UMR_CTRL_MKEY_MASK_FREE;
+  uctrl->mkey_mask = htobe64(mkey_mask);
+
+  uint8_t macc = 0;
+  if (umr_access & IBV_ACCESS_LOCAL_WRITE)  macc |= MLX5_WQE_MKEY_CONTEXT_ACCESS_FLAGS_LOCAL_WRITE;
+  if (umr_access & IBV_ACCESS_REMOTE_READ)  macc |= MLX5_WQE_MKEY_CONTEXT_ACCESS_FLAGS_REMOTE_READ;
+  if (umr_access & IBV_ACCESS_REMOTE_WRITE) macc |= MLX5_WQE_MKEY_CONTEXT_ACCESS_FLAGS_REMOTE_WRITE;
+  if (umr_access & IBV_ACCESS_REMOTE_ATOMIC) macc |= MLX5_WQE_MKEY_CONTEXT_ACCESS_FLAGS_ATOMIC;
+  mctx->free = 0;
+  mctx->access_flags = macc;
+  mctx->qpn_mkey = htobe32(0xffffff00U | (imkey->lkey & 0xffU));
+  mctx->start_addr = htobe64(iova);
+  mctx->len = htobe64((uint64_t)bytes);
+
+  for (size_t i = 0; i < n_klms; i++) {
+    klm[i].byte_count = htobe32(sges[i].length);
+    klm[i].mkey = htobe32(sges[i].lkey);
+    klm[i].address = htobe64(sges[i].addr);
+  }
+
   ibv_wr_start(qpx);
   qpx->wr_id = 1;
-  qpx->wr_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
-  struct mlx5dv_mkey_conf_attr conf = {};
-  mlx5dv_wr_mkey_configure(mqpx, imkey, 2, &conf);
-  mlx5dv_wr_set_mkey_access_flags(mqpx, access_flags);
-  mlx5dv_wr_set_mkey_layout_list(mqpx, (uint16_t)sges.size(), sges.data());
+  qpx->wr_flags = IBV_SEND_SIGNALED;
+  mlx5dv_wr_raw_wqe(mqpx, raw_wqe.data());
   if (ibv_wr_complete(qpx) != 0) return VCOMM_ERR_RDMA;
   return pollUmrCqOne(nic);
+}
+
+static vcommResult_t umrBindRegion(NicPdUmrCtx* nic, struct mlx5dv_mkey* imkey, CUdeviceptr va, size_t bytes,
+                                   struct ibv_mr* leaf_mr, int access_flags) {
+  return umrBindRegionWithIova(nic, imkey, va, bytes, /*iova=*/0ULL, leaf_mr, access_flags);
 }
 
 static vcommResult_t umrFenceInvalidate(NicPdUmrCtx* nic, struct mlx5dv_mkey* imkey) {
@@ -2346,6 +2454,191 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   s.num_indirect_mkeys = imkey_cnt;
   s.is_suspended = pool->is_suspended ? 1 : 0;
   *out_stats = s;
+  return VCOMM_SUCCESS;
+}
+
+// =========================================================================
+// Standalone Symmetric / One-Sided RDMA Invariant-MKey Registry
+// (Powers NCCL GIN/GDAKI, RMA Proxy, and DeepEP V1 NVSHMEM IBGDA)
+// =========================================================================
+namespace {
+
+struct StandaloneSymmMr {
+  struct ibv_mr pub = {};
+  struct ibv_pd* pd = nullptr;
+  void* addr = nullptr;
+  size_t size = 0;
+  size_t page_aligned_size = 0;
+  uint64_t iova = 0;
+  int access_flags = 0;
+  struct ibv_mr* leaf_mr = nullptr;
+  struct mlx5dv_mkey* imkey = nullptr;
+  NicPdUmrCtx* nic_ctx = nullptr;
+  bool is_suspended = false;
+};
+
+static std::mutex g_symm_mr_mtx;
+static std::vector<std::unique_ptr<StandaloneSymmMr>> g_symm_mrs;
+
+static vcommResult_t suspendSymmMrLocked(StandaloneSymmMr* ent) {
+  if (ent->is_suspended) return VCOMM_SUCCESS;
+  if (ent->nic_ctx && ent->nic_ctx->umr_supported && ent->imkey) {
+    vcommResult_t rc = umrFenceInvalidate(ent->nic_ctx, ent->imkey);
+    if (rc != VCOMM_SUCCESS) return rc;
+  }
+  if (ent->leaf_mr) {
+    if (ibv_dereg_mr(ent->leaf_mr) != 0) return VCOMM_ERR_RDMA;
+    ent->leaf_mr = nullptr;
+  }
+  ent->is_suspended = true;
+  return VCOMM_SUCCESS;
+}
+
+static vcommResult_t resumeSymmMrLocked(StandaloneSymmMr* ent) {
+  if (!ent->is_suspended) return VCOMM_SUCCESS;
+  struct ibv_mr* leaf = regGpuDmabufMr(ent->pd, (CUdeviceptr)ent->addr, ent->page_aligned_size, ent->access_flags);
+  if (!leaf) return VCOMM_ERR_RDMA;
+  vcommResult_t rc = umrBindRegionWithIova(ent->nic_ctx, ent->imkey, (CUdeviceptr)ent->addr,
+                                           ent->page_aligned_size, ent->iova, leaf, ent->access_flags);
+  if (rc != VCOMM_SUCCESS) {
+    ibv_dereg_mr(leaf);
+    return rc;
+  }
+  ent->leaf_mr = leaf;
+  ent->pub.handle = leaf->handle;
+  ent->is_suspended = false;
+  return VCOMM_SUCCESS;
+}
+
+} // namespace
+
+vcommResult_t vcommSymmMrReg(struct ibv_pd* pd, void* addr, size_t size, uint64_t iova,
+                             int access_flags, struct ibv_mr** out_mr) {
+  if (!pd || !addr || size == 0 || !out_mr) return VCOMM_ERR_INVALID;
+  if (readEnvInt("VCOMM_POOL_ENABLE_OFFLOAD", 1) == 0) return VCOMM_ERR_UNSUPPORTED;
+
+  NicPdUmrCtx* nic = getOrInitNicPdCtx(pd, /*require_umr=*/true);
+  if (!nic || !nic->umr_supported) return VCOMM_ERR_UNSUPPORTED;
+  if (iova != 0ULL && !nic->raw_wqe_supported) return VCOMM_ERR_UNSUPPORTED;
+
+  size_t host_page = (size_t)sysconf(_SC_PAGESIZE);
+  if (host_page == 0) host_page = 4096;
+  size_t reg_size = alignUp(size, host_page);
+
+  struct ibv_mr* leaf = regGpuDmabufMr(pd, (CUdeviceptr)addr, reg_size, access_flags);
+  if (!leaf) return VCOMM_ERR_RDMA;
+
+  struct mlx5dv_mkey_init_attr mk_attr = {};
+  mk_attr.pd = pd;
+  mk_attr.create_flags = MLX5DV_MKEY_INIT_ATTR_FLAGS_INDIRECT;
+  mk_attr.max_entries = 64;
+  struct mlx5dv_mkey* imkey = mlx5dv_create_mkey(&mk_attr);
+  if (!imkey) {
+    ibv_dereg_mr(leaf);
+    return VCOMM_ERR_RDMA;
+  }
+
+  vcommResult_t rc = umrBindRegionWithIova(nic, imkey, (CUdeviceptr)addr, reg_size, iova, leaf, access_flags);
+  if (rc != VCOMM_SUCCESS) {
+    mlx5dv_destroy_mkey(imkey);
+    ibv_dereg_mr(leaf);
+    return rc;
+  }
+
+  auto ent = std::make_unique<StandaloneSymmMr>();
+  ent->pd = pd;
+  ent->addr = addr;
+  ent->size = size;
+  ent->page_aligned_size = reg_size;
+  ent->iova = iova;
+  ent->access_flags = access_flags;
+  ent->leaf_mr = leaf;
+  ent->imkey = imkey;
+  ent->nic_ctx = nic;
+  ent->is_suspended = false;
+
+  ent->pub.context = pd->context;
+  ent->pub.pd = pd;
+  ent->pub.addr = addr;
+  ent->pub.length = reg_size;
+  ent->pub.handle = leaf->handle;
+  ent->pub.lkey = imkey->lkey;
+  ent->pub.rkey = imkey->rkey;
+
+  struct ibv_mr* ret_mr = &ent->pub;
+  {
+    std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+    g_symm_mrs.push_back(std::move(ent));
+  }
+  *out_mr = ret_mr;
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommSymmMrSuspend(struct ibv_mr* mr) {
+  if (!mr) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+  for (auto& ent : g_symm_mrs) {
+    if (&ent->pub == mr) return suspendSymmMrLocked(ent.get());
+  }
+  return VCOMM_NOT_MANAGED;
+}
+
+vcommResult_t vcommSymmMrResume(struct ibv_mr* mr) {
+  if (!mr) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+  for (auto& ent : g_symm_mrs) {
+    if (&ent->pub == mr) return resumeSymmMrLocked(ent.get());
+  }
+  return VCOMM_NOT_MANAGED;
+}
+
+vcommResult_t vcommSymmMrDereg(struct ibv_mr* mr) {
+  if (!mr) return VCOMM_ERR_INVALID;
+  std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+  for (auto it = g_symm_mrs.begin(); it != g_symm_mrs.end(); ++it) {
+    if (&(*it)->pub == mr) {
+      StandaloneSymmMr* ent = it->get();
+      if (!ent->is_suspended && ent->nic_ctx && ent->nic_ctx->umr_supported && ent->imkey) {
+        (void)umrFenceInvalidate(ent->nic_ctx, ent->imkey);
+      }
+      if (ent->imkey) mlx5dv_destroy_mkey(ent->imkey);
+      if (ent->leaf_mr) ibv_dereg_mr(ent->leaf_mr);
+      g_symm_mrs.erase(it);
+      return VCOMM_SUCCESS;
+    }
+  }
+  return VCOMM_NOT_MANAGED;
+}
+
+vcommResult_t vcommSymmMrSuspendRange(void* addr, size_t size) {
+  if (!addr || size == 0) return VCOMM_SUCCESS;
+  uintptr_t lo = (uintptr_t)addr;
+  uintptr_t hi = lo + size;
+  std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+  for (auto& ent : g_symm_mrs) {
+    uintptr_t elo = (uintptr_t)ent->addr;
+    uintptr_t ehi = elo + ent->size;
+    if (elo < hi && ehi > lo) {
+      vcommResult_t rc = suspendSymmMrLocked(ent.get());
+      if (rc != VCOMM_SUCCESS) return rc;
+    }
+  }
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommSymmMrResumeRange(void* addr, size_t size) {
+  if (!addr || size == 0) return VCOMM_SUCCESS;
+  uintptr_t lo = (uintptr_t)addr;
+  uintptr_t hi = lo + size;
+  std::lock_guard<std::mutex> lk(g_symm_mr_mtx);
+  for (auto& ent : g_symm_mrs) {
+    uintptr_t elo = (uintptr_t)ent->addr;
+    uintptr_t ehi = elo + ent->size;
+    if (elo < hi && ehi > lo) {
+      vcommResult_t rc = resumeSymmMrLocked(ent.get());
+      if (rc != VCOMM_SUCCESS) return rc;
+    }
+  }
   return VCOMM_SUCCESS;
 }
 

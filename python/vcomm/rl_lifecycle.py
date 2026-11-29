@@ -7,7 +7,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, MutableMapping, Optional, Sequence
 
-from .deepep_hook import VCommDeepEPBuffer
+from .deepep_hook import (
+    VCommDeepEPBuffer,
+    VCommLiveDeepEPAdapter,
+    enable_deepep_hook,
+    get_live_deepep_adapters,
+)
 from .nccl_hook import VCommProcessGroupHook
 
 
@@ -22,15 +27,36 @@ class VCommColocatedManager:
     def __init__(
         self,
         nccl_hook: Optional[VCommProcessGroupHook] = None,
-        ep_buffers: Optional[Sequence[VCommDeepEPBuffer]] = None,
+        ep_buffers: Optional[Sequence[Any]] = None,
         world_group: Optional[Any] = None,
         use_world_barrier: bool = True,
+        auto_hook_deepep: bool = True,
     ) -> None:
+        if auto_hook_deepep:
+            enable_deepep_hook()
         self.nccl_hook = nccl_hook if nccl_hook is not None else VCommProcessGroupHook()
-        self.ep_buffers: List[VCommDeepEPBuffer] = list(ep_buffers) if ep_buffers else []
+        self.ep_buffers: List[Any] = list(ep_buffers) if ep_buffers else []
         self.world_group = world_group
         self.use_world_barrier = bool(use_world_barrier)
         self._offloaded = False
+
+    def _collect_ep_targets(self) -> List[Any]:
+        targets: List[Any] = []
+        seen = set()
+        for b in self.ep_buffers:
+            ad = getattr(b, "_vcomm_adapter", b)
+            if id(ad) not in seen:
+                seen.add(id(ad))
+                targets.append(ad)
+        for ad in get_live_deepep_adapters():
+            # V2 NCCL GIN buffers whose nccl_comm is already tracked by nccl_hook are suspended
+            # atomically inside nccl_hook.suspend_batch() — only run standalone pause() for V1 NVSHMEM!
+            if isinstance(ad, VCommLiveDeepEPAdapter) and ad.backend == "v2_nccl_gin":
+                continue
+            if id(ad) not in seen:
+                seen.add(id(ad))
+                targets.append(ad)
+        return targets
 
     def register_ep_buffer(self, buf: VCommDeepEPBuffer) -> None:
         if buf not in self.ep_buffers:
@@ -54,13 +80,16 @@ class VCommColocatedManager:
         free_before, total_mem = torch.cuda.mem_get_info()
         used_before = total_mem - free_before
 
+        # Pause V1 DeepEP (NVSHMEM + NVLink IPC) BEFORE suspending NCCL groups so group barriers remain active,
+        # while V2 DeepEP (NCCL GIN windows) is suspended atomically inside nccl_hook.suspend_batch()!
+        ep_targets = self._collect_ep_targets()
+        ep_results = [buf.pause() for buf in ep_targets if not buf.is_paused]
+
         nccl_res = self.nccl_hook.suspend_batch(
             groups=groups,
             world_group=self.world_group,
             use_world_barrier=self.use_world_barrier,
         )
-
-        ep_results = [buf.pause() for buf in self.ep_buffers if not buf.is_paused]
 
         weights_ms = 0.0
         if offload_weights_fn is not None:
@@ -113,7 +142,8 @@ class VCommColocatedManager:
             use_world_barrier=self.use_world_barrier,
         )
 
-        ep_results = [buf.resume() for buf in self.ep_buffers if buf.is_paused]
+        ep_targets = self._collect_ep_targets()
+        ep_results = [buf.resume() for buf in ep_targets if buf.is_paused]
 
         torch.cuda.synchronize()
         total_ms = (time.perf_counter() - t0) * 1e3

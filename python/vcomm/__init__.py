@@ -6,7 +6,14 @@ from .nccl_hook import (
     resume_process_groups,
     suspend_process_groups,
 )
-from .deepep_hook import VCommDeepEPBuffer, patch_deepep_buffer
+from .deepep_hook import (
+    VCommDeepEPBuffer,
+    VCommLiveDeepEPAdapter,
+    enable_deepep_hook,
+    get_live_deepep_adapters,
+    patch_deepep_buffer,
+    patch_deepep_module,
+)
 from .rl_lifecycle import (
     SlimeEngineHookMixin,
     VCommColocatedManager,
@@ -17,6 +24,7 @@ from .rl_lifecycle import (
 __all__ = [
     "VCommProcessGroupHook",
     "VCommDeepEPBuffer",
+    "VCommLiveDeepEPAdapter",
     "VCommColocatedManager",
     "VerlActorHookMixin",
     "SlimeEngineHookMixin",
@@ -24,5 +32,8 @@ __all__ = [
     "monkey_patch_torch_distributed",
     "suspend_process_groups",
     "resume_process_groups",
+    "enable_deepep_hook",
+    "patch_deepep_module",
     "patch_deepep_buffer",
+    "get_live_deepep_adapters",
 ]

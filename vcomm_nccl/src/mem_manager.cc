@@ -6,6 +6,8 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "dev_runtime.h"
+#include "dev_runtime_internal.h"
 #include "alloc.h"
 #include "checks.h"
 #include "argcheck.h"
@@ -1141,7 +1143,17 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
   }
 
   if (comm->memManager == nullptr) {
-    *value = 0;
+    uint64_t symTotal = 0, symSusp = 0;
+    ncclDevrWindowMemStats(comm, &symTotal, &symSusp);
+    if (stat == ncclStatGpuMemTotal) {
+      *value = symTotal;
+    } else if (stat == ncclStatGpuMemSuspend) {
+      *value = symSusp;
+    } else if (stat == ncclStatGpuMemSuspended) {
+      *value = (comm->devrState.memHead != nullptr && comm->devrState.memHead->vcommSuspended) ? 1 : 0;
+    } else {
+      *value = 0;
+    }
     return ncclSuccess;
   }
 
@@ -1159,12 +1171,14 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
 #endif
   size_t rawPersist = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed);
   size_t effPersist = (rawPersist > nvlsSuspendableBytes) ? (rawPersist - nvlsSuspendableBytes) : 0;
+  uint64_t symTotalBytes = 0, symSuspBytes = 0;
+  ncclDevrWindowMemStats(comm, &symTotalBytes, &symSuspBytes);
   switch (stat) {
   case ncclStatGpuMemTotal:
     *value = rawPersist +
              COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
              COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes +
-             vs.total_ctrl_compacted_bytes;
+             vs.total_ctrl_compacted_bytes + symTotalBytes;
     return ncclSuccess;
   case ncclStatGpuMemPersist:
     *value = effPersist + vs.total_ctrl_compacted_bytes;
@@ -1172,7 +1186,7 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
   case ncclStatGpuMemSuspend:
     *value = COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
              COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes +
-             nvlsSuspendableBytes;
+             nvlsSuspendableBytes + symSuspBytes;
     return ncclSuccess;
   case ncclStatGpuMemSuspended:
     *value = manager->released ? 1 : 0;
@@ -1730,7 +1744,7 @@ ncclResult_t ncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclCo
   CUDACHECK(cudaDeviceSynchronize());
   for (int k = 0; k < nComms; k++) {
     if (!comms[k]) continue;
-    if (comms[k]->nRanks > comms[k]->nNodes || comms[k]->MNNVL != 0) {
+    if (comms[k]->nRanks > comms[k]->nNodes || comms[k]->MNNVL != 0 || comms[k]->devrState.memHead != nullptr) {
       postComms.push_back(comms[k]);
     }
     if (comms[k]->proxyState) {
@@ -1744,13 +1758,22 @@ ncclResult_t ncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclCo
   NCCLCHECK(ncclVCommThinBatchBarrier(comms, nComms, worldComm, 0xBEEF));
   bool anyNvls = false;
   NCCLCHECK(ncclVCommSuspendNvlsBatch(comms, nComms, &anyNvls));
+  NCCLCHECK(ncclDevrSuspendWindowsBatch(comms, nComms));
   if (!pools.empty() && vcommPoolSuspendBatch(pools.data(), (int)pools.size()) != VCOMM_SUCCESS) {
     cudaSetDevice(saveDev);
     return ncclInternalError;
   }
   if (!postComms.empty()) {
-    ncclComm_t postWorld =
-        (worldComm != nullptr && (worldComm->nRanks > worldComm->nNodes || worldComm->MNNVL != 0)) ? worldComm : nullptr;
+    bool worldInPost = false;
+    if (worldComm != nullptr) {
+      for (ncclComm_t pc : postComms) {
+        if (pc == worldComm) {
+          worldInPost = true;
+          break;
+        }
+      }
+    }
+    ncclComm_t postWorld = worldInPost ? worldComm : nullptr;
     NCCLCHECK(ncclVCommThinBatchBarrier(postComms.data(), (int)postComms.size(), postWorld, 0xBEF0));
   }
   for (int k = 0; k < nComms; k++) if (comms[k] && comms[k]->memManager) comms[k]->memManager->released = 1;
@@ -1777,6 +1800,7 @@ ncclResult_t ncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclCom
   }
   NCCLCHECK(ncclVCommResumeNvlsBatch(comms, nComms));
   NCCLCHECK(ncclVCommResumeIpcBatch(comms, nComms, worldComm));
+  NCCLCHECK(ncclDevrResumeWindowsBatch(comms, nComms));
   for (int k = 0; k < nComms; k++) if (comms[k] && comms[k]->memManager) comms[k]->memManager->released = 0;
   NCCLCHECK(ncclVCommThinBatchBarrier(comms, nComms, worldComm, 0xCAFE));
   CUDACHECK(cudaSetDevice(saveDev));

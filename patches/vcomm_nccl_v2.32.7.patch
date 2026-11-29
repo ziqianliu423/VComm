@@ -1,8 +1,17 @@
-diff --git a/src/Makefile b/src/Makefile
-index d010e24..ab009ba 100644
---- a/src/Makefile
-+++ b/src/Makefile
-@@ -99,7 +99,9 @@ LIBOBJ     := $(LIBSRCFILES:%.cc=$(OBJDIR)/%.o)
+diff -ruN a/bindings/nccl4py/.git_archival.txt b/bindings/nccl4py/.git_archival.txt
+--- a/bindings/nccl4py/.git_archival.txt	2026-11-29 14:14:49
++++ b/bindings/nccl4py/.git_archival.txt	2026-11-25 08:11:02
+@@ -1,3 +1,3 @@
+-node: 9151f5a9af61d5f41692a500abd0cc0b660e1b75
+-node-date: 2026-11-29T22:14:49+08:00
+-describe-name: 
++node: $Format:%H$
++node-date: $Format:%cI$
++describe-name: $Format:%(describe:tags=true,match=nccl4py-v*[0-9]*.*[0-9]*)$
+diff -ruN a/src/Makefile b/src/Makefile
+--- a/src/Makefile	2026-11-29 17:20:47
++++ b/src/Makefile	2026-11-27 13:03:27
+@@ -99,7 +99,9 @@
  BINOBJ     := $(BINSRCFILES:%.cc=$(OBJDIR)/%.o) $(OBJDIR)/ras/ras_param_client.o
  PARAMBINOBJ     := $(PARAMBINSRCFILES:%.cc=$(OBJDIR)/%.o)
  DEPFILES   := $(LIBOBJ:%.o=%.d) $(BINOBJ:%.o=%.d) $(PARAMBINOBJ:%.o=%.d)
@@ -13,11 +22,29 @@ index d010e24..ab009ba 100644
  INCPLUGIN  := include/plugin
  
  DEVMANIFEST := $(BUILDDIR)/obj/device/manifest
-diff --git a/src/channel.cc b/src/channel.cc
-index 06ce6f9..398fdf8 100644
---- a/src/channel.cc
-+++ b/src/channel.cc
-@@ -170,7 +170,7 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
+diff -ruN a/src/allocator.cc b/src/allocator.cc
+--- a/src/allocator.cc	2026-11-29 14:14:49
++++ b/src/allocator.cc	2026-11-29 15:17:25
+@@ -6,6 +6,7 @@
+  *************************************************************************/
+ 
+ #include "comm.h"
++#include "dev_runtime.h"
+ #include "transport.h"
+ #include "group.h"
+ #include "nvtx.h"
+@@ -115,6 +116,7 @@
+   CUCHECKGOTO(cuPointerGetAttribute((void*)&ptrDev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, (CUdeviceptr)ptr), ret, fail);
+   CUDACHECKGOTO(cudaSetDevice((int)ptrDev), ret, fail);
+   if (ncclCuMemEnable()) {
++    if (ncclDevrTryFreeSuspendedUserMem(ptr) == ncclSuccess) goto exit;
+     // User facing API, memManager does not need to track user memory. Same as ncclMemAlloc
+     NCCLCHECKGOTO(ncclCuMemFree(ptr, nullptr), ret, fail);
+     goto exit;
+diff -ruN a/src/channel.cc b/src/channel.cc
+--- a/src/channel.cc	2026-11-29 17:20:47
++++ b/src/channel.cc	2026-11-29 12:41:01
+@@ -170,7 +170,7 @@
      }
    } else {
      NCCLCHECK(ncclCalloc(&channel->nvlsPeers, nvlsRanks));
@@ -26,7 +53,7 @@ index 06ce6f9..398fdf8 100644
      for (int r = 0; r < nvlsRanks; ++r) {
        uintptr_t addr = (uintptr_t)(channel->nvlsDevPeers + r);
        channel->peers[comm->nRanks + 1 + r] = channel->nvlsPeers + r;
-@@ -211,7 +211,7 @@ ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncc
+@@ -211,7 +211,7 @@
      ncclAtomicRefCountIncrement(&parent->channels[channelId].collnetPeers->refCount);
    } else {
      NCCLCHECK(ncclCalloc(&channel->collnetPeers, 1));
@@ -35,11 +62,457 @@ index 06ce6f9..398fdf8 100644
      addr = (uintptr_t)channel->collnetDevPeers;
      channel->peers[comm->nRanks] = channel->collnetPeers;
      NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks), (uintptr_t*)&addr, 1, deviceStream));
-diff --git a/src/device/Makefile b/src/device/Makefile
-index cbe0689..111722e 100644
---- a/src/device/Makefile
-+++ b/src/device/Makefile
-@@ -20,7 +20,8 @@ OBJDIR := $(BUILDDIR)/obj/device
+diff -ruN a/src/dev_runtime.cc b/src/dev_runtime.cc
+--- a/src/dev_runtime.cc	2026-11-29 14:14:49
++++ b/src/dev_runtime.cc	2026-11-29 17:01:31
+@@ -25,7 +25,15 @@
+ #include "gin/gin_host.h"
+ #endif
+ #include "argcheck.h"
++#include "register.h"
++#ifndef VCOMM_POOL_NO_VERBS_INCLUDE
++#define VCOMM_POOL_NO_VERBS_INCLUDE
++#endif
++#include "vcomm_pool.h"
++#include <algorithm>
+ #include <mutex>
++#include <unordered_map>
++#include <vector>
+ 
+ int64_t ncclParamEnqueueRearchEnable();
+ 
+@@ -990,28 +998,33 @@
+     bool counted = mem->winFlags & NCCL_WIN_CFT_COUNTED;
+     ncclCftLeId leUcSelf =
+       devr->le[counted].baseId == NCCL_LE_ID_INVALID ? NCCL_LE_ID_INVALID : devr->le[counted].baseId + devr->cftSelf;
+-    symUnbindTeamLe(comm, mem, leUcSelf);
+-    for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
+-      symUnbindTeamMemory(comm, t, mem);
+-      symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
+-    }
+-    if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
+-      for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
+-        symMemoryUnmapLsaRank(devr, mem, rank);
++    if (!mem->vcommSuspended) {
++      symUnbindTeamLe(comm, mem, leUcSelf);
++      for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
++        symUnbindTeamMemory(comm, t, mem);
++        symUnbindTeamLe(comm, mem, t->mcLeId[counted]);
+       }
+-    } else {
+-      symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
++      if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
++        for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
++          symMemoryUnmapLsaRank(devr, mem, rank);
++        }
++      } else {
++        symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
++      }
+     }
+ 
+     ncclSpaceFree(&devr->bigSpace, mem->bigOffset, mem->lsaMaxSize);
+-    for (int segment = 0; segment < mem->numSegments; segment++) {
+-      CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
++    if (!mem->vcommSuspended) {
++      for (int segment = 0; segment < mem->numSegments; segment++) {
++        if (mem->memHandles[segment] != 0) CUCHECKIGNORE(cuMemRelease(mem->memHandles[segment]));
++      }
+     }
+ 
+     struct ncclDevrMemory** ptr = &devr->memHead;
+     while (*ptr != mem) ptr = &(*ptr)->next;
+     *ptr = mem->next; // Remove from list.
+ 
++    free(mem->vcommHostBackup);
+     free(mem->ginSegmentInfos);
+     free(mem->lsaNumSegments);
+     free(mem->segmentSizes);
+@@ -2529,4 +2542,367 @@
+     list[i] = list[i + 1];
+   }
+   *count -= 1;
++}
++
++////////////////////////////////////////////////////////////////////////////////
++// VComm Symmetric Window & GIN/GDAKI/RMA Offload Engine
++////////////////////////////////////////////////////////////////////////////////
++
++namespace {
++
++struct VCommExtSymSegment {
++  CUdeviceptr base = 0;
++  size_t size = 0;
++  int cudaDev = 0;
++  CUdevice cuDev = 0;
++  CUmemAllocationHandleType handleType = CU_MEM_HANDLE_TYPE_NONE;
++  int gpuDirectRdma = 0;
++  int activeMemRefs = 0;
++  bool unmapped = false;
++  void* hostHeaderBackup = nullptr;
++  size_t headerBytes = 0;
++};
++
++static std::mutex g_vcommSymSegMtx;
++static std::unordered_map<uint64_t, VCommExtSymSegment> g_vcommSymSegs;
++
++static void vcommSetPeerAccessForSymSegment(CUdeviceptr addr, size_t size, int ownerCudaDev) {
++  int nDevs = 0;
++  if (cudaGetDeviceCount(&nDevs) != cudaSuccess || nDevs <= 0) nDevs = 1;
++  CUmemAccessDesc desc = {};
++  desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++  desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++  for (int d = 0; d < nDevs; d++) {
++    int canAccess = 0;
++    if (d == ownerCudaDev || (cudaDeviceCanAccessPeer(&canAccess, d, ownerCudaDev) == cudaSuccess && canAccess)) {
++      desc.location.id = d;
++      (void)cuMemSetAccess(addr, size, &desc, 1);
++    }
++  }
++}
++
++static ncclResult_t vcommCreateDeviceSegmentHandle(size_t size, int cudaDev, CUmemAllocationHandleType reqHandleType,
++                                                   int gpuDirectRdma, CUmemGenericAllocationHandle* outHandle) {
++  CUdevice cuDev = 0;
++  CUCHECK(cuDeviceGet(&cuDev, cudaDev));
++  CUmemAllocationProp prop = {};
++  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++  prop.location.id = cuDev;
++  prop.requestedHandleTypes = reqHandleType;
++  if (gpuDirectRdma) prop.allocFlags.gpuDirectRDMACapable = 1;
++
++#if CUDART_VERSION >= 12030
++  if (prop.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) {
++    CUresult err = CUPFN(cuMemCreate(outHandle, size, &prop, 0));
++    if (err == CUDA_ERROR_NOT_PERMITTED || err == CUDA_ERROR_NOT_SUPPORTED) {
++      prop.requestedHandleTypes =
++          (CUmemAllocationHandleType)(prop.requestedHandleTypes & ~CU_MEM_HANDLE_TYPE_FABRIC);
++      CUCHECK(cuMemCreate(outHandle, size, &prop, 0));
++      return ncclSuccess;
++    } else if (err == CUDA_SUCCESS) {
++      return ncclSuccess;
++    }
++  }
++#endif
++  CUCHECK(cuMemCreate(outHandle, size, &prop, 0));
++  return ncclSuccess;
++}
++
++} // namespace
++
++ncclResult_t ncclDevrTryFreeSuspendedUserMem(void* ptr) {
++  if (ptr == nullptr) return ncclInvalidArgument;
++  std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
++  auto it = g_vcommSymSegs.find((uint64_t)(uintptr_t)ptr);
++  if (it == g_vcommSymSegs.end() || !it->second.unmapped) return ncclInvalidUsage;
++  size_t totalSize = it->second.size;
++  CUdeviceptr cur = it->second.base;
++  free(it->second.hostHeaderBackup);
++  g_vcommSymSegs.erase(it);
++  // Also erase any contiguous multi-segment entries starting right after cur
++  while (true) {
++    auto nit = g_vcommSymSegs.find((uint64_t)(cur + totalSize));
++    if (nit == g_vcommSymSegs.end() || !nit->second.unmapped) break;
++    totalSize += nit->second.size;
++    free(nit->second.hostHeaderBackup);
++    g_vcommSymSegs.erase(nit);
++  }
++  CUCHECKIGNORE(cuMemAddressFree(cur, totalSize));
++  return ncclSuccess;
++}
++
++void ncclDevrWindowMemStats(struct ncclComm* comm, uint64_t* outTotalBytes, uint64_t* outSuspendableBytes) {
++  uint64_t totalB = 0;
++  uint64_t suspB = 0;
++  if (comm != nullptr && comm->devrState.bigSize != 0) {
++    std::vector<uint64_t> seenAddrs;
++    for (struct ncclDevrMemory* mem = comm->devrState.memHead; mem != nullptr; mem = mem->next) {
++      if (mem->globalHasSysmemSegment || mem->primaryAddr == nullptr) continue;
++      uint64_t addr = (uint64_t)(uintptr_t)mem->primaryAddr;
++      if (std::find(seenAddrs.begin(), seenAddrs.end(), addr) != seenAddrs.end()) continue;
++      seenAddrs.push_back(addr);
++      totalB += mem->size;
++      suspB += mem->size;
++    }
++  }
++  if (outTotalBytes) *outTotalBytes = totalB;
++  if (outSuspendableBytes) *outSuspendableBytes = suspB;
++}
++
++ncclResult_t ncclDevrSuspendWindowsBatch(struct ncclComm** comms, int nComms) {
++  if (nComms <= 0 || comms == nullptr) return ncclSuccess;
++  const char* offEnv = getenv("VCOMM_POOL_ENABLE_OFFLOAD");
++  if (offEnv && *offEnv && atoi(offEnv) == 0) return ncclSuccess;
++
++  cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
++  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
++  ncclResult_t ret = ncclSuccess;
++
++  std::vector<uint64_t> candidateExtBases;
++  for (int k = 0; k < nComms; k++) {
++    struct ncclComm* comm = comms[k];
++    if (comm == nullptr || comm->devrState.bigSize == 0 || comm->devrState.memHead == nullptr) continue;
++    struct ncclDevrState* devr = &comm->devrState;
++
++    // 1. Evict comm->regCache entries created by ncclCommWindowRegister so no stale dma-buf MR pins HBM
++    for (int w = 0; w < devr->winSortedCount; w++) {
++      struct ncclDevrWindow* winHost = devr->winSorted[w].win;
++      if (winHost != nullptr && winHost->localRegHandle != nullptr) {
++        NCCLCHECKGOTO(ncclRegEvictForSuspend(comm, winHost->localRegHandle), ret, exit);
++      }
++    }
++
++    // 2. Fence RDMA Indirect MKeys, unbind NVLS multicast, unmap LSA flat VA, and release window handles
++    for (struct ncclDevrMemory* mem = devr->memHead; mem != nullptr; mem = mem->next) {
++      if (mem->vcommSuspended || mem->globalHasSysmemSegment) continue;
++
++      void* selfFlatAddr = (char*)devr->lsaFlatBase + devr->lsaDomainSelf * devr->bigSize + mem->bigOffset;
++      mem->vcommHasExtUserMapping = (mem->primaryAddr != nullptr && mem->primaryAddr != selfFlatAddr);
++
++      if (vcommSymmMrSuspendRange(mem->primaryAddr, mem->size) != VCOMM_SUCCESS) {
++        ret = ncclInternalError;
++        goto exit;
++      }
++
++      for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
++        NCCLCHECKGOTO(symUnbindTeamMemory(comm, t, mem), ret, exit);
++      }
++
++      if (mem->vcommHasExtUserMapping) {
++        std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
++        size_t off = 0;
++        for (int s = 0; s < mem->numSegments; s++) {
++          CUdeviceptr segBase = (CUdeviceptr)((char*)mem->primaryAddr + off);
++          size_t segSize = mem->segmentSizes[s];
++          auto& entry = g_vcommSymSegs[(uint64_t)segBase];
++          if (entry.base == 0) {
++            CUmemAllocationProp prop = {};
++            if (mem->memHandles[s] != 0) {
++              (void)cuMemGetAllocationPropertiesFromHandle(&prop, mem->memHandles[s]);
++            }
++            entry.base = segBase;
++            entry.size = segSize;
++            entry.cudaDev = comm->cudaDev;
++            entry.handleType = (prop.requestedHandleTypes != CU_MEM_HANDLE_TYPE_NONE) ? prop.requestedHandleTypes
++                                                                                      : ncclCuMemHandleType;
++            entry.gpuDirectRdma = prop.allocFlags.gpuDirectRDMACapable ? 1 : (comm->ginState.supported ? 1 : 0);
++            int gdrAttr = 0;
++            CUdevice cuDev = 0;
++            if (cuDeviceGet(&cuDev, comm->cudaDev) == CUDA_SUCCESS &&
++                cuDeviceGetAttribute(&gdrAttr, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cuDev) ==
++                    CUDA_SUCCESS &&
++                gdrAttr) {
++              entry.gpuDirectRdma = 1;
++            }
++            int fabAttr = 0;
++#if CUDART_VERSION >= 12030
++            if (cuDeviceGet(&cuDev, comm->cudaDev) == CUDA_SUCCESS &&
++                CUPFN(cuDeviceGetAttribute(&fabAttr, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, cuDev)) ==
++                    CUDA_SUCCESS &&
++                fabAttr) {
++              entry.handleType =
++                  (CUmemAllocationHandleType)(entry.handleType | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR |
++                                              CU_MEM_HANDLE_TYPE_FABRIC);
++            } else
++#endif
++            {
++              entry.handleType =
++                  (CUmemAllocationHandleType)(entry.handleType | CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
++            }
++          }
++          if (s == 0 && segSize > 0) {
++            size_t hdrSz = std::min<size_t>(segSize, 2ULL << 20);
++            if (entry.hostHeaderBackup == nullptr || entry.headerBytes < hdrSz) {
++              free(entry.hostHeaderBackup);
++              entry.hostHeaderBackup = malloc(hdrSz);
++              entry.headerBytes = entry.hostHeaderBackup ? hdrSz : 0;
++            }
++            if (entry.hostHeaderBackup != nullptr && entry.headerBytes > 0) {
++              CUDACHECKGOTO(cudaMemcpy(entry.hostHeaderBackup, (const void*)(uintptr_t)segBase, entry.headerBytes,
++                                       cudaMemcpyDeviceToHost),
++                            ret, exit);
++            }
++          }
++          candidateExtBases.push_back((uint64_t)segBase);
++          off += segSize;
++        }
++      } else if (mem->primaryAddr != nullptr && mem->size > 0) {
++        // Internal resourceWindow (ginSignalShadows + hybridLsaBarrier + lsaPeerDelta4G): preserve stateful contents!
++        if (mem->vcommHostBackup == nullptr || mem->vcommHostBackupBytes < mem->size) {
++          free(mem->vcommHostBackup);
++          mem->vcommHostBackup = malloc(mem->size);
++          mem->vcommHostBackupBytes = mem->vcommHostBackup ? mem->size : 0;
++        }
++        if (mem->vcommHostBackup != nullptr && mem->vcommHostBackupBytes == mem->size) {
++          CUDACHECKGOTO(cudaMemcpy(mem->vcommHostBackup, mem->primaryAddr, mem->size, cudaMemcpyDeviceToHost), ret,
++                        exit);
++        }
++      }
++
++      if (ncclDevrWinRegEnabled(mem->winFlags, ncclDevrRegisterLsa)) {
++        for (int rank = 0; rank < devr->lsaDomainSize; rank++) {
++          symMemoryUnmapLsaRank(devr, mem, rank);
++        }
++      } else {
++        symMemoryUnmapLsaRank(devr, mem, devr->lsaDomainSelf);
++      }
++
++      for (int s = 0; s < mem->numSegments; s++) {
++        if (mem->memHandles[s] != 0) {
++          CUCHECKIGNORE(cuMemRelease(mem->memHandles[s]));
++          mem->memHandles[s] = 0;
++        }
++      }
++      mem->vcommSuspended = true;
++    }
++  }
++
++  // 3. Unmap & release deduplicated external ncclMemAlloc segments so physical HBM drops to 0 B
++  if (!candidateExtBases.empty()) {
++    std::sort(candidateExtBases.begin(), candidateExtBases.end());
++    candidateExtBases.erase(std::unique(candidateExtBases.begin(), candidateExtBases.end()), candidateExtBases.end());
++    std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
++    for (uint64_t key : candidateExtBases) {
++      auto it = g_vcommSymSegs.find(key);
++      if (it == g_vcommSymSegs.end() || it->second.unmapped) continue;
++      CUmemGenericAllocationHandle origH = 0;
++      if (cuMemRetainAllocationHandle(&origH, (void*)(uintptr_t)it->second.base) == CUDA_SUCCESS) {
++        CUCHECKIGNORE(cuMemRelease(origH));
++        CUCHECKIGNORE(cuMemUnmap(it->second.base, it->second.size));
++        CUCHECKIGNORE(cuMemRelease(origH));
++        it->second.unmapped = true;
++      }
++    }
++  }
++
++exit:
++  cudaThreadExchangeStreamCaptureMode(&captureMode);
++  return ret;
++}
++
++ncclResult_t ncclDevrResumeWindowsBatch(struct ncclComm** comms, int nComms) {
++  if (nComms <= 0 || comms == nullptr) return ncclSuccess;
++  const char* offEnv = getenv("VCOMM_POOL_ENABLE_OFFLOAD");
++  if (offEnv && *offEnv && atoi(offEnv) == 0) return ncclSuccess;
++
++  cudaStreamCaptureMode captureMode = cudaStreamCaptureModeRelaxed;
++  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
++  ncclResult_t ret = ncclSuccess;
++
++  // 1. Recreate & map deduplicated external ncclMemAlloc segments at their exact original VAs
++  {
++    std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
++    for (auto& kv : g_vcommSymSegs) {
++      VCommExtSymSegment& seg = kv.second;
++      if (!seg.unmapped) continue;
++      // Only resume segments belonging to this batch's CUDA device
++      if (seg.cudaDev != comms[0]->cudaDev) continue;
++      CUmemGenericAllocationHandle newH = 0;
++      NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(seg.size, seg.cudaDev, seg.handleType, seg.gpuDirectRdma, &newH),
++                    ret, exit);
++      if (cuMemMap(seg.base, seg.size, 0, newH, 0) != CUDA_SUCCESS) {
++        CUCHECKIGNORE(cuMemRelease(newH));
++        ret = ncclUnhandledCudaError;
++        goto exit;
++      }
++      vcommSetPeerAccessForSymSegment(seg.base, seg.size, seg.cudaDev);
++      if (seg.hostHeaderBackup != nullptr && seg.headerBytes > 0) {
++        CUDACHECKGOTO(cudaMemcpy((void*)(uintptr_t)seg.base, seg.hostHeaderBackup, seg.headerBytes,
++                                 cudaMemcpyHostToDevice),
++                      ret, exit);
++        if (seg.size > seg.headerBytes) {
++          CUDACHECKGOTO(cudaMemset((char*)(uintptr_t)seg.base + seg.headerBytes, 0, seg.size - seg.headerBytes), ret,
++                        exit);
++        }
++      } else {
++        CUDACHECKGOTO(cudaMemset((void*)(uintptr_t)seg.base, 0, seg.size), ret, exit);
++      }
++      CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
++      seg.unmapped = false;
++    }
++  }
++
++  // 2. Deterministic communicator ordering (by commHash, then ascending mem->registryId) for lockstep LSA AllGather!
++  {
++    std::vector<struct ncclComm*> sortedComms;
++    for (int k = 0; k < nComms; k++) {
++      if (comms[k] != nullptr && comms[k]->devrState.bigSize != 0 && comms[k]->devrState.memHead != nullptr) {
++        sortedComms.push_back(comms[k]);
++      }
++    }
++    std::sort(sortedComms.begin(), sortedComms.end(),
++              [](struct ncclComm* a, struct ncclComm* b) { return a->commHash < b->commHash; });
++
++    for (struct ncclComm* comm : sortedComms) {
++      struct ncclDevrState* devr = &comm->devrState;
++      std::vector<struct ncclDevrMemory*> mems;
++      for (struct ncclDevrMemory* m = devr->memHead; m != nullptr; m = m->next) {
++        if (m->vcommSuspended) mems.push_back(m);
++      }
++      if (mems.empty()) continue;
++      std::sort(mems.begin(), mems.end(),
++                [](struct ncclDevrMemory* a, struct ncclDevrMemory* b) { return a->registryId < b->registryId; });
++
++      for (struct ncclDevrMemory* mem : mems) {
++        size_t off = 0;
++        for (int s = 0; s < mem->numSegments; s++) {
++          if (mem->vcommHasExtUserMapping) {
++            CUCHECKGOTO(cuMemRetainAllocationHandle(&mem->memHandles[s], (char*)mem->primaryAddr + off), ret, exit);
++          } else {
++            int gdr = comm->ginState.supported ? 1 : 0;
++            NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(mem->segmentSizes[s], comm->cudaDev, ncclCuMemHandleType, gdr,
++                                                         &mem->memHandles[s]),
++                          ret, exit);
++          }
++          off += mem->segmentSizes[s];
++        }
++
++        NCCLCHECKGOTO(symMemoryMapLsa(comm, mem), ret, exit);
++        if (!mem->vcommHasExtUserMapping) {
++          if (mem->vcommHostBackup != nullptr && mem->vcommHostBackupBytes == mem->size) {
++            CUDACHECKGOTO(cudaMemcpy(mem->primaryAddr, mem->vcommHostBackup, mem->size, cudaMemcpyHostToDevice), ret,
++                          exit);
++          } else {
++            CUDACHECKGOTO(cudaMemset(mem->primaryAddr, 0, mem->size), ret, exit);
++          }
++          CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
++        }
++
++        for (struct ncclDevrTeam* t = devr->teamHead; t != nullptr; t = t->next) {
++          NCCLCHECKGOTO(symBindTeamMemory(comm, t, mem), ret, exit);
++        }
++
++        if (vcommSymmMrResumeRange(mem->primaryAddr, mem->size) != VCOMM_SUCCESS) {
++          ret = ncclInternalError;
++          goto exit;
++        }
++        mem->vcommSuspended = false;
++      }
++    }
++  }
++
++exit:
++  cudaThreadExchangeStreamCaptureMode(&captureMode);
++  return ret;
+ }
+diff -ruN a/src/dev_runtime_internal.h b/src/dev_runtime_internal.h
+--- a/src/dev_runtime_internal.h	2026-11-29 14:14:49
++++ b/src/dev_runtime_internal.h	2026-11-29 17:01:22
+@@ -84,6 +84,10 @@
+   // GIN registration state.
+   int numGinSegments;                              // 1 unless GIN needs multiple per-segment windows
+   struct ncclDevrGinSegmentInfo* ginSegmentInfos;  // per-GIN-segment info
++  bool vcommSuspended;
++  bool vcommHasExtUserMapping;
++  void* vcommHostBackup;
++  size_t vcommHostBackupBytes;
+ };
+ 
+ ncclResult_t ncclDevrPopulateSegmentSizes(struct ncclDevrMemory* mem, int numSegments);
+diff -ruN a/src/device/Makefile b/src/device/Makefile
+--- a/src/device/Makefile	2026-11-29 17:20:47
++++ b/src/device/Makefile	2026-11-27 13:03:27
+@@ -20,7 +20,8 @@
  MANIFEST := $(OBJDIR)/manifest
  DEVGLUE_OBJ  := $(OBJDIR)/device_glue.o
  
@@ -49,11 +522,10 @@ index cbe0689..111722e 100644
  NVCUFLAGS += $(INCFLAGS) --compiler-options "-fPIC -fvisibility=hidden"
  CXXFLAGS  += $(INCFLAGS)
  
-diff --git a/src/genk_runtime.cc b/src/genk_runtime.cc
-index 2c179d5..962421e 100644
---- a/src/genk_runtime.cc
-+++ b/src/genk_runtime.cc
-@@ -23,7 +23,7 @@ static ncclResult_t ncclGenkInitRingTopology(struct ncclComm* comm) {
+diff -ruN a/src/genk_runtime.cc b/src/genk_runtime.cc
+--- a/src/genk_runtime.cc	2026-11-29 17:20:47
++++ b/src/genk_runtime.cc	2026-11-29 12:41:01
+@@ -23,7 +23,7 @@
      genkRing.index = ring.index;
      genkRing.userRanks = comm->channels[c].devRingUserRanks;
    }
@@ -62,7 +534,7 @@ index 2c179d5..962421e 100644
    ncclCommPushCudaFree(comm, comm->symkState.genkComm.rings);
    NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.rings, rings, nChannels));
    return ncclSuccess;
-@@ -74,7 +74,7 @@ static ncclResult_t ncclGenkInitTreeTopology(struct ncclComm* comm) {
+@@ -74,7 +74,7 @@
        }
      }
    }
@@ -71,10 +543,9 @@ index 2c179d5..962421e 100644
    ncclCommPushCudaFree(comm, comm->symkState.genkComm.trees);
    NCCLCHECK(ncclCudaMemcpy(comm->symkState.genkComm.trees, trees, nChannels));
    return ncclSuccess;
-diff --git a/src/include/alloc.h b/src/include/alloc.h
-index 2749b74..a020115 100644
---- a/src/include/alloc.h
-+++ b/src/include/alloc.h
+diff -ruN a/src/include/alloc.h b/src/include/alloc.h
+--- a/src/include/alloc.h	2026-11-29 17:20:47
++++ b/src/include/alloc.h	2026-11-29 12:41:01
 @@ -14,6 +14,10 @@
  #include "utils.h"
  #include "p2p.h"
@@ -86,7 +557,7 @@ index 2749b74..a020115 100644
  struct ncclComm;
  #include "os.h"
  #include <memory>
-@@ -277,6 +281,7 @@ static inline ncclResult_t ncclCuMemAllocAddr(void** ptr, CUmemGenericAllocation
+@@ -277,6 +281,7 @@
  
  static inline ncclResult_t ncclCuMemFreeAddr(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
    if (ptr == NULL) return ncclSuccess;
@@ -94,7 +565,7 @@ index 2749b74..a020115 100644
    ncclResult_t result = ncclSuccess;
    size_t totalSize = 0;
    struct ncclMemUntrackInfo info = {};
-@@ -319,6 +324,13 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
+@@ -319,6 +324,13 @@
    CUmemGenericAllocationHandle handle;
    int cudaDev;
    int flag = 0;
@@ -108,7 +579,7 @@ index 2749b74..a020115 100644
    CUDACHECK(cudaGetDevice(&cudaDev));
    CUCHECK(cuDeviceGet(&currentDev, cudaDev));
    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-@@ -347,6 +359,7 @@ static inline ncclResult_t ncclCuMemAlloc(void** ptr, CUmemGenericAllocationHand
+@@ -347,6 +359,7 @@
  
  static inline ncclResult_t ncclCuMemFree(void* ptr, struct ncclMemManager* manager, int numSegments = 1) {
    if (ptr == NULL) return ncclSuccess;
@@ -116,11 +587,24 @@ index 2749b74..a020115 100644
    ncclResult_t result = ncclSuccess;
    size_t totalSize = 0;
    struct ncclMemUntrackInfo info = {};
-diff --git a/src/include/mem_manager.h b/src/include/mem_manager.h
-index 3ecea7b..07a3432 100644
---- a/src/include/mem_manager.h
-+++ b/src/include/mem_manager.h
-@@ -32,6 +32,7 @@ typedef CUmemFabricHandle_v1 CUmemFabricHandle;
+diff -ruN a/src/include/dev_runtime.h b/src/include/dev_runtime.h
+--- a/src/include/dev_runtime.h	2026-11-29 14:14:49
++++ b/src/include/dev_runtime.h	2026-11-29 15:17:21
+@@ -192,4 +192,10 @@
+ ncclResult_t ncclDevrGetLsaTeamPtrMC(struct ncclComm* comm, struct ncclDevrWindow* winHost, size_t offset,
+                                      struct ncclTeam lsaTeam, void** outPtr);
+ 
++// VComm symmetric window & GIN/RMA offload hooks
++ncclResult_t ncclDevrSuspendWindowsBatch(struct ncclComm** comms, int nComms);
++ncclResult_t ncclDevrResumeWindowsBatch(struct ncclComm** comms, int nComms);
++void ncclDevrWindowMemStats(struct ncclComm* comm, uint64_t* outTotalBytes, uint64_t* outSuspendableBytes);
++ncclResult_t ncclDevrTryFreeSuspendedUserMem(void* ptr);
++
+ #endif
+diff -ruN a/src/include/mem_manager.h b/src/include/mem_manager.h
+--- a/src/include/mem_manager.h	2026-11-29 17:20:47
++++ b/src/include/mem_manager.h	2026-11-27 13:03:27
+@@ -32,6 +32,7 @@
  #endif
  
  struct ncclComm;
@@ -128,7 +612,7 @@ index 3ecea7b..07a3432 100644
  
  // Initial capacity for exported peers array
  #define NCCL_MEM_EXPORT_PEERS_INIT 8
-@@ -128,6 +129,7 @@ typedef struct ncclMemManager {
+@@ -128,6 +129,7 @@
    size_t cpuBackupUsage;
  
    int commCudaDev;
@@ -136,11 +620,21 @@ index 3ecea7b..07a3432 100644
  } ncclMemManager;
  
  struct ncclMemManagerTask {
-diff --git a/src/init.cc b/src/init.cc
-index 510f345..4387f5a 100644
---- a/src/init.cc
-+++ b/src/init.cc
-@@ -724,10 +724,10 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
+diff -ruN a/src/include/register.h b/src/include/register.h
+--- a/src/include/register.h	2026-11-29 14:14:49
++++ b/src/include/register.h	2026-11-29 15:15:57
+@@ -68,6 +68,7 @@
+ };
+ 
+ ncclResult_t ncclRegCleanup(struct ncclComm* comm);
++ncclResult_t ncclRegEvictForSuspend(struct ncclComm* comm, void* handle);
+ ncclResult_t ncclCommGraphRegister(const ncclComm_t comm, void* buff, size_t size, void** handle);
+ ncclResult_t ncclCommGraphDeregister(const ncclComm_t comm, struct ncclReg* handle);
+ ncclResult_t ncclRegLocalIsValid(struct ncclReg* reg, bool* isValid);
+diff -ruN a/src/init.cc b/src/init.cc
+--- a/src/init.cc	2026-11-29 17:20:47
++++ b/src/init.cc	2026-11-27 13:03:27
+@@ -724,10 +724,10 @@
    NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
                                          /*concurrent=*/false, &deviceStream),
                  ret, fail);
@@ -153,7 +647,7 @@ index 510f345..4387f5a 100644
                  ret, fail);
    ncclCommPushCudaFree(comm, tmpCommAndChans.comm.rankToLocalRank);
    NCCLCHECKGOTO(ncclCudaMemcpyAsync(tmpCommAndChans.comm.rankToLocalRank, comm->rankToLocalRank, comm->nRanks,
-@@ -809,7 +809,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
+@@ -809,7 +809,7 @@
      NCCLCHECKGOTO(ncclCudaHostCalloc(&comm->hostCountersBlock, 1), ret, fail);
      ncclCommPushCudaHostFree(comm, comm->hostCountersBlock);
      // Allocate this communicator's device counter block.
@@ -162,7 +656,7 @@ index 510f345..4387f5a 100644
      ncclCommPushCudaFree(comm, comm->deviceCountersBlock);
      tmpCommAndChans.comm.progressCounters = comm->deviceCountersBlock;
      // Capture a CPU/GPU clock offset for optional timestamp consumers,
-@@ -820,7 +820,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
+@@ -820,7 +820,7 @@
    }
  
    if (comm->denseToUserRank != nullptr) {
@@ -171,11 +665,19 @@ index 510f345..4387f5a 100644
                    ret, fail);
      ncclCommPushCudaFree(comm, tmpCommAndChans.comm.denseToUserRank);
      NCCLCHECKGOTO(ncclCudaMemcpyAsync(tmpCommAndChans.comm.denseToUserRank, comm->denseToUserRank, nRanks,
-diff --git a/src/mem_manager.cc b/src/mem_manager.cc
-index d96d8bc..badaf4a 100644
---- a/src/mem_manager.cc
-+++ b/src/mem_manager.cc
-@@ -24,6 +24,16 @@
+diff -ruN a/src/mem_manager.cc b/src/mem_manager.cc
+--- a/src/mem_manager.cc	2026-11-29 17:20:47
++++ b/src/mem_manager.cc	2026-11-29 17:02:40
+@@ -6,6 +6,8 @@
+  *************************************************************************/
+ 
+ #include "comm.h"
++#include "dev_runtime.h"
++#include "dev_runtime_internal.h"
+ #include "alloc.h"
+ #include "checks.h"
+ #include "argcheck.h"
+@@ -24,7 +26,17 @@
  #include <string.h>
  #include <stdlib.h>
  #include <mutex>
@@ -187,12 +689,13 @@ index d96d8bc..badaf4a 100644
 +#define VCOMM_POOL_NO_VERBS_INCLUDE
 +#endif
 +#include "vcomm_pool.h"
-+
-+static void ncclVCommCleanupNvlsState(struct ncclComm* comm);
  
++static void ncclVCommCleanupNvlsState(struct ncclComm* comm);
++
  // Internal parameter to disable memory manager for testing
  NCCL_PARAM(MemManagerDisable, "DISABLE_MEM_MANAGER", 0);
-@@ -50,6 +60,9 @@ ncclResult_t ncclMemManagerInit(struct ncclComm* comm) {
+ 
+@@ -50,6 +62,9 @@
    mgr->totalOffloadImported = 0;
    mgr->cpuBackupUsage = 0;
    mgr->commCudaDev = comm->cudaDev;
@@ -202,7 +705,7 @@ index d96d8bc..badaf4a 100644
  
    COMPILER_ATOMIC_STORE(&mgr->initialized, 1, std::memory_order_release);
  
-@@ -115,6 +128,8 @@ ncclResult_t ncclMemManagerDestroy(struct ncclComm* comm) {
+@@ -115,6 +130,8 @@
  
    mgr->entries = nullptr;
    mgr->numEntries = 0;
@@ -211,7 +714,7 @@ index d96d8bc..badaf4a 100644
  
    // Explicitly call destructor for std::mutex
    mgr->lock.~mutex();
-@@ -355,6 +370,7 @@ ncclResult_t ncclMemUntrackPersist(struct ncclMemManager* manager, void* ptr, si
+@@ -355,6 +372,7 @@
  ncclResult_t ncclDynMemMarkExportToPeer(struct ncclMemManager* manager, void* ptr, int peerRank) {
    if (ncclParamMemManagerDisable()) return ncclSuccess;
    if (manager == nullptr || ptr == nullptr) return ncclInternalError;
@@ -219,7 +722,7 @@ index d96d8bc..badaf4a 100644
    if (!COMPILER_ATOMIC_LOAD(&manager->initialized, std::memory_order_acquire)) {
      WARN("MemManager: Cannot mark export for ptr=%p, manager not initialized", ptr);
      return ncclInternalError;
-@@ -428,6 +444,9 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
+@@ -428,6 +446,9 @@
      WARN("MemManager: Already suspended");
      return ncclInvalidUsage;
    }
@@ -229,7 +732,7 @@ index d96d8bc..badaf4a 100644
  
    ncclResult_t ret = ncclSuccess;
    size_t releasedScratch = 0;
-@@ -438,6 +457,9 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
+@@ -438,6 +459,9 @@
    ncclDynMemEntry* entry = nullptr;
  
    CUDACHECK(cudaDeviceSynchronize());
@@ -239,7 +742,7 @@ index d96d8bc..badaf4a 100644
    NCCLCHECKGOTO(bootstrapBarrier(comm->bootstrap, comm->rank, comm->nRanks, 0xBEEF), ret, fail);
  
    // Step 1: Unmap all peer-imported buffers first
-@@ -525,6 +547,9 @@ ncclResult_t ncclCommMemSuspend(struct ncclComm* comm) {
+@@ -525,6 +549,9 @@
      entry = entry->next;
    }
  
@@ -249,7 +752,7 @@ index d96d8bc..badaf4a 100644
    manager->released = 1;
  
    INFO(NCCL_ALLOC,
-@@ -560,9 +585,15 @@ ncclResult_t ncclCommMemResume(struct ncclComm* comm) {
+@@ -560,9 +587,15 @@
      WARN("MemManager: Not in suspended state");
      return ncclInvalidUsage;
    }
@@ -265,7 +768,7 @@ index d96d8bc..badaf4a 100644
    int restoredPeerCount = 0;
    size_t restoredLocalBytes = 0;
    size_t restoredPeerBytes = 0;
-@@ -938,6 +969,9 @@ fail:
+@@ -938,6 +971,9 @@
    free(allCounts);
    free(localInfos);
    free(allInfos);
@@ -275,7 +778,23 @@ index d96d8bc..badaf4a 100644
    return ret;
  }
  
-@@ -1112,24 +1146,649 @@ ncclResult_t ncclCommMemStats(ncclComm_t comm, ncclCommMemStat_t stat, uint64_t*
+@@ -1107,29 +1143,676 @@
+   }
+ 
+   if (comm->memManager == nullptr) {
+-    *value = 0;
++    uint64_t symTotal = 0, symSusp = 0;
++    ncclDevrWindowMemStats(comm, &symTotal, &symSusp);
++    if (stat == ncclStatGpuMemTotal) {
++      *value = symTotal;
++    } else if (stat == ncclStatGpuMemSuspend) {
++      *value = symSusp;
++    } else if (stat == ncclStatGpuMemSuspended) {
++      *value = (comm->devrState.memHead != nullptr && comm->devrState.memHead->vcommSuspended) ? 1 : 0;
++    } else {
++      *value = 0;
++    }
+     return ncclSuccess;
    }
  
    ncclMemManager* manager = comm->memManager;
@@ -292,6 +811,8 @@ index d96d8bc..badaf4a 100644
 +#endif
 +  size_t rawPersist = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed);
 +  size_t effPersist = (rawPersist > nvlsSuspendableBytes) ? (rawPersist - nvlsSuspendableBytes) : 0;
++  uint64_t symTotalBytes = 0, symSuspBytes = 0;
++  ncclDevrWindowMemStats(comm, &symTotalBytes, &symSuspBytes);
    switch (stat) {
    case ncclStatGpuMemTotal:
 -    *value = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed) +
@@ -299,7 +820,7 @@ index d96d8bc..badaf4a 100644
               COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
 -             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed);
 +             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes +
-+             vs.total_ctrl_compacted_bytes;
++             vs.total_ctrl_compacted_bytes + symTotalBytes;
      return ncclSuccess;
    case ncclStatGpuMemPersist:
 -    *value = COMPILER_ATOMIC_LOAD(&manager->totalPersist, std::memory_order_relaxed);
@@ -309,7 +830,7 @@ index d96d8bc..badaf4a 100644
      *value = COMPILER_ATOMIC_LOAD(&manager->totalScratch, std::memory_order_relaxed) +
 -             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed);
 +             COMPILER_ATOMIC_LOAD(&manager->totalOffload, std::memory_order_relaxed) + vs.total_aligned_bytes +
-+             nvlsSuspendableBytes;
++             nvlsSuspendableBytes + symSuspBytes;
      return ncclSuccess;
    case ncclStatGpuMemSuspended:
 -    // Boolean: 0=active, 1=suspended
@@ -324,7 +845,7 @@ index d96d8bc..badaf4a 100644
    default:
      return ncclInvalidArgument;
    }
- }
++}
 +
 +namespace {
 +
@@ -868,7 +1389,7 @@ index d96d8bc..badaf4a 100644
 +  CUDACHECK(cudaDeviceSynchronize());
 +  for (int k = 0; k < nComms; k++) {
 +    if (!comms[k]) continue;
-+    if (comms[k]->nRanks > comms[k]->nNodes || comms[k]->MNNVL != 0) {
++    if (comms[k]->nRanks > comms[k]->nNodes || comms[k]->MNNVL != 0 || comms[k]->devrState.memHead != nullptr) {
 +      postComms.push_back(comms[k]);
 +    }
 +    if (comms[k]->proxyState) {
@@ -882,13 +1403,22 @@ index d96d8bc..badaf4a 100644
 +  NCCLCHECK(ncclVCommThinBatchBarrier(comms, nComms, worldComm, 0xBEEF));
 +  bool anyNvls = false;
 +  NCCLCHECK(ncclVCommSuspendNvlsBatch(comms, nComms, &anyNvls));
++  NCCLCHECK(ncclDevrSuspendWindowsBatch(comms, nComms));
 +  if (!pools.empty() && vcommPoolSuspendBatch(pools.data(), (int)pools.size()) != VCOMM_SUCCESS) {
 +    cudaSetDevice(saveDev);
 +    return ncclInternalError;
 +  }
 +  if (!postComms.empty()) {
-+    ncclComm_t postWorld =
-+        (worldComm != nullptr && (worldComm->nRanks > worldComm->nNodes || worldComm->MNNVL != 0)) ? worldComm : nullptr;
++    bool worldInPost = false;
++    if (worldComm != nullptr) {
++      for (ncclComm_t pc : postComms) {
++        if (pc == worldComm) {
++          worldInPost = true;
++          break;
++        }
++      }
++    }
++    ncclComm_t postWorld = worldInPost ? worldComm : nullptr;
 +    NCCLCHECK(ncclVCommThinBatchBarrier(postComms.data(), (int)postComms.size(), postWorld, 0xBEF0));
 +  }
 +  for (int k = 0; k < nComms; k++) if (comms[k] && comms[k]->memManager) comms[k]->memManager->released = 1;
@@ -915,6 +1445,7 @@ index d96d8bc..badaf4a 100644
 +  }
 +  NCCLCHECK(ncclVCommResumeNvlsBatch(comms, nComms));
 +  NCCLCHECK(ncclVCommResumeIpcBatch(comms, nComms, worldComm));
++  NCCLCHECK(ncclDevrResumeWindowsBatch(comms, nComms));
 +  for (int k = 0; k < nComms; k++) if (comms[k] && comms[k]->memManager) comms[k]->memManager->released = 0;
 +  NCCLCHECK(ncclVCommThinBatchBarrier(comms, nComms, worldComm, 0xCAFE));
 +  CUDACHECK(cudaSetDevice(saveDev));
@@ -929,12 +1460,11 @@ index d96d8bc..badaf4a 100644
 +NCCL_API(ncclResult_t, ncclCommResumeBatch, ncclComm_t* comms, int nComms);
 +ncclResult_t ncclCommResumeBatch(ncclComm_t* comms, int nComms) {
 +  return ncclCommResumeBatchWithWorld(comms, nComms, nullptr);
-+}
-diff --git a/src/nccl.h.in b/src/nccl.h.in
-index 0b1ef92..d4a3abe 100644
---- a/src/nccl.h.in
-+++ b/src/nccl.h.in
-@@ -433,13 +433,23 @@ ncclResult_t pncclCommSuspend(ncclComm_t comm, int flags);
+ }
+diff -ruN a/src/nccl.h.in b/src/nccl.h.in
+--- a/src/nccl.h.in	2026-11-29 17:20:47
++++ b/src/nccl.h.in	2026-11-27 13:03:27
+@@ -433,13 +433,23 @@
   */
  ncclResult_t  ncclCommResume(ncclComm_t comm);
  ncclResult_t pncclCommResume(ncclComm_t comm);
@@ -959,11 +1489,36 @@ index 0b1ef92..d4a3abe 100644
  } ncclCommMemStat_t;
  
  /*
-diff --git a/src/transport/net.cc b/src/transport/net.cc
-index c704a7e..3d8d84a 100644
---- a/src/transport/net.cc
-+++ b/src/transport/net.cc
-@@ -500,21 +500,22 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
+diff -ruN a/src/register/register.cc b/src/register/register.cc
+--- a/src/register/register.cc	2026-11-29 14:14:49
++++ b/src/register/register.cc	2026-11-29 15:15:58
+@@ -148,6 +148,22 @@
+   return ncclSuccess;
+ }
+ 
++ncclResult_t ncclRegEvictForSuspend(struct ncclComm* comm, void* handle) {
++  if (comm == nullptr || handle == nullptr) return ncclSuccess;
++  struct ncclReg* reg = (struct ncclReg*)handle;
++  if (reg->state == 0) return ncclSuccess;
++  NCCLCHECK(regCleanup(comm, reg));
++  reg->state = 0;
++  reg->netHandleHead = nullptr;
++  reg->nvlsUbReg = nullptr;
++  reg->collnetHandle = nullptr;
++  reg->collnetProxyconn = nullptr;
++  memset(&reg->regIpcAddrs, 0, sizeof(reg->regIpcAddrs));
++  reg->ipcInfos = nullptr;
++  reg->ipcInfosSize = 0;
++  return ncclSuccess;
++}
++
+ NCCL_API(ncclResult_t, ncclCommRegister, const ncclComm_t comm, void* buff, size_t size, void** handle);
+ ncclResult_t ncclCommRegister(const ncclComm_t comm, void* buff, size_t size, void** handle) {
+   NCCLCHECK(PtrCheck(handle, "ncclCommRegister", "handle"));
+diff -ruN a/src/transport/net.cc b/src/transport/net.cc
+--- a/src/transport/net.cc	2026-11-29 17:20:47
++++ b/src/transport/net.cc	2026-11-29 12:41:01
+@@ -500,21 +500,22 @@
    } else if (!(map->sameProcess && map->cudaDev == comm->cudaDev)) {
      if (!map->sameProcess) NCCLCHECK(netMapShm(comm, &send->proxyConn, map->mems + NCCL_NET_MAP_HOSTMEM));
      if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
@@ -991,7 +1546,7 @@ index c704a7e..3d8d84a 100644
        }
        map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = (char*)(*sharedDevMemPtr);
        map->mems[NCCL_NET_MAP_SHARED_DEVMEM].cpuPtr = NULL;
-@@ -639,7 +640,7 @@ static ncclResult_t sendFree(struct ncclComm* comm, struct ncclConnector* send)
+@@ -639,7 +640,7 @@
    if (map) {
      int cudaDev;
      CUDACHECK(cudaGetDevice(&cudaDev));
@@ -1000,7 +1555,7 @@ index c704a7e..3d8d84a 100644
        if (ncclCuMemEnable()) {
          // cuMem API support
          NCCLCHECK(ncclP2pFreeShareableBuffer(&map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
-@@ -690,7 +691,11 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int
+@@ -690,7 +691,11 @@
  
    if (cuda && state->cudaBuff == NULL) {
      if (sameProcess == 0 || ncclCuMemEnable()) {
@@ -1013,7 +1568,7 @@ index c704a7e..3d8d84a 100644
      } else {
        NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
      }
-@@ -963,9 +968,13 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
+@@ -963,9 +968,13 @@
      if (resources->shared == 0) {
        if (!map->sameProcess || ncclCuMemEnable()) {
          ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
@@ -1028,7 +1583,7 @@ index c704a7e..3d8d84a 100644
        } else {
          NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                   proxyState->memManager));
-@@ -1144,9 +1153,12 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
+@@ -1144,9 +1153,12 @@
    if (map->mems[NCCL_NET_MAP_DEVMEM].size) {
      if (resources->shared == 0) {
        if (ncclCuMemEnable()) {
@@ -1042,10 +1597,114 @@ index c704a7e..3d8d84a 100644
        } else {
          NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                   proxyState->memManager));
-diff --git a/src/transport/net_ib/reg.cc b/src/transport/net_ib/reg.cc
-index 3bd527e..92c056c 100644
---- a/src/transport/net_ib/reg.cc
-+++ b/src/transport/net_ib/reg.cc
+diff -ruN a/src/transport/net_ib/gdaki/gin_host_gdaki.cc b/src/transport/net_ib/gdaki/gin_host_gdaki.cc
+--- a/src/transport/net_ib/gdaki/gin_host_gdaki.cc	2026-11-29 14:14:49
++++ b/src/transport/net_ib/gdaki/gin_host_gdaki.cc	2026-11-29 15:16:41
+@@ -20,6 +20,7 @@
+ #include "mlx5/mlx5dvwrap.h"
+ #include "gin/gin_host.h"
+ #include "gin_host_gdaki.h"
++#include "vcomm_pool.h"
+ #include "plugin/nccl_net.h"
+ #include "param.h"
+ 
+@@ -1470,11 +1471,19 @@
+   gdaki_mhandle = (struct gdaki_mem_handle*)calloc(1, sizeof(*gdaki_mhandle));
+   EQCHECKGOTO(gdaki_mhandle, nullptr, status, out);
+ 
+-  NCCLCHECKGOTO(gdakiRegMr(&mr, cComm->ib.pd, data, size,
+-                           IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+-                             IBV_ACCESS_REMOTE_ATOMIC,
+-                           force_strict_ordering),
+-                status, out);
++  {
++    int vcomm_access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
++                       IBV_ACCESS_REMOTE_ATOMIC;
++    if (!force_strict_ordering && gdakiRelaxedOrderingEnabled()) vcomm_access |= IBV_ACCESS_RELAXED_ORDERING;
++    if (type != NCCL_PTR_CUDA ||
++        vcommSymmMrReg(cComm->ib.pd, data, size, /*iova=*/0ULL, vcomm_access, &mr) != VCOMM_SUCCESS) {
++      NCCLCHECKGOTO(gdakiRegMr(&mr, cComm->ib.pd, data, size,
++                               IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
++                                 IBV_ACCESS_REMOTE_ATOMIC,
++                               force_strict_ordering),
++                    status, out);
++    }
++  }
+ 
+   rkey = htobe32(mr->rkey);
+   NCCLCHECKGOTO(rkeys_hd_mhandle->allocate(cComm->nranks), status, out);
+@@ -1499,7 +1508,7 @@
+ 
+ out:
+   if (status != ncclSuccess) {
+-    if (mr) wrap_ibv_dereg_mr(mr);
++    if (mr && vcommSymmMrDereg(mr) != VCOMM_SUCCESS) wrap_ibv_dereg_mr(mr);
+     free(gdaki_mhandle);
+     delete gdaki_mhandle_hd_mhandle;
+     delete rkeys_hd_mhandle;
+@@ -1515,7 +1524,9 @@
+   INFO(NCCL_NET, "[%d] Unregistering MR: lkey(be32)=%#x, rkey(be32)=%#x", cComm->rank, htobe32(mr->lkey),
+        htobe32(mr->rkey));
+ 
+-  NCCLCHECK(wrap_ibv_dereg_mr(mr));
++  if (vcommSymmMrDereg(mr) != VCOMM_SUCCESS) {
++    NCCLCHECK(wrap_ibv_dereg_mr(mr));
++  }
+ 
+   NCCLCHECK(gdaki_mhandle->gdaki_mhandle_hd_mhandle->deallocate());
+   delete gdaki_mhandle->gdaki_mhandle_hd_mhandle;
+diff -ruN a/src/transport/net_ib/gin.cc b/src/transport/net_ib/gin.cc
+--- a/src/transport/net_ib/gin.cc	2026-11-29 14:14:49
++++ b/src/transport/net_ib/gin.cc	2026-11-29 15:16:42
+@@ -10,6 +10,7 @@
+ #include "gin/gin_host.h"
+ #include "gin.h"
+ #include "utils.h"
++#include "vcomm_pool.h"
+ 
+ const int NCCL_GIN_IB_ALLGATHER_TAG = 0xa0;
+ const int NCCL_GIN_IB_ALLTOALL_TAG = 0xa1;
+@@ -636,9 +637,34 @@
+   struct ncclRmaIbProxyMrHandle* rmaMrHandle = NULL;
+   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle, 1), ret, fail);
+ 
+-  NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
+-                                                (void**)&rmaMrHandle->mrHandle),
+-                      ret, fail, NCCL_NET);
++  {
++    struct ncclIbNetCommBase* base = (struct ncclIbNetCommBase*)cComm->recvComm;
++    bool usedSymm = false;
++    if (type == NCCL_PTR_CUDA && base != nullptr && base->vProps.ndevs == 1) {
++      struct ncclIbNetCommDevBase* devComm = ncclIbGetNetCommDevBase(base, 0);
++      unsigned int vflags =
++          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
++      if (ncclIbRelaxedOrderingEnabled && (mr_flags & NCCL_NET_MR_FLAG_FORCE_SO) == 0)
++        vflags |= IBV_ACCESS_RELAXED_ORDERING;
++      struct ibv_mr* vmr = nullptr;
++      if (vcommSymmMrReg(devComm->pd, data, size, (uint64_t)data, vflags, &vmr) == VCOMM_SUCCESS) {
++        struct ncclIbMrHandle* wrap = (struct ncclIbMrHandle*)malloc(sizeof(struct ncclIbMrHandle));
++        if (wrap != nullptr) {
++          memset(wrap, 0, sizeof(*wrap));
++          wrap->mrs[0] = vmr;
++          rmaMrHandle->mrHandle = wrap;
++          usedSymm = true;
++        } else {
++          vcommSymmMrDereg(vmr);
++        }
++      }
++    }
++    if (!usedSymm) {
++      NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
++                                                    (void**)&rmaMrHandle->mrHandle),
++                          ret, fail, NCCL_NET);
++    }
++  }
+ 
+   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->base_vas, cComm->nranks), ret, fail);
+   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->rkeys, cComm->nranks), ret, fail);
+diff -ruN a/src/transport/net_ib/reg.cc b/src/transport/net_ib/reg.cc
+--- a/src/transport/net_ib/reg.cc	2026-11-29 17:20:47
++++ b/src/transport/net_ib/reg.cc	2026-11-29 15:16:44
 @@ -6,9 +6,22 @@
   *************************************************************************/
  
@@ -1069,19 +1728,19 @@ index 3bd527e..92c056c 100644
    static thread_local uintptr_t pageSize = 0;
    if (pageSize == 0) pageSize = sysconf(_SC_PAGESIZE);
    struct ncclIbMrCache* cache = &ncclIbDevs[base->ibDevN].mrCache;
-@@ -100,6 +113,7 @@ ncclResult_t ncclIbRegMr(void* comm, void* data, size_t size, int type, void** m
+@@ -100,6 +113,8 @@
  }
  
  ncclResult_t ncclIbDeregMrInternal(ncclIbNetCommDevBase* base, ibv_mr* mhandle) {
 +  if (vcommPoolTryDeregMr(mhandle) == VCOMM_SUCCESS) return ncclSuccess;
++  if (vcommSymmMrDereg(mhandle) == VCOMM_SUCCESS) return ncclSuccess;
    struct ncclIbMrCache* cache = &ncclIbDevs[base->ibDevN].mrCache;
    std::lock_guard<std::mutex> lock(ncclIbDevs[base->ibDevN].mutex);
    for (int i = 0; i < cache->population; i++) {
-diff --git a/src/transport/nvls.cc b/src/transport/nvls.cc
-index 922e38f..9d1b37f 100644
---- a/src/transport/nvls.cc
-+++ b/src/transport/nvls.cc
-@@ -44,8 +44,14 @@ struct ncclTransport nvlsTransport = {"NVLS",
+diff -ruN a/src/transport/nvls.cc b/src/transport/nvls.cc
+--- a/src/transport/nvls.cc	2026-11-29 17:20:47
++++ b/src/transport/nvls.cc	2026-11-29 12:41:01
+@@ -44,8 +44,14 @@
  static ncclResult_t nvlsFreeUc(struct ncclComm* comm, struct ncclNvlsUcSegment* uc) {
    if (uc->ptr) {
      INFO(NCCL_NVLS, "NVLS release UC handle %llx ptr %p size %zu", uc->handle, uc->ptr, uc->size);
@@ -1098,7 +1757,7 @@ index 922e38f..9d1b37f 100644
      memset(uc, 0, sizeof(*uc));
    }
    return ncclSuccess;
-@@ -711,13 +717,17 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
+@@ -711,13 +717,17 @@
      if (!comm->MNNVL && resources->nvlsShmemHandle) NCCLCHECKIGNORE(ncclShmClose(resources->nvlsShmemHandle), ret);
  
      if (resources->creditUc.ptr) {
@@ -1120,10 +1779,9 @@ index 922e38f..9d1b37f 100644
        NCCLCHECKIGNORE(nvlsFreeUc(comm, &resources->dataUc), ret);
      }
      if (resources->ubEnabled) ncclMcArenaDestroy(&resources->ubArena);
-diff --git a/src/transport/p2p.cc b/src/transport/p2p.cc
-index 3752a98..3112178 100644
---- a/src/transport/p2p.cc
-+++ b/src/transport/p2p.cc
+diff -ruN a/src/transport/p2p.cc b/src/transport/p2p.cc
+--- a/src/transport/p2p.cc	2026-11-29 17:20:47
++++ b/src/transport/p2p.cc	2026-11-29 12:41:01
 @@ -15,6 +15,10 @@
  #include "mem_manager.h"
  #include "shm.h"
@@ -1135,7 +1793,7 @@ index 3752a98..3112178 100644
  
  enum p2pType {
    P2P_DIRECT,
-@@ -227,6 +231,34 @@ ncclResult_t ncclP2pAllocateShareableBuffer(size_t size, int refcount, ncclIpcDe
+@@ -227,6 +231,34 @@
    if (ncclCuMemEnable()) {
  #if CUDART_VERSION >= 11030
      CUmemAllocationHandleType type = ncclCuMemHandleType;
@@ -1170,7 +1828,7 @@ index 3752a98..3112178 100644
  
      // cuMem API support
      CUmemGenericAllocationHandle handle;
-@@ -277,6 +309,35 @@ ncclResult_t ncclP2pImportShareableBuffer(struct ncclComm* comm, int peer, size_
+@@ -277,6 +309,35 @@
      // cuMem API support
      CUdeviceptr dptr = 0;
      CUmemAllocationHandleType type = ncclCuMemHandleType;
@@ -1206,7 +1864,7 @@ index 3752a98..3112178 100644
      CUmemGenericAllocationHandle handle;
      ncclCuDesc* cuDesc = &ipcDesc->cuDesc;
      CUmemAllocationProp prop = {};
-@@ -373,6 +434,32 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
+@@ -373,6 +434,32 @@
          *devMem = p2pBuff->directPtr;
          *ipcPtr = NULL;
        } else {
@@ -1239,7 +1897,7 @@ index 3752a98..3112178 100644
          // CUMEM -- cuMemSetAccess will be invoked by ncclCuMemAllocAddr
          // for intra-process ranks, we should map memHandle of the peers to increase refcount.
          // Otherwise, if peers abort and free the buffer, the rank can suffer invalid access.
-@@ -421,7 +508,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
+@@ -421,7 +508,7 @@
    int sendSize = sizeof(struct ncclSendMem);
    // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
    if (info->read) sendSize += comm->buffSizes[NCCL_PROTO_SIMPLE];

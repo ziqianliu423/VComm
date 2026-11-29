@@ -10,6 +10,7 @@
 #include "gin/gin_host.h"
 #include "gin.h"
 #include "utils.h"
+#include "vcomm_pool.h"
 
 const int NCCL_GIN_IB_ALLGATHER_TAG = 0xa0;
 const int NCCL_GIN_IB_ALLTOALL_TAG = 0xa1;
@@ -636,9 +637,34 @@ ncclResult_t ncclRmaIbProxyRegMrSymDmaBuf(void* collComm, void* data, size_t siz
   struct ncclRmaIbProxyMrHandle* rmaMrHandle = NULL;
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle, 1), ret, fail);
 
-  NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
-                                                (void**)&rmaMrHandle->mrHandle),
-                      ret, fail, NCCL_NET);
+  {
+    struct ncclIbNetCommBase* base = (struct ncclIbNetCommBase*)cComm->recvComm;
+    bool usedSymm = false;
+    if (type == NCCL_PTR_CUDA && base != nullptr && base->vProps.ndevs == 1) {
+      struct ncclIbNetCommDevBase* devComm = ncclIbGetNetCommDevBase(base, 0);
+      unsigned int vflags =
+          IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+      if (ncclIbRelaxedOrderingEnabled && (mr_flags & NCCL_NET_MR_FLAG_FORCE_SO) == 0)
+        vflags |= IBV_ACCESS_RELAXED_ORDERING;
+      struct ibv_mr* vmr = nullptr;
+      if (vcommSymmMrReg(devComm->pd, data, size, (uint64_t)data, vflags, &vmr) == VCOMM_SUCCESS) {
+        struct ncclIbMrHandle* wrap = (struct ncclIbMrHandle*)malloc(sizeof(struct ncclIbMrHandle));
+        if (wrap != nullptr) {
+          memset(wrap, 0, sizeof(*wrap));
+          wrap->mrs[0] = vmr;
+          rmaMrHandle->mrHandle = wrap;
+          usedSymm = true;
+        } else {
+          vcommSymmMrDereg(vmr);
+        }
+      }
+    }
+    if (!usedSymm) {
+      NCCLCHECKGOTONOWARN(ncclIbRegMrDmaBufInternal(cComm->recvComm, data, size, type, offset, fd, mr_flags,
+                                                    (void**)&rmaMrHandle->mrHandle),
+                          ret, fail, NCCL_NET);
+    }
+  }
 
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->base_vas, cComm->nranks), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&rmaMrHandle->rkeys, cComm->nranks), ret, fail);

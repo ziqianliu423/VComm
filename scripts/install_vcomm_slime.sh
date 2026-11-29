@@ -45,8 +45,10 @@ cp -f "${ROOT_DIR}/vcomm_nccl/build/include/nccl.h" "${PREFIX_DIR}/include/"
 
 cp -rf "${ROOT_DIR}/python/vcomm" "${PREFIX_DIR}/python/"
 mkdir -p "${PREFIX_DIR}/python/vcomm/lib"
+cp -f "${PREFIX_DIR}/lib/libvcomm_pool.so" "${PREFIX_DIR}/python/vcomm/lib/"
 cp -f "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/python/vcomm/lib/"
 cp -f "${PREFIX_DIR}/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/python/vcomm/lib/"
+cp -rf "${ROOT_DIR}/vcomm_nccl/build/include/nccl_device"* "${PREFIX_DIR}/include/" 2>/dev/null || true
 
 for b in vcomm_invariant_rkey_bench vcomm_symm_ep_bench vcomm_nccl_e2e_bench \
          vcomm_colocated_rl_e2e vcomm_hetero_ortho_bench vcomm_p2p_ipc_bench \

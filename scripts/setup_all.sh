@@ -937,7 +937,8 @@ fi
 check_ldd_clean "${VCOMM_POOL_SO}" "${CUDA_HOME}/lib64"
 check_symbols_exported "${VCOMM_POOL_SO}" \
     vcommPoolCreate vcommPoolDestroy vcommPoolAlloc vcommPoolAllocIpc \
-    vcommPoolPreparePeerIpcImport vcommPoolTryRegMr vcommPoolSuspendBatch vcommPoolResumeBatch
+    vcommPoolPreparePeerIpcImport vcommPoolTryRegMr vcommPoolSuspendBatch vcommPoolResumeBatch \
+    vcommSymmMrReg vcommSymmMrSuspend vcommSymmMrResume vcommSymmMrDereg
 STATUS_MAP[vcomm_pool]="PASS"
 log_ok "libvcomm_pool.so 验收通过: $(ls -lh "${VCOMM_POOL_SO}" | awk '{print $5, $9}')"
 
@@ -1124,6 +1125,7 @@ else
     printf '%s\n' "${PYHOOK_FP}" > "${PYHOOK_STAMP}"
     CURRENT_LOG=""
 fi
+cp -f "${VCOMM_POOL_SO}" "${REPO_ROOT}/python/vcomm/lib/libvcomm_pool.so"
 check_ldd_clean "${PG_HOOK_SO}" "${CUDA_HOME}/lib64"
 check_ldd_clean "${SYMM_EP_SO}" "${CUDA_HOME}/lib64"
 STATUS_MAP[python_hooks]="PASS"
@@ -1510,6 +1512,7 @@ if [[ -n "${UPSTREAM_NCCL_LIB}" && -f "${UPSTREAM_NCCL_LIB}" ]]; then
     cp -a "$(dirname "${UPSTREAM_NCCL_LIB}")"/libnccl.so* "${BUNDLE_DIR}/upstream_nccl/"
 fi
 cp -f "${PG_HOOK_SO}" "${SYMM_EP_SO}" "${BUNDLE_DIR}/python_hooks/"
+cp -f "${VCOMM_POOL_SO}" "${BUNDLE_DIR}/python_hooks/libvcomm_pool.so"
 if [[ "${SKIP_BENCHMARKS}" -eq 0 ]]; then
     for b in "${BENCH_BINS[@]}"; do
         if [[ -x "${REPO_ROOT}/benchmarks/${b}" ]]; then

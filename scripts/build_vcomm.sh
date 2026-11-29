@@ -32,7 +32,9 @@ echo "=== [3/4] Building VComm Python Runtime Hooks (libvcomm_pg_hook.so + libvc
 make -C "${ROOT_DIR}/python/vcomm" -j 2 all \
   CUDA_HOME="${CUDA_HOME}" \
   NCCL_HOME="${ROOT_DIR}/vcomm_nccl/build" \
+  VCOMM_POOL_DIR="${ROOT_DIR}/vcomm_pool" \
   CXX="${CXX}"
+cp -f "${ROOT_DIR}/vcomm_pool/build/libvcomm_pool.so" "${ROOT_DIR}/python/vcomm/lib/libvcomm_pool.so"
 
 echo "=== [4/4] Building VComm Benchmark Suite ==="
 make -C "${ROOT_DIR}/benchmarks" -j 4 all \

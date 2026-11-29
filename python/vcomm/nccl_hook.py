@@ -5,9 +5,10 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set
 
 NCCL_SUSPEND_MEM = 1
 
@@ -117,6 +118,19 @@ class VCommProcessGroupHook:
     def __init__(self, device_id: Optional[int] = None) -> None:
         self._lib = _load_pg_hook_lib()
         self.device_id = -1 if device_id is None else int(device_id)
+        self.excluded_handles: Set[int] = set()
+
+    @contextmanager
+    def exclude_created_comms(self) -> Iterator[Set[int]]:
+        """Mark any ncclComm_t initialized inside this block (e.g. slime weight-sync group) as excluded."""
+        before = {c.handle for c in self.list_comms()}
+        newly_excluded: Set[int] = set()
+        try:
+            yield newly_excluded
+        finally:
+            after = {c.handle for c in self.list_comms()}
+            newly_excluded.update(after - before)
+            self.excluded_handles.update(newly_excluded)
 
     def _effective_device(self) -> int:
         if self.device_id >= 0:
@@ -193,6 +207,7 @@ class VCommProcessGroupHook:
         world_group: Optional[Any] = None,
         use_world_barrier: bool = True,
         flags: int = NCCL_SUSPEND_MEM,
+        exclude_handles: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """Suspend NCCL dynamic HBM across tracked ProcessGroups in one coalesced batch."""
         t0 = time.perf_counter()
@@ -210,6 +225,30 @@ class VCommProcessGroupHook:
             except Exception:
                 pass
 
+        excl = set(self.excluded_handles)
+        if exclude_handles:
+            excl.update(int(h) for h in exclude_handles)
+        if excl:
+            active = [c for c in self.list_comms() if not c.suspended and c.handle not in excl]
+            if not active:
+                return {"elapsed_ms": 0.0, "mode": "filtered_noop", "stats": self.get_mem_stats()}
+            arr = (ctypes.c_uint64 * len(active))(*(c.handle for c in active))
+            max_nr = max(c.n_ranks for c in active)
+            world_h = 0
+            if use_world_barrier:
+                wc_cands = [c for c in active if c.n_ranks == max_nr]
+                if wc_cands and all(c.n_ranks <= max_nr for c in active):
+                    world_h = wc_cands[0].handle
+            rc = int(self._lib.vcomm_pg_suspend_handles(arr, len(active), ctypes.c_uint64(world_h), int(flags)))
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            if rc != 0:
+                raise RuntimeError(f"vcomm_pg_suspend_handles failed with ncclResult_t={rc}")
+            return {
+                "elapsed_ms": dt_ms,
+                "mode": "world_barrier" if world_h else "parallel_subgroup_barrier",
+                "stats": self.get_mem_stats(),
+            }
+
         dev = self._effective_device()
         rc = int(self._lib.vcomm_pg_suspend_all(dev, 1 if use_world_barrier else 0, int(flags)))
         dt_ms = (time.perf_counter() - t0) * 1e3
@@ -226,6 +265,7 @@ class VCommProcessGroupHook:
         groups: Optional[Sequence[Any]] = None,
         world_group: Optional[Any] = None,
         use_world_barrier: bool = True,
+        exclude_handles: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """Resume suspended NCCL ProcessGroups with SuperSlab VMM + Umbrella DMA-BUF MR."""
         t0 = time.perf_counter()
@@ -241,6 +281,30 @@ class VCommProcessGroupHook:
                     return {"elapsed_ms": dt_ms, "mode": "native_pybind", "stats": self.get_mem_stats()}
             except Exception:
                 pass
+
+        excl = set(self.excluded_handles)
+        if exclude_handles:
+            excl.update(int(h) for h in exclude_handles)
+        if excl:
+            susp = [c for c in self.list_comms() if c.suspended and c.handle not in excl]
+            if not susp:
+                return {"elapsed_ms": 0.0, "mode": "filtered_noop", "stats": self.get_mem_stats()}
+            arr = (ctypes.c_uint64 * len(susp))(*(c.handle for c in susp))
+            max_nr = max(c.n_ranks for c in susp)
+            world_h = 0
+            if use_world_barrier:
+                wc_cands = [c for c in susp if c.n_ranks == max_nr]
+                if wc_cands and all(c.n_ranks <= max_nr for c in susp):
+                    world_h = wc_cands[0].handle
+            rc = int(self._lib.vcomm_pg_resume_handles(arr, len(susp), ctypes.c_uint64(world_h)))
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            if rc != 0:
+                raise RuntimeError(f"vcomm_pg_resume_handles failed with ncclResult_t={rc}")
+            return {
+                "elapsed_ms": dt_ms,
+                "mode": "world_barrier" if world_h else "parallel_subgroup_barrier",
+                "stats": self.get_mem_stats(),
+            }
 
         dev = self._effective_device()
         rc = int(self._lib.vcomm_pg_resume_all(dev, 1 if use_world_barrier else 0))

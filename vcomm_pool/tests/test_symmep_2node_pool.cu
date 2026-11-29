@@ -234,7 +234,11 @@ int main(int argc, char** argv) {
     moeLayerKernel<<<16, 256, 0, stream>>>((float*)symm_heap, (const uint32_t*)ctrl_meta, l, (float)(rank + 1) * 100.0f);
   }
   CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+#if CUDART_VERSION >= 12000
+  CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, 0));
+#else
   CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+#endif
   CHECK_CUDA(cudaDeviceSynchronize());
 
   size_t hbm_active = usedHbmBytes();

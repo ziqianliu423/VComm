@@ -264,7 +264,11 @@ static void captureAllGraphs(
     CHECK_CUDA(cudaStreamBeginCapture(workStream, cudaStreamCaptureModeGlobal));
     CHECK_NCCL(ncclAllReduce(d_send[p], d_recv[p], protoCounts[p], ncclFloat32, ncclSum, comms[0], workStream));
     CHECK_CUDA(cudaStreamEndCapture(workStream, &protoGraphs[p]));
+#if CUDART_VERSION >= 12000
+    CHECK_CUDA(cudaGraphInstantiate(&protoGraphExecs[p], protoGraphs[p], 0));
+#else
     CHECK_CUDA(cudaGraphInstantiate(&protoGraphExecs[p], protoGraphs[p], nullptr, nullptr, 0));
+#endif
   }
   if (nComms > 1) {
     CHECK_CUDA(cudaStreamBeginCapture(workStream, cudaStreamCaptureModeGlobal));
@@ -272,7 +276,11 @@ static void captureAllGraphs(
       CHECK_NCCL(ncclAllReduce(d_send[1], d_recv[1], protoCounts[1], ncclFloat32, ncclSum, comms[k], workStream));
     }
     CHECK_CUDA(cudaStreamEndCapture(workStream, multiCommGraph));
+#if CUDART_VERSION >= 12000
+    CHECK_CUDA(cudaGraphInstantiate(multiCommGraphExec, *multiCommGraph, 0));
+#else
     CHECK_CUDA(cudaGraphInstantiate(multiCommGraphExec, *multiCommGraph, nullptr, nullptr, 0));
+#endif
   }
 }
 

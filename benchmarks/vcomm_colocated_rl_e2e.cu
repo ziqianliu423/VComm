@@ -610,7 +610,11 @@ int main(int argc, char** argv) {
       CHECK_NCCL(ncclAllReduce(d_gradSend, d_gradRecv, 262144, ncclFloat32, ncclSum, trainComms[k], stream));
     }
     CHECK_CUDA(cudaStreamEndCapture(stream, gOut));
+#if CUDART_VERSION >= 12000
+    CHECK_CUDA(cudaGraphInstantiate(execOut, *gOut, 0));
+#else
     CHECK_CUDA(cudaGraphInstantiate(execOut, *gOut, nullptr, nullptr, 0));
+#endif
   };
 
   cudaGraph_t trainGraph = nullptr;

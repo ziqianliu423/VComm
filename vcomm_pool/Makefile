@@ -5,7 +5,7 @@ GPU_ARCH  ?= sm_120
 
 CXXFLAGS  := -O3 -std=c++17 -fPIC -Wall -Wextra -Iinclude -I$(CUDA_HOME)/include
 NVCCFLAGS := -ccbin $(CXX) -O3 -std=c++17 -arch=$(GPU_ARCH) -Xcompiler -fPIC -Iinclude
-LDFLAGS   := -L$(CUDA_HOME)/lib64 -lcudart_static -lcuda -libverbs -lmlx5 -lpthread -ldl -lrt
+LDFLAGS   := -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -lcudart_static -lcuda -libverbs -lmlx5 -lpthread -ldl -lrt
 
 BUILD_DIR := build
 LIB_SO    := $(BUILD_DIR)/libvcomm_pool.so

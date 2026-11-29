@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Callable, Dict, List, MutableMapping, Optional, Sequence
 
 from .deepep_hook import VCommDeepEPBuffer
 from .nccl_hook import VCommProcessGroupHook
@@ -152,3 +154,32 @@ class SlimeEngineHookMixin:
 
     def vcomm_wake_comm(self) -> Dict[str, Any]:
         return self.vcomm_manager.onload_actor()
+
+
+def inject_slime_env_vars(
+    env_vars: MutableMapping[str, str],
+    vcomm_lib_dir: Optional[str] = None,
+) -> MutableMapping[str, str]:
+    """Safely prepend VComm LD_PRELOAD + library paths into slime Ray `runtime_env['env_vars']`.
+
+    Preserves slime's `torch_memory_saver` LD_PRELOAD instead of overwriting it.
+    """
+    pkg_dir = Path(__file__).resolve().parent
+    hook_so = os.environ.get("VCOMM_PG_HOOK_LIB", str(pkg_dir / "lib" / "libvcomm_pg_hook.so"))
+    lib_dir = vcomm_lib_dir or os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib")
+    nccl_so = str(Path(lib_dir) / "libnccl.so.2.32.7")
+
+    preload_items = [p for p in [hook_so, nccl_so] if Path(p).is_file()]
+    existing_preload = env_vars.get("LD_PRELOAD") or os.environ.get("LD_PRELOAD", "")
+    for item in existing_preload.split(":"):
+        if item and item not in preload_items:
+            preload_items.append(item)
+    if preload_items:
+        env_vars["LD_PRELOAD"] = ":".join(preload_items)
+
+    existing_ld = env_vars.get("LD_LIBRARY_PATH") or os.environ.get("LD_LIBRARY_PATH", "")
+    ld_items = [lib_dir] + [p for p in existing_ld.split(":") if p and p != lib_dir]
+    env_vars["LD_LIBRARY_PATH"] = ":".join(ld_items)
+    env_vars.setdefault("NCCL_CUMEM_ENABLE", "1")
+    env_vars.setdefault("NCCL_NET_GDR_LEVEL", "SYS")
+    return env_vars

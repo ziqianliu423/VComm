@@ -1,0 +1,74 @@
+name: Build H20 VComm-Slime Docker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "Upstream slime base image tag"
+        required: true
+        default: "slimerl/slime:latest-cu129"
+        type: choice
+        options:
+          - "slimerl/slime:latest-cu129"
+          - "slimerl/slime:latest-cu130"
+          - "slimerl/slime:v0.4.0-cu129"
+      image_tag:
+        description: "Output tag pushed to ghcr.io/<owner>/vcomm-slime:<tag>"
+        required: true
+        default: "h20-cu129"
+        type: string
+      gpu_arch:
+        description: "Target GPU architecture (sm_90 for H20/H100/H800)"
+        required: true
+        default: "sm_90"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Maximize Runner Disk Space (~72 GB Free for 22 GB Slime Base Image)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout VComm Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase Owner Name
+        id: meta
+        run: |
+          owner_lc="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${owner_lc}/vcomm-slime:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Push H20 VComm-Slime Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.h20_slime
+          push: true
+          tags: ${{ steps.meta.outputs.image }}
+          build-args: |
+            BASE_IMAGE=${{ inputs.base_image }}
+            GPU_ARCH=${{ inputs.gpu_arch }}
+            JOBS=4

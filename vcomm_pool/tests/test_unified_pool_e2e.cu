@@ -541,7 +541,11 @@ int main(int argc, char** argv) {
           0x55AA0000u + (uint32_t)k * 1000u, d_err);
     }
     CHECK_CUDA(cudaStreamEndCapture(stream, &graph));
+#if CUDART_VERSION >= 12000
+    CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, 0));
+#else
     CHECK_CUDA(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+#endif
     CHECK_CUDA(cudaDeviceSynchronize());
 
     size_t hbm_active = usedHbmBytes();

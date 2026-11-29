@@ -633,7 +633,11 @@ int main(int argc, char** argv) {
               d_recvDisp, d_sendComb, d_meta, l, elemsPerPeer * (size_t)nRanks);
         }
         CHECK_CUDA(cudaStreamEndCapture(stream, outG));
+#if CUDART_VERSION >= 12000
+        CHECK_CUDA(cudaGraphInstantiate(outExec, *outG, 0));
+#else
         CHECK_CUDA(cudaGraphInstantiate(outExec, *outG, nullptr, nullptr, 0));
+#endif
       };
 
       cudaGraph_t moeGraph = nullptr;

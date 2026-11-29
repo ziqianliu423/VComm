@@ -271,7 +271,11 @@ int main(int argc, char** argv) {
       CHECK_CUDA(cudaStreamBeginCapture(g.stream, cudaStreamCaptureModeRelaxed));
       CHECK_NCCL(ncclAllReduce(g.dSend, g.dRecv, nElems, ncclFloat, ncclSum, g.comm, g.stream));
       CHECK_CUDA(cudaStreamEndCapture(g.stream, &g.graph));
+#if CUDART_VERSION >= 12000
+      CHECK_CUDA(cudaGraphInstantiate(&g.graphExec, g.graph, 0));
+#else
       CHECK_CUDA(cudaGraphInstantiate(&g.graphExec, g.graph, nullptr, nullptr, 0));
+#endif
     }
     tcpBarrier(tcp);
   }

@@ -62,8 +62,14 @@ on_err() {
     local cmd=$2
     log_err "阶段 [${CURRENT_PHASE}] 第 ${line} 行异常退出 (exit=${rc}): ${cmd}"
     if [[ -n "${CURRENT_LOG}" && -f "${CURRENT_LOG}" ]]; then
-        log_err "相关日志最后 30 行 (${CURRENT_LOG}):"
-        tail -n 30 "${CURRENT_LOG}" >&2 || true
+        local err_lines
+        err_lines="$(grep -nE 'error:|fatal error:|FAILED:|No such file|undefined reference|cannot find -l' "${CURRENT_LOG}" 2>/dev/null | awk 'NR<=35{print}' || true)"
+        if [[ -n "${err_lines}" ]]; then
+            log_err "关键报错摘要 (${CURRENT_LOG}):"
+            printf '%s\n' "${err_lines}" >&2
+        fi
+        log_err "相关日志最后 40 行 (${CURRENT_LOG}):"
+        tail -n 40 "${CURRENT_LOG}" >&2 || true
     fi
     exit "${rc}"
 }
@@ -111,7 +117,7 @@ NO_APT=0
 CHECK_ONLY=0
 ALLOW_CLONE_MISSING=1
 
-GITHUB_PREFIX="${GITHUB_PREFIX:-https://github.com}"
+GITHUB_PREFIX="${GITHUB_PREFIX:-https://mirrors.tencent.com/github.com}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
 
 # 状态统计
@@ -145,6 +151,7 @@ Usage: bash scripts/setup_all.sh [options]
                                patch-external（对外部干净 NCCL 2.32.7 应用 VComm Thin Adapter 并编译）
   --build-upstream-nccl        确保编译纯官方 Upstream NCCL v2.32.7 基线（即使未单独 clone nccl）
   --build-nvshmem-from-source  强制从源码编译 NVSHMEM 3.2.5（开启 IBGDA + 应用 DeepEP 补丁）
+  --github-prefix URL          git clone 镜像前缀（默认 https://mirrors.tencent.com/github.com）
   --no-clone                   若未找到 DeepEP 仓库则报错退出，不自动 git clone
   --no-apt                     缺少系统头文件时不尝试 apt-get 自动补装
 
@@ -182,6 +189,7 @@ while [[ $# -gt 0 ]]; do
         --nccl-mode)                 NCCL_MODE="$2"; shift 2 ;;
         --build-upstream-nccl)       BUILD_UPSTREAM_NCCL=1; shift ;;
         --build-nvshmem-from-source) BUILD_NVSHMEM_SRC=1; shift ;;
+        --github-prefix)             GITHUB_PREFIX="$2"; shift 2 ;;
         --no-clone)                  ALLOW_CLONE_MISSING=0; shift ;;
         --no-apt)                    NO_APT=1; shift ;;
         --rebuild-vcomm)             REBUILD_VCOMM=1; shift ;;
@@ -200,6 +208,8 @@ while [[ $# -gt 0 ]]; do
         *)                           log_err "未知参数: $1"; usage; exit 1 ;;
     esac
 done
+
+GITHUB_PREFIX="${GITHUB_PREFIX%/}"
 
 case "${NCCL_MODE}" in
     auto|both|vcomm-only|patch-external) ;;
@@ -826,6 +836,8 @@ detect_existing_nvshmem() {
         if [[ -n "${py_nv}" ]]; then cands+=("${py_nv}"); fi
     fi
     cands+=(
+        "/sgl-workspace/nvshmem/install"
+        "/sgl-workspace/nvshmem"
         "${WORK_BASE}/nvshmem_install"
         "${HOME}/vcomm_m1_workspace/nvshmem_install"
         "${PARENT_DIR}/nvshmem"
@@ -1274,8 +1286,8 @@ else
         fi
         DEEPEP_DIR="${WORK_BASE}/src/DeepEP"
         if [[ ! -d "${DEEPEP_DIR}/.git" ]]; then
-            log_info "本地未找到 DeepEP，正在克隆 deepseek-ai/DeepEP -> ${DEEPEP_DIR}"
-            git clone --depth 1 "${GITHUB_PREFIX}/deepseek-ai/DeepEP.git" "${DEEPEP_DIR}"
+            log_info "本地未找到 DeepEP，正在克隆 ${GITHUB_PREFIX}/deepseek-ai/DeepEP.git -> ${DEEPEP_DIR}"
+            git -c "url.${GITHUB_PREFIX}/.insteadOf=https://github.com/" clone --depth 1 "${GITHUB_PREFIX}/deepseek-ai/DeepEP.git" "${DEEPEP_DIR}"
         fi
     fi
 
@@ -1327,10 +1339,7 @@ else
             if [[ "${COMPUTE_CAP_INT:-90}" -lt 90 ]]; then
                 export DISABLE_SM90_FEATURES=1
             fi
-            if ! "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -v -e .; then
-                log_warn "pip editable PEP660 失败，回退 --no-use-pep517 重试..."
-                "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps --no-use-pep517 -v -e .
-            fi
+            "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -v -e .
         ) > "${CURRENT_LOG}" 2>&1
         printf '%s\n' "${DEEPEP_FP}" > "${DEEPEP_STAMP}"
     fi

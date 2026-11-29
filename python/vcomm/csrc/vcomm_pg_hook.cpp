@@ -27,7 +27,9 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <nccl.h>
 #include <stdint.h>
@@ -83,15 +85,55 @@ struct CommRecord {
   int rank = -1;
   uint64_t seq = 0;
   bool suspended = false;
+  bool excluded = false;
 };
 
 static std::mutex g_regMtx;
 static std::unordered_map<ncclComm_t, CommRecord> g_comms;
 static std::atomic<uint64_t> g_seqCounter{1};
+static std::atomic<int> g_excludeNewCommsDepth{0};
 static ncclComm_t g_explicitWorldComm = nullptr;
 static thread_local int g_hookDepth = 0;
 
+using FnTmsGetInteresting = bool (*)();
+using FnTmsSetInteresting = void (*)(bool);
+
+static void resolveTmsFns(FnTmsGetInteresting* outGet, FnTmsSetInteresting* outSet) {
+  static std::atomic<int> s_probed{0};
+  static FnTmsGetInteresting s_get = nullptr;
+  static FnTmsSetInteresting s_set = nullptr;
+  if (s_probed.load(std::memory_order_acquire) == 0) {
+    FnDlsym rd = getRealDlsym();
+    if (rd) {
+      s_get = reinterpret_cast<FnTmsGetInteresting>(rd(RTLD_DEFAULT, "tms_get_interesting_region"));
+      s_set = reinterpret_cast<FnTmsSetInteresting>(rd(RTLD_DEFAULT, "tms_set_interesting_region"));
+    }
+    if (s_get && s_set) {
+      s_probed.store(1, std::memory_order_release);
+    }
+  }
+  *outGet = s_get;
+  *outSet = s_set;
+}
+
+struct TmsDisableGuard {
+  bool restore = false;
+  FnTmsSetInteresting fnSet = nullptr;
+  TmsDisableGuard() {
+    FnTmsGetInteresting fnGet = nullptr;
+    resolveTmsFns(&fnGet, &fnSet);
+    if (fnGet && fnSet && fnGet()) {
+      fnSet(false);
+      restore = true;
+    }
+  }
+  ~TmsDisableGuard() {
+    if (restore && fnSet) fnSet(true);
+  }
+};
+
 struct HookGuard {
+  TmsDisableGuard tms;
   HookGuard() { g_hookDepth++; }
   ~HookGuard() { g_hookDepth--; }
 };
@@ -177,6 +219,7 @@ static void recordCommLocked(ncclComm_t comm, int cudaDev, int nRanks, int rank)
   rec.rank = rank;
   rec.seq = g_seqCounter.fetch_add(1, std::memory_order_relaxed);
   rec.suspended = false;
+  rec.excluded = (g_excludeNewCommsDepth.load(std::memory_order_relaxed) > 0);
   g_comms[comm] = rec;
 }
 
@@ -227,6 +270,7 @@ static ncclComm_t selectWorldCommLocked(int deviceId, const std::vector<ncclComm
   uint64_t bestSeq = UINT64_MAX;
   for (const auto& kv : g_comms) {
     const CommRecord& rec = kv.second;
+    if (rec.excluded) continue;
     if (deviceId >= 0 && rec.cudaDev != deviceId) continue;
     if (rec.nRanks > bestNRanks || (rec.nRanks == bestNRanks && rec.seq < bestSeq)) {
       bestNRanks = rec.nRanks;
@@ -287,6 +331,8 @@ struct EpNvshmemChunk {
   CUdeviceptr va_base = 0;
   size_t size = 0;
   uint64_t export_uid = 0; // Non-zero if NVSHMEM exported POSIX_FD for intra-node P2P
+  uint64_t dmabuf_inode = 0;
+  bool initial_fds_neutralized = false;
   bool owner_held_handle_ref = true;
   bool unmapped = false;
   // Stateful prefix [va_base, prefix_bytes) & suffix [suffix_off, suffix_off + suffix_bytes)
@@ -308,6 +354,7 @@ struct EpPeerImport {
   uint64_t init_inode = 0;
   bool from_cuda_ipc = false;
   bool unmapped = false;
+  bool peer_handle_released = false;
 };
 
 struct EpBufferMeta {
@@ -335,8 +382,10 @@ static std::vector<EpPeerImport> g_epPeerImports;
 static std::atomic<int> g_epInitBufId{0};
 static thread_local int g_epRemainingCudaMallocs = 0;
 static thread_local int g_epHookBypass = 0;
+static thread_local bool g_epInitTmsSaved = false;
 
 struct EpBypassGuard {
+  TmsDisableGuard tms;
   EpBypassGuard() { g_epHookBypass++; }
   ~EpBypassGuard() { g_epHookBypass--; }
 };
@@ -512,18 +561,49 @@ static size_t getMinNvshmemHeapBytes() {
   return (size_t)mb << 20;
 }
 
-static void recordNvshmemHeapChunkIfNeeded(int bufId, CUdeviceptr vmmBase, size_t vmmSize) {
+static void neutralizeStaleKernelVmmFds(uint64_t ino1, uint64_t ino2, int skipListenFd) {
+  if (ino1 == 0 && ino2 == 0) return;
+  int devNull = open("/dev/null", O_RDWR | O_CLOEXEC);
+  if (devNull < 0) return;
+  DIR* dir = opendir("/proc/self/fd");
+  if (!dir) {
+    close(devNull);
+    return;
+  }
+  int dfd = dirfd(dir);
+  struct dirent* de = nullptr;
+  while ((de = readdir(dir)) != nullptr) {
+    if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+    int fd = atoi(de->d_name);
+    if (fd <= 2 || fd == devNull || fd == dfd || fd == skipListenFd) continue;
+    struct stat st = {};
+    if (fstat(fd, &st) == 0) {
+      uint64_t ino = (uint64_t)st.st_ino;
+      if (ino != 0 && (ino == ino1 || ino == ino2)) {
+        (void)dup2(devNull, fd);
+      }
+    }
+  }
+  closedir(dir);
+  close(devNull);
+}
+
+static void recordNvshmemHeapChunkIfNeeded(int bufId, CUdeviceptr vmmBase, size_t vmmSize, uint64_t dmabufInode = 0) {
   int dev = 0;
   cudaGetDevice(&dev);
   std::lock_guard<std::mutex> lk(g_epMtx);
-  for (const auto& ch : g_epNvshmemChunks) {
-    if (ch->va_base == vmmBase) return;
+  for (auto& ch : g_epNvshmemChunks) {
+    if (ch->va_base == vmmBase) {
+      if (dmabufInode != 0 && ch->dmabuf_inode == 0) ch->dmabuf_inode = dmabufInode;
+      return;
+    }
   }
   auto ch = std::make_unique<EpNvshmemChunk>();
   ch->buffer_id = bufId;
   ch->cuda_dev = dev;
   ch->va_base = vmmBase;
   ch->size = vmmSize;
+  ch->dmabuf_inode = dmabufInode;
   // Link if this chunk was already exported via cuMemExportToShareableHandle
   for (auto& kv : g_epExports) {
     if (kv.second.local_va == vmmBase) {
@@ -562,7 +642,9 @@ static struct ibv_mr* vcomm_hook_mlx5dv_reg_dmabuf_mr(struct ibv_pd* pd, uint64_
         vmmSize >= getMinNvshmemHeapBytes()) {
       struct ibv_mr* vmr = nullptr;
       if (vcommSymmMrReg(pd, (void*)(uintptr_t)iova, length, iova, access, &vmr) == VCOMM_SUCCESS) {
-        recordNvshmemHeapChunkIfNeeded(curBufId, vmmBase, vmmSize);
+        struct stat st = {};
+        uint64_t dIno = (fd >= 0 && fstat(fd, &st) == 0) ? (uint64_t)st.st_ino : 0;
+        recordNvshmemHeapChunkIfNeeded(curBufId, vmmBase, vmmSize, dIno);
         return vmr;
       }
     }
@@ -577,7 +659,8 @@ static struct ibv_mr* vcomm_hook_ibv_reg_dmabuf_mr(struct ibv_pd* pd, uint64_t o
     realFn = resolveNextSym<FnIbvRegDmabufMr>("ibv_reg_dmabuf_mr", "libibverbs.so.1");
     if (realFn) g_realIbvRegDmabufMr.store(realFn, std::memory_order_relaxed);
   }
-  if (g_epInitBufId > 0 && g_epHookBypass == 0 && pd != nullptr && iova != 0) {
+  int curBufId = g_epInitBufId.load(std::memory_order_relaxed);
+  if (curBufId > 0 && g_epHookBypass == 0 && pd != nullptr && iova != 0) {
     EpBypassGuard guard;
     CUdeviceptr vmmBase = 0;
     size_t vmmSize = 0;
@@ -585,7 +668,9 @@ static struct ibv_mr* vcomm_hook_ibv_reg_dmabuf_mr(struct ibv_pd* pd, uint64_t o
         vmmSize >= getMinNvshmemHeapBytes()) {
       struct ibv_mr* vmr = nullptr;
       if (vcommSymmMrReg(pd, (void*)(uintptr_t)iova, length, iova, access, &vmr) == VCOMM_SUCCESS) {
-        recordNvshmemHeapChunkIfNeeded(g_epInitBufId, vmmBase, vmmSize);
+        struct stat st = {};
+        uint64_t dIno = (fd >= 0 && fstat(fd, &st) == 0) ? (uint64_t)st.st_ino : 0;
+        recordNvshmemHeapChunkIfNeeded(curBufId, vmmBase, vmmSize, dIno);
         return vmr;
       }
     }
@@ -850,11 +935,51 @@ extern "C" {
 // Scoped dlsym + CUDA Runtime / Verbs Preload Symbols
 // =========================================================================
 
+using FnCudaMalloc = cudaError_t (*)(void**, size_t);
+using FnCudaFree = cudaError_t (*)(void*);
+using FnCudaIpcGet = cudaError_t (*)(cudaIpcMemHandle_t*, void*);
+using FnCudaIpcOpen = cudaError_t (*)(void**, cudaIpcMemHandle_t, unsigned int);
+using FnCudaIpcClose = cudaError_t (*)(void*);
+
+static std::atomic<FnCudaMalloc> g_realCudaMalloc{nullptr};
+static std::atomic<FnCudaFree> g_realCudaFree{nullptr};
+static std::atomic<FnCudaIpcGet> g_realCudaIpcGet{nullptr};
+static std::atomic<FnCudaIpcOpen> g_realCudaIpcOpen{nullptr};
+static std::atomic<FnCudaIpcClose> g_realCudaIpcClose{nullptr};
+
+static cudaError_t vcomm_hook_cudaMalloc(void** devPtr, size_t size);
+static cudaError_t vcomm_hook_cudaFree(void* devPtr);
+static cudaError_t vcomm_hook_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr);
+static cudaError_t vcomm_hook_cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags);
+static cudaError_t vcomm_hook_cudaIpcCloseMemHandle(void* devPtr);
+
 void* dlsym(void* handle, const char* symbol) {
   FnDlsym rdlsym = getRealDlsym();
   void* realSym = rdlsym ? rdlsym(handle, symbol) : nullptr;
   const char* volatile symPtr = symbol;
   if (symPtr != nullptr && realSym != nullptr && g_epHookBypass == 0) {
+    if (handle == RTLD_NEXT) {
+      if (strcmp(symbol, "cudaMalloc") == 0) {
+        g_realCudaMalloc.store(reinterpret_cast<FnCudaMalloc>(realSym), std::memory_order_relaxed);
+        return reinterpret_cast<void*>(&vcomm_hook_cudaMalloc);
+      }
+      if (strcmp(symbol, "cudaFree") == 0) {
+        g_realCudaFree.store(reinterpret_cast<FnCudaFree>(realSym), std::memory_order_relaxed);
+        return reinterpret_cast<void*>(&vcomm_hook_cudaFree);
+      }
+      if (strcmp(symbol, "cudaIpcGetMemHandle") == 0) {
+        g_realCudaIpcGet.store(reinterpret_cast<FnCudaIpcGet>(realSym), std::memory_order_relaxed);
+        return reinterpret_cast<void*>(&vcomm_hook_cudaIpcGetMemHandle);
+      }
+      if (strcmp(symbol, "cudaIpcOpenMemHandle") == 0) {
+        g_realCudaIpcOpen.store(reinterpret_cast<FnCudaIpcOpen>(realSym), std::memory_order_relaxed);
+        return reinterpret_cast<void*>(&vcomm_hook_cudaIpcOpenMemHandle);
+      }
+      if (strcmp(symbol, "cudaIpcCloseMemHandle") == 0) {
+        g_realCudaIpcClose.store(reinterpret_cast<FnCudaIpcClose>(realSym), std::memory_order_relaxed);
+        return reinterpret_cast<void*>(&vcomm_hook_cudaIpcCloseMemHandle);
+      }
+    }
     if (strcmp(symbol, "mlx5dv_reg_dmabuf_mr") == 0) {
       g_realMlx5dvRegDmabufMr.store(reinterpret_cast<FnMlx5dvRegDmabufMr>(realSym), std::memory_order_relaxed);
       return reinterpret_cast<void*>(&vcomm_hook_mlx5dv_reg_dmabuf_mr);
@@ -903,15 +1028,12 @@ void* dlsym(void* handle, const char* symbol) {
   return realSym;
 }
 
-using FnCudaMalloc = cudaError_t (*)(void**, size_t);
-using FnCudaFree = cudaError_t (*)(void*);
-using FnCudaIpcGet = cudaError_t (*)(cudaIpcMemHandle_t*, void*);
-using FnCudaIpcOpen = cudaError_t (*)(void**, cudaIpcMemHandle_t, unsigned int);
-using FnCudaIpcClose = cudaError_t (*)(void*);
-
-cudaError_t cudaMalloc(void** devPtr, size_t size) {
-  static FnCudaMalloc realFn = nullptr;
-  if (!realFn) realFn = resolveNextSym<FnCudaMalloc>("cudaMalloc");
+static cudaError_t vcomm_hook_cudaMalloc(void** devPtr, size_t size) {
+  FnCudaMalloc realFn = g_realCudaMalloc.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCudaMalloc>("cudaMalloc", "libcudart.so");
+    if (realFn) g_realCudaMalloc.store(realFn, std::memory_order_relaxed);
+  }
   if (g_epInitBufId > 0 && g_epRemainingCudaMallocs > 0 && g_epHookBypass == 0 && devPtr != nullptr && size > 0) {
     EpBypassGuard guard;
     g_epRemainingCudaMallocs--;
@@ -945,9 +1067,16 @@ cudaError_t cudaMalloc(void** devPtr, size_t size) {
   return realFn ? realFn(devPtr, size) : cudaErrorInitializationError;
 }
 
-cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr) {
-  static FnCudaIpcGet realFn = nullptr;
-  if (!realFn) realFn = resolveNextSym<FnCudaIpcGet>("cudaIpcGetMemHandle");
+cudaError_t cudaMalloc(void** devPtr, size_t size) {
+  return vcomm_hook_cudaMalloc(devPtr, size);
+}
+
+static cudaError_t vcomm_hook_cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr) {
+  FnCudaIpcGet realFn = g_realCudaIpcGet.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCudaIpcGet>("cudaIpcGetMemHandle", "libcudart.so");
+    if (realFn) g_realCudaIpcGet.store(realFn, std::memory_order_relaxed);
+  }
   if (handle != nullptr && devPtr != nullptr) {
     EpBypassGuard guard;
     std::unique_lock<std::mutex> lk(g_epMtx);
@@ -989,9 +1118,16 @@ cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr) {
   return realFn ? realFn(handle, devPtr) : cudaErrorInitializationError;
 }
 
-cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags) {
-  static FnCudaIpcOpen realFn = nullptr;
-  if (!realFn) realFn = resolveNextSym<FnCudaIpcOpen>("cudaIpcOpenMemHandle");
+cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* devPtr) {
+  return vcomm_hook_cudaIpcGetMemHandle(handle, devPtr);
+}
+
+static cudaError_t vcomm_hook_cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags) {
+  FnCudaIpcOpen realFn = g_realCudaIpcOpen.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCudaIpcOpen>("cudaIpcOpenMemHandle", "libcudart.so");
+    if (realFn) g_realCudaIpcOpen.store(realFn, std::memory_order_relaxed);
+  }
   VCommEpIpcWire wire = {};
   memcpy(&wire, &handle, sizeof(wire));
   if (wire.magic == VCOMM_EP_IPC_MAGIC && devPtr != nullptr) {
@@ -1053,9 +1189,16 @@ cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsig
   return realFn ? realFn(devPtr, handle, flags) : cudaErrorInitializationError;
 }
 
-cudaError_t cudaIpcCloseMemHandle(void* devPtr) {
-  static FnCudaIpcClose realFn = nullptr;
-  if (!realFn) realFn = resolveNextSym<FnCudaIpcClose>("cudaIpcCloseMemHandle");
+cudaError_t cudaIpcOpenMemHandle(void** devPtr, cudaIpcMemHandle_t handle, unsigned int flags) {
+  return vcomm_hook_cudaIpcOpenMemHandle(devPtr, handle, flags);
+}
+
+static cudaError_t vcomm_hook_cudaIpcCloseMemHandle(void* devPtr) {
+  FnCudaIpcClose realFn = g_realCudaIpcClose.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCudaIpcClose>("cudaIpcCloseMemHandle", "libcudart.so");
+    if (realFn) g_realCudaIpcClose.store(realFn, std::memory_order_relaxed);
+  }
   if (devPtr != nullptr) {
     EpBypassGuard guard;
     std::lock_guard<std::mutex> lk(g_epMtx);
@@ -1071,9 +1214,16 @@ cudaError_t cudaIpcCloseMemHandle(void* devPtr) {
   return realFn ? realFn(devPtr) : cudaErrorInitializationError;
 }
 
-cudaError_t cudaFree(void* devPtr) {
-  static FnCudaFree realFn = nullptr;
-  if (!realFn) realFn = resolveNextSym<FnCudaFree>("cudaFree");
+cudaError_t cudaIpcCloseMemHandle(void* devPtr) {
+  return vcomm_hook_cudaIpcCloseMemHandle(devPtr);
+}
+
+static cudaError_t vcomm_hook_cudaFree(void* devPtr) {
+  FnCudaFree realFn = g_realCudaFree.load(std::memory_order_relaxed);
+  if (!realFn) {
+    realFn = resolveNextSym<FnCudaFree>("cudaFree", "libcudart.so");
+    if (realFn) g_realCudaFree.store(realFn, std::memory_order_relaxed);
+  }
   if (devPtr != nullptr) {
     EpBypassGuard guard;
     std::lock_guard<std::mutex> lk(g_epMtx);
@@ -1099,6 +1249,10 @@ cudaError_t cudaFree(void* devPtr) {
     }
   }
   return realFn ? realFn(devPtr) : cudaErrorInitializationError;
+}
+
+cudaError_t cudaFree(void* devPtr) {
+  return vcomm_hook_cudaFree(devPtr);
 }
 
 // =========================================================================
@@ -1253,6 +1407,25 @@ int vcomm_pg_set_world_comm(uint64_t handle) {
   return 0;
 }
 
+int vcomm_pg_enter_exclude_scope() {
+  return g_excludeNewCommsDepth.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+int vcomm_pg_exit_exclude_scope() {
+  int prev = g_excludeNewCommsDepth.fetch_sub(1, std::memory_order_relaxed);
+  if (prev <= 1) g_excludeNewCommsDepth.store(0, std::memory_order_relaxed);
+  return std::max(0, prev - 1);
+}
+
+int vcomm_pg_set_comm_excluded(uint64_t handle, int excluded) {
+  if (handle == 0) return -1;
+  std::lock_guard<std::mutex> lk(g_regMtx);
+  auto it = g_comms.find(reinterpret_cast<ncclComm_t>(handle));
+  if (it == g_comms.end()) return -2;
+  it->second.excluded = (excluded != 0);
+  return 0;
+}
+
 int vcomm_pg_get_comm_count(int deviceId) {
   std::lock_guard<std::mutex> lk(g_regMtx);
   int cnt = 0;
@@ -1313,6 +1486,7 @@ int vcomm_pg_list_comms(int deviceId, VCommTrackedCommInfo* outBuf, int maxCount
 
 int vcomm_pg_suspend_handles(const uint64_t* handles, int nHandles, uint64_t worldHandle, int flags) {
   if (nHandles <= 0 || !handles) return 0;
+  TmsDisableGuard tmsGuard;
   auto fnWithWorld = resolveNcclSym<FnCommSuspendBatchWithWorld>("ncclCommSuspendBatchWithWorld");
   auto fnBatch = resolveNcclSym<FnCommSuspendBatch>("ncclCommSuspendBatch");
   if (!fnWithWorld && !fnBatch) return (int)ncclInternalError;
@@ -1350,6 +1524,7 @@ int vcomm_pg_suspend_handles(const uint64_t* handles, int nHandles, uint64_t wor
 
 int vcomm_pg_resume_handles(const uint64_t* handles, int nHandles, uint64_t worldHandle) {
   if (nHandles <= 0 || !handles) return 0;
+  TmsDisableGuard tmsGuard;
   auto fnWithWorld = resolveNcclSym<FnCommResumeBatchWithWorld>("ncclCommResumeBatchWithWorld");
   auto fnBatch = resolveNcclSym<FnCommResumeBatch>("ncclCommResumeBatch");
   if (!fnWithWorld && !fnBatch) return (int)ncclInternalError;
@@ -1391,6 +1566,7 @@ int vcomm_pg_suspend_all(int deviceId, int useWorldBarrier, int flags) {
   {
     std::lock_guard<std::mutex> lk(g_regMtx);
     for (const auto& kv : g_comms) {
+      if (kv.second.excluded) continue;
       if (deviceId < 0 || kv.second.cudaDev == deviceId) {
         snapshot.push_back(kv.second);
       }
@@ -1440,6 +1616,7 @@ int vcomm_pg_resume_all(int deviceId, int useWorldBarrier) {
   {
     std::lock_guard<std::mutex> lk(g_regMtx);
     for (const auto& kv : g_comms) {
+      if (kv.second.excluded) continue;
       if (deviceId < 0 || kv.second.cudaDev == deviceId) {
         snapshot.push_back(kv.second);
       }
@@ -1539,6 +1716,15 @@ struct VCommEpInodeEntry {
 
 int vcomm_deepep_enter_init(int bufferId, int expectedCudaMallocs) {
   if (bufferId <= 0) return -1;
+  FnTmsGetInteresting fnGet = nullptr;
+  FnTmsSetInteresting fnSet = nullptr;
+  resolveTmsFns(&fnGet, &fnSet);
+  if (fnGet && fnSet && fnGet()) {
+    fnSet(false);
+    g_epInitTmsSaved = true;
+  } else {
+    g_epInitTmsSaved = false;
+  }
   int dev = 0;
   cudaGetDevice(&dev);
   {
@@ -1555,6 +1741,13 @@ int vcomm_deepep_enter_init(int bufferId, int expectedCudaMallocs) {
 int vcomm_deepep_exit_init() {
   g_epInitBufId = 0;
   g_epRemainingCudaMallocs = 0;
+  if (g_epInitTmsSaved) {
+    FnTmsGetInteresting fnGet = nullptr;
+    FnTmsSetInteresting fnSet = nullptr;
+    resolveTmsFns(&fnGet, &fnSet);
+    if (fnSet) fnSet(true);
+    g_epInitTmsSaved = false;
+  }
   return 0;
 }
 
@@ -1615,6 +1808,17 @@ int vcomm_deepep_pause_unmap_peers(int bufferId) {
 
   for (auto& pi : g_epPeerImports) {
     if (pi.buffer_id == bufferId && !pi.unmapped) {
+      if (!pi.from_cuda_ipc && !pi.peer_handle_released) {
+        CUmemGenericAllocationHandle pH = 0;
+        if (cuMemRetainAllocationHandle(&pH, reinterpret_cast<void*>(pi.peer_va)) == CUDA_SUCCESS) {
+          cuMemRelease(pH);
+          cuMemUnmap(pi.peer_va, pi.aligned_size);
+          (void)cuMemRelease(pH);
+          pi.peer_handle_released = true;
+          pi.unmapped = true;
+          continue;
+        }
+      }
       cuMemUnmap(pi.peer_va, pi.aligned_size);
       pi.unmapped = true;
     }
@@ -1704,12 +1908,20 @@ int vcomm_deepep_pause_release_local(int bufferId, uint64_t* outReclaimedBytes, 
       return -2;
     }
 
+    uint64_t initIno = 0;
     if (ch->export_uid != 0) {
       auto eit = g_epExports.find(ch->export_uid);
-      if (eit != g_epExports.end() && eit->second.share_fd >= 0) {
-        close(eit->second.share_fd);
-        eit->second.share_fd = -1;
+      if (eit != g_epExports.end()) {
+        initIno = eit->second.init_inode;
+        if (eit->second.share_fd >= 0) {
+          close(eit->second.share_fd);
+          eit->second.share_fd = -1;
+        }
       }
+    }
+    if (!ch->initial_fds_neutralized) {
+      neutralizeStaleKernelVmmFds(initIno, ch->dmabuf_inode, g_fdSrvListenSock);
+      ch->initial_fds_neutralized = true;
     }
 
     CUmemGenericAllocationHandle origH = 0;

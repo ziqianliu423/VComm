@@ -1,33 +1,51 @@
-# Turnkey H20 (Hopper sm_90) VComm + THUDM/slime Docker Image
+# syntax=docker/dockerfile:1
+# Turnkey H20 (Hopper sm_90) VComm + THUDM/slime + SGLang + DeepEP V1 Docker Image
 #
-# Recommended default base for H20 (Driver 565/570/580+): slimerl/slime:latest-cu129
-# For Driver 580+ CUDA 13 environments, override with:
-#   docker build --build-arg BASE_IMAGE=slimerl/slime:latest-cu130 -f docker/Dockerfile.h20_slime -t vcomm-slime:h20-cu130 .
-#
-# Build on any x86_64 machine with Docker (no GPU required during `docker build`):
-#   docker build -f docker/Dockerfile.h20_slime -t vcomm-slime:h20-cu129 .
+# Pull & run directly with zero setup scripts:
+#   docker pull ghcr.io/ziqianliu423/vcomm-slime:v1
+#   docker run --rm -it --gpus all --ipc=host --network=host \
+#     --device=/dev/infiniband --ulimit memlock=-1 --shm-size=64g \
+#     ghcr.io/ziqianliu423/vcomm-slime:v1
 
 ARG BASE_IMAGE=slimerl/slime:latest-cu129
 FROM ${BASE_IMAGE}
 
 ARG GPU_ARCH=sm_90
-ARG JOBS=16
+ARG JOBS=4
 
-COPY . /opt/vcomm_src
-
-RUN chmod +x /opt/vcomm_src/scripts/*.sh && \
+# Build from read-only bind mount so ZERO source/.o bytes bloat the final image layer (~50 MB delta!)
+RUN --mount=type=bind,source=.,target=/tmp/vcomm_ctx,ro \
+    set -eux && \
+    mkdir -p /tmp/vcomm_build && \
+    cp -a /tmp/vcomm_ctx/vcomm_pool \
+          /tmp/vcomm_ctx/vcomm_nccl \
+          /tmp/vcomm_ctx/python \
+          /tmp/vcomm_ctx/benchmarks \
+          /tmp/vcomm_ctx/scripts \
+          /tmp/vcomm_build/ && \
+    chmod +x /tmp/vcomm_build/scripts/*.sh && \
     GPU_ARCH=${GPU_ARCH} \
     PREFIX_DIR=/opt/vcomm \
     REPLACE_SYSTEM_NCCL=1 \
     CLEAN_BUILD_OBJS=1 \
     JOBS=${JOBS} \
-    bash /opt/vcomm_src/scripts/install_vcomm_slime.sh && \
-    rm -rf /opt/vcomm_src/vcomm_nccl/build /opt/vcomm_src/vcomm_pool/build
+    bash /tmp/vcomm_build/scripts/install_vcomm_slime.sh && \
+    rm -rf /tmp/vcomm_build
 
 ENV VCOMM_HOME=/opt/vcomm \
     VCOMM_LIB_DIR=/opt/vcomm/lib \
     VCOMM_PG_HOOK_LIB=/opt/vcomm/lib/libvcomm_pg_hook.so \
+    VCOMM_NCCL_LIB=/opt/vcomm/lib/libnccl.so.2.32.7 \
     VCOMM_SYMM_EP_LIB=/opt/vcomm/lib/libvcomm_symm_ep.so \
+    VCOMM_ENABLE_OFFLOAD=1 \
+    VCOMM_AUTOLOAD=1 \
+    VCOMM_POOL_ENABLE_OFFLOAD=1 \
+    VCOMM_POOL_OPT_CTRL_COMPACT=1 \
+    VCOMM_POOL_STATEFUL_RESIDENT_MB=0 \
+    VCOMM_POOL_OPT_SUPERSLAB=1 \
+    VCOMM_POOL_OPT_UMBRELLA=1 \
+    VCOMM_POOL_OPT_BATCH=1 \
+    SLIME_DESTROY_WORLD_PROCESS_GROUP=0 \
     NCCL_CUMEM_ENABLE=1 \
     NCCL_NET_GDR_LEVEL=SYS \
     LD_LIBRARY_PATH=/opt/vcomm/lib:${LD_LIBRARY_PATH} \

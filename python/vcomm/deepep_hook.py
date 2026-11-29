@@ -128,23 +128,31 @@ def _group_barrier(group: Any) -> None:
         group.barrier()
 
 
-def _host_group_barrier(group: Any) -> None:
-    """Host-side barrier using TCPStore / all_gather_object that works even when NCCL GPU memory is suspended."""
+def _host_group_barrier(group: Any, buf_id: int = 0) -> None:
+    """Pure-CPU TCPStore barrier across `group` (0 B GPU allocation; safe while NCCL/TMS are paused)."""
     if group is None:
         return
+    raw_group = getattr(group, "group", group)
     try:
         import torch.distributed as dist
 
-        if dist.is_available() and dist.is_initialized() and hasattr(group, "size"):
-            sz = int(group.size())
+        if dist.is_available() and dist.is_initialized() and hasattr(raw_group, "size"):
+            sz = int(raw_group.size())
             if sz <= 1:
                 return
-            # all_gather_object uses Gloo/Store or CPU fallback when possible; if group is NCCL and suspended,
-            # use default_pg store key barrier!
             store = getattr(dist.distributed_c10d, "_get_default_store", lambda: None)()
-            if store is not None and sz == dist.get_world_size():
-                _STORE_SEQ[0] += 1
-                key = f"vcomm_ep_bar_{_STORE_SEQ[0]}"
+            if store is not None:
+                lead_rank = 0
+                try:
+                    grp_ranks = dist.get_process_group_ranks(raw_group)
+                    if grp_ranks:
+                        lead_rank = int(grp_ranks[0])
+                except Exception:
+                    lead_rank = 0
+                seq_key = (int(buf_id), lead_rank, sz)
+                seq_num = _STORE_SEQ_MAP.get(seq_key, 0) + 1
+                _STORE_SEQ_MAP[seq_key] = seq_num
+                key = f"vcomm_ep_bar_b{buf_id}_r{lead_rank}_s{sz}_{seq_num}"
                 cnt = store.add(key, 1)
                 if cnt == sz:
                     store.set(key + "_go", "1")
@@ -152,15 +160,15 @@ def _host_group_barrier(group: Any) -> None:
                     store.wait([key + "_go"])
                 return
             out = [None] * sz
-            dist.all_gather_object(out, 1, group=group)
+            dist.all_gather_object(out, 1, group=raw_group)
             return
     except Exception:
         pass
-    if hasattr(group, "allgather") and callable(group.allgather):
-        group.allgather(1)
+    if hasattr(raw_group, "allgather") and callable(raw_group.allgather):
+        raw_group.allgather(1)
 
 
-_STORE_SEQ = [0]
+_STORE_SEQ_MAP: Dict[Tuple[int, int, int], int] = {}
 
 
 class VCommLiveDeepEPAdapter:
@@ -265,7 +273,7 @@ class VCommLiveDeepEPAdapter:
             rc1 = int(self._lib.vcomm_deepep_pause_unmap_peers(self.buffer_id))
             if rc1 != 0:
                 raise RuntimeError(f"vcomm_deepep_pause_unmap_peers failed (rc={rc1})")
-            _host_group_barrier(self.group)
+            _host_group_barrier(self.group, self.buffer_id)
             reclaimed = ctypes.c_uint64(0)
             elapsed_us = ctypes.c_double(0.0)
             rc2 = int(
@@ -275,7 +283,7 @@ class VCommLiveDeepEPAdapter:
             )
             if rc2 != 0:
                 raise RuntimeError(f"vcomm_deepep_pause_release_local failed (rc={rc2})")
-            _host_group_barrier(self.group)
+            _host_group_barrier(self.group, self.buffer_id)
             dt_ms = (time.perf_counter() - t0) * 1e3
             return {
                 "elapsed_ms": dt_ms,
@@ -316,11 +324,11 @@ class VCommLiveDeepEPAdapter:
             )
             if rc1 != 0:
                 raise RuntimeError(f"vcomm_deepep_resume_local failed (rc={rc1})")
-            _host_group_barrier(self.group)
+            _host_group_barrier(self.group, self.buffer_id)
             rc2 = int(self._lib.vcomm_deepep_resume_peers(self.buffer_id))
             if rc2 != 0:
                 raise RuntimeError(f"vcomm_deepep_resume_peers failed (rc={rc2})")
-            _host_group_barrier(self.group)
+            _host_group_barrier(self.group, self.buffer_id)
             nvl_after = self._query_ptr(use_rdma=False)
             rdma_after = self._query_ptr(use_rdma=True)
             va_ok = (nvl_after == self._initial_nvl_ptr) and (rdma_after == self._initial_rdma_ptr)
@@ -367,9 +375,14 @@ def _patch_v1_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
             bound = orig_sig.bind(self, *args, **kwargs)
             bound.apply_defaults()
             bargs = bound.arguments
-            num_nvl_bytes = int(bargs.get("num_nvl_bytes", 0))
-            allow_mnnvl = bool(bargs.get("allow_mnnvl", False))
-            use_fabric = bool(bargs.get("use_fabric", False))
+            if "num_nvl_bytes" in bargs:
+                num_nvl_bytes = int(bargs["num_nvl_bytes"])
+            elif len(args) > 1:
+                num_nvl_bytes = int(args[1])
+            else:
+                num_nvl_bytes = int(kwargs.get("num_nvl_bytes", 0))
+            allow_mnnvl = bool(bargs.get("allow_mnnvl", kwargs.get("allow_mnnvl", False)))
+            use_fabric = bool(bargs.get("use_fabric", kwargs.get("use_fabric", False)))
         except Exception:
             num_nvl_bytes = int(args[1]) if len(args) > 1 else int(kwargs.get("num_nvl_bytes", 0))
             allow_mnnvl = bool(kwargs.get("allow_mnnvl", False))
@@ -558,8 +571,27 @@ def enable_deepep_hook() -> Dict[str, Any]:
             return res
 
     if not _PostImportDictWatcher.installed:
+        import importlib
+
         orig_import = builtins.__import__
+        orig_import_module = importlib.import_module
         in_hook = False
+
+        def _maybe_patch_ep() -> None:
+            nonlocal in_hook
+            if in_hook:
+                return
+            ep_mod = sys.modules.get("deep_ep")
+            if ep_mod is not None:
+                for attr_name in ("Buffer", "ElasticBuffer", "EPBuffer", "BucketBuffer"):
+                    cls_obj = getattr(ep_mod, attr_name, None)
+                    if cls_obj is not None and not getattr(cls_obj, "_vcomm_patched", False):
+                        in_hook = True
+                        try:
+                            patch_deepep_module(ep_mod)
+                        finally:
+                            in_hook = False
+                        break
 
         def _wrapping_import(
             name: str,
@@ -568,23 +600,17 @@ def enable_deepep_hook() -> Dict[str, Any]:
             fromlist: Any = (),
             level: int = 0,
         ) -> Any:
-            nonlocal in_hook
             mod = orig_import(name, globals, locals, fromlist, level)
-            if not in_hook:
-                ep_mod = sys.modules.get("deep_ep")
-                if ep_mod is not None:
-                    for attr_name in ("Buffer", "ElasticBuffer", "EPBuffer", "BucketBuffer"):
-                        cls_obj = getattr(ep_mod, attr_name, None)
-                        if cls_obj is not None and not getattr(cls_obj, "_vcomm_patched", False):
-                            in_hook = True
-                            try:
-                                patch_deepep_module(ep_mod)
-                            finally:
-                                in_hook = False
-                            break
+            _maybe_patch_ep()
+            return mod
+
+        def _wrapping_import_module(name: str, package: Optional[str] = None) -> Any:
+            mod = orig_import_module(name, package)
+            _maybe_patch_ep()
             return mod
 
         builtins.__import__ = _wrapping_import
+        importlib.import_module = _wrapping_import_module
         _PostImportDictWatcher.installed = True
 
     return {"patched_classes": ["deferred_until_import"], "module_file": None}

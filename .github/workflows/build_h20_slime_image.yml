@@ -1,25 +1,24 @@
-name: Build H20 VComm-Slime Docker Image
+name: Build and Push H20 VComm-Slime Image
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docker/**"
+      - "vcomm_pool/**"
+      - "vcomm_nccl/**"
+      - "python/vcomm/**"
+      - "benchmarks/**"
+      - "scripts/build_vcomm.sh"
+      - "scripts/install_vcomm_slime.sh"
+      - ".dockerignore"
+      - ".github/workflows/build_h20_slime_image.yml"
   workflow_dispatch:
     inputs:
-      base_image:
-        description: "Upstream slime base image tag"
-        required: true
-        default: "slimerl/slime:latest-cu129"
-        type: choice
-        options:
-          - "slimerl/slime:latest-cu129"
-          - "slimerl/slime:latest-cu130"
-          - "slimerl/slime:v0.4.0-cu129"
-      image_tag:
-        description: "Output tag pushed to ghcr.io/<owner>/vcomm-slime:<tag>"
-        required: true
-        default: "h20-cu129"
-        type: string
       gpu_arch:
         description: "Target GPU architecture (sm_90 for H20/H100/H800)"
-        required: true
+        required: false
         default: "sm_90"
         type: string
 
@@ -29,9 +28,20 @@ permissions:
 
 jobs:
   build-and-push:
+    name: Build & Push (${{ matrix.tag }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - base_image: "slimerl/slime:latest-cu129"
+            tag: "v1"
+            alias_tags: "h20-cu129 latest"
+          - base_image: "slimerl/slime:latest-cu130"
+            tag: "v1-cu130"
+            alias_tags: "h20-cu130"
     steps:
-      - name: Maximize Runner Disk Space (~72 GB Free for 22 GB Slime Base Image)
+      - name: Maximize Runner Disk Space (~75 GB Free for Slime Base Image)
         uses: jlumbroso/free-disk-space@main
         with:
           tool-cache: true
@@ -42,11 +52,11 @@ jobs:
           docker-images: true
           swap-storage: true
 
+      - name: Show Available Disk Space
+        run: df -h /
+
       - name: Checkout VComm Repository
         uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry (ghcr.io)
         uses: docker/login-action@v3
@@ -55,20 +65,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Lowercase Owner Name
-        id: meta
+      - name: Build, Smoke-Test, and Push Turnkey H20 VComm-Slime Image
+        env:
+          DOCKER_BUILDKIT: "1"
         run: |
-          owner_lc="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          echo "image=ghcr.io/${owner_lc}/vcomm-slime:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          set -euxo pipefail
+          OWNER_LC="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          REPO_IMG="ghcr.io/${OWNER_LC}/vcomm-slime"
+          GPU_ARCH="${{ inputs.gpu_arch || 'sm_90' }}"
+          PRIMARY_TAG="${REPO_IMG}:${{ matrix.tag }}"
 
-      - name: Build and Push H20 VComm-Slime Image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: docker/Dockerfile.h20_slime
-          push: true
-          tags: ${{ steps.meta.outputs.image }}
-          build-args: |
-            BASE_IMAGE=${{ inputs.base_image }}
-            GPU_ARCH=${{ inputs.gpu_arch }}
-            JOBS=4
+          TAG_ARGS=("-t" "${PRIMARY_TAG}")
+          for t in ${{ matrix.alias_tags }}; do
+            TAG_ARGS+=("-t" "${REPO_IMG}:${t}")
+          done
+
+          docker pull "${{ matrix.base_image }}"
+          df -h /
+
+          docker build \
+            --file docker/Dockerfile.h20_slime \
+            --build-arg BASE_IMAGE="${{ matrix.base_image }}" \
+            --build-arg GPU_ARCH="${GPU_ARCH}" \
+            --build-arg JOBS="$(nproc)" \
+            "${TAG_ARGS[@]}" \
+            .
+
+          echo "=== Running In-Container Turnkey Verification (vcomm-doctor) ==="
+          docker run --rm --entrypoint bash "${PRIMARY_TAG}" -lc '
+            if ! ldconfig -p 2>/dev/null | grep -q "libcuda\.so\.1"; then
+              mkdir -p /tmp/cuda_stubs
+              for s in /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so; do
+                if [ -f "$s" ]; then
+                  ln -sf "$s" /tmp/cuda_stubs/libcuda.so.1
+                  export LD_LIBRARY_PATH="/tmp/cuda_stubs:${LD_LIBRARY_PATH:-}"
+                  break
+                fi
+              done
+            fi
+            /usr/local/bin/vcomm-doctor
+          '
+
+          echo "=== Pushing Turnkey Image Tags to ghcr.io ==="
+          docker push "${PRIMARY_TAG}"
+          for t in ${{ matrix.alias_tags }}; do
+            docker push "${REPO_IMG}:${t}"
+          done

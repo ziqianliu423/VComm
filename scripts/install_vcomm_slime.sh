@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# One-command installer for VComm inside `slimerl/slime` (or `lmsysorg/sglang` / `verl`) containers.
-# Works both during `docker build` (without GPUs, via CUDA lib64/stubs) and inside a running H20 pod.
-#
-# Usage:
-#   GPU_ARCH=sm_90 bash scripts/install_vcomm_slime.sh
+# Build-time installer for Turnkey H20 VComm-Slime Docker Image.
+# Compiles VComm-Pool + VComm-NCCL v2.32.7 + VComm-DeepEP-V1 Hook for Hopper (sm_90),
+# redirects system/wheel libnccl.so.2 in-place, and registers zero-config `vcomm.pth` auto-activation.
 
 set -euo pipefail
 
@@ -26,11 +24,40 @@ if [ ! -f /usr/include/infiniband/mlx5dv.h ] || [ ! -f /usr/include/infiniband/v
 fi
 
 # 2. Build libvcomm_pool.so, VComm-NCCL (libnccl.so.2.32.7), Python hooks, and benchmarks
-CUDA_HOME="${CUDA_HOME}" GPU_ARCH="${GPU_ARCH}" CXX="${CXX}" JOBS="${JOBS}" \
-  bash "${ROOT_DIR}/scripts/build_vcomm.sh"
+#    On CPU-only Docker builders (no host libcuda.so.1 mounted), expose a temporary SONAME symlink
+#    to ${CUDA_HOME}/lib64/stubs/libcuda.so ONLY during compilation and remove it immediately after.
+TMP_CUDA_STUBS=""
+if ! ldconfig -p 2>/dev/null | grep -q 'libcuda\.so\.1'; then
+  for stub_cand in "${CUDA_HOME}/lib64/stubs/libcuda.so" "${CUDA_HOME}/targets/x86_64-linux/lib/stubs/libcuda.so"; do
+    if [ -f "${stub_cand}" ]; then
+      TMP_CUDA_STUBS="/tmp/vcomm_cuda_stubs"
+      mkdir -p "${TMP_CUDA_STUBS}"
+      ln -sf "${stub_cand}" "${TMP_CUDA_STUBS}/libcuda.so.1"
+      ln -sf libcuda.so.1 "${TMP_CUDA_STUBS}/libcuda.so"
+      break
+    fi
+  done
+fi
+
+if [ -n "${TMP_CUDA_STUBS}" ]; then
+  if [ -d /etc/ld.so.conf.d ]; then
+    echo "${TMP_CUDA_STUBS}" > /etc/ld.so.conf.d/99-tmp-vcomm-stubs.conf
+    ldconfig 2>/dev/null || true
+  fi
+  LIBRARY_PATH="${TMP_CUDA_STUBS}:${LIBRARY_PATH:-}" \
+  LD_LIBRARY_PATH="${TMP_CUDA_STUBS}:${LD_LIBRARY_PATH:-}" \
+  CUDA_HOME="${CUDA_HOME}" GPU_ARCH="${GPU_ARCH}" CXX="${CXX}" JOBS="${JOBS}" \
+    bash "${ROOT_DIR}/scripts/build_vcomm.sh"
+  rm -f /etc/ld.so.conf.d/99-tmp-vcomm-stubs.conf
+  rm -rf "${TMP_CUDA_STUBS}"
+  ldconfig 2>/dev/null || true
+else
+  CUDA_HOME="${CUDA_HOME}" GPU_ARCH="${GPU_ARCH}" CXX="${CXX}" JOBS="${JOBS}" \
+    bash "${ROOT_DIR}/scripts/build_vcomm.sh"
+fi
 
 # 3. Stage clean self-contained runtime into ${PREFIX_DIR}
-mkdir -p "${PREFIX_DIR}/lib" "${PREFIX_DIR}/include" "${PREFIX_DIR}/bin" "${PREFIX_DIR}/python"
+mkdir -p "${PREFIX_DIR}/lib" "${PREFIX_DIR}/include" "${PREFIX_DIR}/bin" "${PREFIX_DIR}/python" "${PREFIX_DIR}/benchmarks"
 
 cp -f "${ROOT_DIR}/vcomm_pool/build/libvcomm_pool.so" "${PREFIX_DIR}/lib/"
 cp -f "${ROOT_DIR}/vcomm_nccl/build/lib/libnccl.so.2.32.7" "${PREFIX_DIR}/lib/"
@@ -50,6 +77,7 @@ cp -f "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/python/vcomm/lib/"
 cp -f "${PREFIX_DIR}/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/python/vcomm/lib/"
 cp -rf "${ROOT_DIR}/vcomm_nccl/build/include/nccl_device"* "${PREFIX_DIR}/include/" 2>/dev/null || true
 
+cp -f "${ROOT_DIR}/benchmarks/"*.py "${PREFIX_DIR}/benchmarks/" 2>/dev/null || true
 for b in vcomm_invariant_rkey_bench vcomm_symm_ep_bench vcomm_nccl_e2e_bench \
          vcomm_colocated_rl_e2e vcomm_hetero_ortho_bench vcomm_p2p_ipc_bench \
          "${ROOT_DIR}/vcomm_pool/build/test_unified_pool_e2e"; do
@@ -60,19 +88,45 @@ for b in vcomm_invariant_rkey_bench vcomm_symm_ep_bench vcomm_nccl_e2e_bench \
   fi
 done
 
-# 4. Register `vcomm` package in all Python environments (default python3 + /opt/sglang if separate)
-for py in python3 /opt/sglang/bin/python3; do
+# 4. Register `vcomm.pth` with automatic startup hook in all Python environments (python3 + /opt/sglang)
+for py in python3 python /opt/sglang/bin/python3 /opt/sglang/bin/python; do
   if command -v "${py}" >/dev/null 2>&1; then
     SITE_DIR="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
     if [ -n "${SITE_DIR}" ] && [ -d "${SITE_DIR}" ]; then
-      echo "${PREFIX_DIR}/python" > "${SITE_DIR}/vcomm.pth"
-      echo "  [OK] Registered vcomm.pth in ${SITE_DIR}"
+      cat > "${SITE_DIR}/vcomm.pth" <<EOF
+${PREFIX_DIR}/python
+import os; (os.environ.get("VCOMM_AUTOLOAD", "1") != "0") and __import__("vcomm.slime_integration").slime_integration.auto_activate()
+EOF
+      echo "  [OK] Registered zero-config vcomm.pth in ${SITE_DIR}"
     fi
   fi
 done
 
+# 4b. Also inject early activation hook into /root/slime/slime/__init__.py if present (belt-and-suspenders for Ray cloudpickle)
+for slime_init in /root/slime/slime/__init__.py; do
+  if [ -f "${slime_init}" ] && ! grep -q "vcomm.slime_integration" "${slime_init}"; then
+    python3 - "${slime_init}" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+src = p.read_text()
+hook = (
+    "try:\n"
+    "    import os as _vos\n"
+    "    if _vos.environ.get('VCOMM_AUTOLOAD', '1') != '0':\n"
+    "        import vcomm.slime_integration as _vsi\n"
+    "        _vsi.auto_activate()\n"
+    "except Exception:\n"
+    "    pass\n\n"
+)
+p.write_text(hook + src)
+PY
+    echo "  [OK] Injected VComm early hook into ${slime_init}"
+  fi
+done
+
 # 5. Replace stock PyTorch / SGLang bundled nvidia/nccl/lib/libnccl.so.2 so DT_RPATH & Ray workers
-#    always load VCommFast libnccl.so.2.32.7 + libvcomm_pool.so automatically!
+#    always load VComm-NCCL libnccl.so.2.32.7 + libvcomm_pool.so automatically!
 if [ "${REPLACE_SYSTEM_NCCL}" = "1" ]; then
   NCCL_DIRS=()
   while IFS= read -r d; do
@@ -103,10 +157,50 @@ if [ "${REPLACE_SYSTEM_NCCL}" = "1" ]; then
     ln -sf libnccl.so.2 "${nd}/libnccl.so"
     echo "  [OK] Redirected ${nd}/libnccl.so.2 -> ${PREFIX_DIR}/lib/libnccl.so.2.32.7 (+ libvcomm_pool.so)"
   done
+  if [ -d /etc/ld.so.conf.d ]; then
+    echo "${PREFIX_DIR}/lib" > /etc/ld.so.conf.d/00-vcomm.conf
+  fi
   ldconfig 2>/dev/null || true
 fi
 
-# 6. Optional cleanup of ~1.5 GB intermediate .o files (used during `docker build` to keep image layer < 150 MB)
+# 6. Install `vcomm-doctor` one-command diagnostic CLI
+cat > "${PREFIX_DIR}/bin/vcomm-doctor" <<'EOF'
+#!/usr/bin/env python3
+import ctypes
+import json
+import os
+import sys
+
+import vcomm
+import slime
+import slime.utils.reloadable_process_group as rpg
+import deep_ep
+
+nccl_lib = ctypes.CDLL("/opt/vcomm/lib/libnccl.so.2.32.7")
+ver = ctypes.c_int(0)
+nccl_lib.ncclGetVersion(ctypes.byref(ver))
+has_suspend = hasattr(nccl_lib, "ncclCommSuspend") and hasattr(nccl_lib, "ncclCommSuspendBatchWithWorld")
+
+info = {
+    "vcomm_module": vcomm.__file__,
+    "vcomm_nccl_version": ver.value,
+    "vcomm_nccl_suspend_symbols": has_suspend,
+    "slime_reloadable_pg_hooked": bool(getattr(rpg, "_vcomm_patched", False)),
+    "deepep_v1_buffer_hooked": bool(getattr(deep_ep.Buffer, "_vcomm_patched", False)),
+    "nccl_cumem_enable": os.environ.get("NCCL_CUMEM_ENABLE"),
+    "vcomm_enable_offload": os.environ.get("VCOMM_ENABLE_OFFLOAD"),
+}
+print("=== [VComm-Slime Turnkey Image Status] ===")
+print(json.dumps(info, indent=2))
+assert ver.value == 23207 and has_suspend, "VComm-NCCL v2.32.7 not active!"
+assert info["slime_reloadable_pg_hooked"], "Slime auto-hook not active!"
+assert info["deepep_v1_buffer_hooked"], "DeepEP V1 Buffer auto-hook not active!"
+print("[PASS] VComm-Slime (NCCL + DeepEP V1) is active and ready!")
+EOF
+chmod +x "${PREFIX_DIR}/bin/vcomm-doctor"
+ln -sf "${PREFIX_DIR}/bin/vcomm-doctor" /usr/local/bin/vcomm-doctor
+
+# 7. Optional cleanup of intermediate .o files
 if [ "${CLEAN_BUILD_OBJS}" = "1" ]; then
   rm -rf "${ROOT_DIR}/vcomm_nccl/build/obj"
 fi

@@ -169,7 +169,27 @@ VComm/
 
 ## Quick Start
 
-### Prerequisites
+### One-Command Turnkey H20 `THUDM/slime` + `DeepEP V1` Docker Image (Zero Setup Scripts)
+
+Pull and launch the pre-built Hopper (`sm_90`, H20 / H100 / H800) container directly—`VComm-NCCL v2.32.7`, `libvcomm_pool.so`, `libvcomm_pg_hook.so`, and zero-code-change `vcomm.pth` auto-activation for `THUDM/slime` (`MegatronTrainRayActor` + `SGLang` + `DeepEP V1` `deep_ep.Buffer`) are pre-installed and active out of the box:
+
+```bash
+# CUDA 12.9 image (Recommended for all H20 drivers 560/565/570/580+):
+docker pull ghcr.io/ziqianliu423/vcomm-slime:v1
+
+# (Optional) CUDA 13.0 image for Driver 580+:
+# docker pull ghcr.io/ziqianliu423/vcomm-slime:v1-cu130
+
+docker run --rm -it --gpus all --ipc=host --network=host \
+  --device=/dev/infiniband --ulimit memlock=-1 --shm-size=64g \
+  ghcr.io/ziqianliu423/vcomm-slime:v1
+
+# Inside container: verify VComm + Slime + DeepEP V1 auto-hooks in 1s, then run any Slime job unchanged!
+vcomm-doctor
+bash /root/slime/scripts/run-qwen3-30B-A3B.sh
+```
+
+### Prerequisites (Bare-Metal Source Build)
 - **Hardware**: NVIDIA Ampere / Hopper / Blackwell GPUs (`NCCL_CUMEM_ENABLE=1` VMM + `GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED=1`) and Mellanox / NVIDIA ConnectX-6 DX / ConnectX-7 NICs (`mlx5dv` + `ibv_reg_dmabuf_mr`).
 - **Software**: Linux kernel with `dma-buf` RDMA support, `rdma-core` (`libibverbs-dev`, `libmlx5-1`), CUDA Toolkit `>= 12.4` (`12.8+` for Blackwell `sm_120`), and `ulimit -l unlimited`.
 

@@ -98,6 +98,14 @@ def _load_pg_hook_lib() -> ctypes.CDLL:
     lib.vcomm_pg_resume_all.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.vcomm_pg_resume_all.restype = ctypes.c_int
 
+    if hasattr(lib, "vcomm_pg_enter_exclude_scope"):
+        lib.vcomm_pg_enter_exclude_scope.argtypes = []
+        lib.vcomm_pg_enter_exclude_scope.restype = ctypes.c_int
+        lib.vcomm_pg_exit_exclude_scope.argtypes = []
+        lib.vcomm_pg_exit_exclude_scope.restype = ctypes.c_int
+        lib.vcomm_pg_set_comm_excluded.argtypes = [ctypes.c_uint64, ctypes.c_int]
+        lib.vcomm_pg_set_comm_excluded.restype = ctypes.c_int
+
     lib.vcomm_pg_get_stats.argtypes = [
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_uint64),
@@ -110,6 +118,27 @@ def _load_pg_hook_lib() -> ctypes.CDLL:
     ]
     lib.vcomm_pg_get_stats.restype = ctypes.c_int
     return lib
+
+
+@contextmanager
+def exclude_new_comms_scope(max_nchannels: Optional[int] = 2) -> Iterator[None]:
+    """Mark any ncclComm_t created inside this block (e.g. cross-role weight-sync group) as excluded."""
+    lib = _load_pg_hook_lib()
+    had_max_ch = "NCCL_MAX_NCHANNELS" in os.environ
+    prev_max_ch = os.environ.get("NCCL_MAX_NCHANNELS")
+    if max_nchannels is not None and not had_max_ch:
+        os.environ["NCCL_MAX_NCHANNELS"] = str(int(max_nchannels))
+    if hasattr(lib, "vcomm_pg_enter_exclude_scope"):
+        lib.vcomm_pg_enter_exclude_scope()
+    try:
+        yield
+    finally:
+        if hasattr(lib, "vcomm_pg_exit_exclude_scope"):
+            lib.vcomm_pg_exit_exclude_scope()
+        if max_nchannels is not None and not had_max_ch:
+            os.environ.pop("NCCL_MAX_NCHANNELS", None)
+        elif prev_max_ch is not None:
+            os.environ["NCCL_MAX_NCHANNELS"] = prev_max_ch
 
 
 class VCommProcessGroupHook:

@@ -111,6 +111,7 @@ REBUILD_VCOMM=0
 REBUILD_NCCL=0
 REBUILD_DEEPEP=0
 SKIP_DEEPEP=0
+USE_EXISTING_DEEPEP=0
 SKIP_NCCL=0
 SKIP_BENCHMARKS=0
 SKIP_VERIFY=0
@@ -163,6 +164,7 @@ Usage: bash scripts/setup_all.sh [options]
   --rebuild-deepep             强制重编 DeepEP
   --rebuild-all                强制全部重编
   --skip-deepep                跳过 NVSHMEM 与 DeepEP 配置
+  --use-existing-deepep        若当前 Python/镜像已自带可用的 deep_ep，直接复用，不从源码覆盖重编
   --skip-nccl                  跳过 NCCL 编译（仅保留已有构建）
   --skip-benchmarks            跳过 benchmarks 编译
   --skip-verify                跳过末尾全链路自检
@@ -200,6 +202,7 @@ while [[ $# -gt 0 ]]; do
         --rebuild-deepep)            REBUILD_DEEPEP=1; shift ;;
         --rebuild-all)               REBUILD_VCOMM=1; REBUILD_NCCL=1; REBUILD_DEEPEP=1; shift ;;
         --skip-deepep)               SKIP_DEEPEP=1; shift ;;
+        --use-existing-deepep)       USE_EXISTING_DEEPEP=1; shift ;;
         --skip-nccl)                 SKIP_NCCL=1; shift ;;
         --skip-benchmarks)           SKIP_BENCHMARKS=1; shift ;;
         --skip-verify)               SKIP_VERIFY=1; shift ;;
@@ -407,6 +410,7 @@ log_ok "编译器: CXX=${CXX} (v${CXX_VER}) | CPU=${NPROC_TOTAL} 核 | JOBS=${JO
 MISSING_SYS_PKGS=()
 [[ -f /usr/include/infiniband/verbs.h ]]  || MISSING_SYS_PKGS+=(libibverbs-dev)
 [[ -f /usr/include/infiniband/mlx5dv.h ]] || MISSING_SYS_PKGS+=(libibverbs-dev)
+[[ -f /usr/include/elfutils/libdwfl.h ]]  || MISSING_SYS_PKGS+=(libdw-dev libelf-dev)
 command -v ibv_devinfo >/dev/null 2>&1    || MISSING_SYS_PKGS+=(ibverbs-utils)
 command -v make >/dev/null 2>&1           || MISSING_SYS_PKGS+=(build-essential)
 command -v cmake >/dev/null 2>&1          || MISSING_SYS_PKGS+=(cmake)
@@ -1390,17 +1394,30 @@ assert exported, f"deep_ep loaded from {deep_ep.__file__} without EPBuffer/Bucke
     fi
 
     DEEPEP_READY=0
-    if [[ "${REBUILD_DEEPEP}" -eq 0 && -f "${DEEPEP_STAMP}" && "$(cat "${DEEPEP_STAMP}" 2>/dev/null || true)" == "${DEEPEP_FP}" ]]; then
+    if [[ "${USE_EXISTING_DEEPEP}" -eq 1 && "${REBUILD_DEEPEP}" -eq 0 ]]; then
+        EXISTING_ANY_DEEPEP="$(LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import torch, deep_ep; print(deep_ep.__file__)" 2>/dev/null || true)"
+        if [[ -n "${EXISTING_ANY_DEEPEP}" ]]; then
+            DEEPEP_READY=1
+            DEEPEP_GEN="prebuilt"
+            log_ok "已指定 --use-existing-deepep，直接复用镜像自带 DeepEP: ${EXISTING_ANY_DEEPEP}"
+        else
+            log_warn "已指定 --use-existing-deepep 但当前 Python 无法导入 deep_ep，继续从 ${DEEPEP_DIR} 编译..."
+        fi
+    fi
+
+    if [[ "${DEEPEP_READY}" -eq 0 && "${REBUILD_DEEPEP}" -eq 0 && -f "${DEEPEP_STAMP}" && "$(cat "${DEEPEP_STAMP}" 2>/dev/null || true)" == "${DEEPEP_FP}" ]]; then
         if LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "${DEEPEP_IMPORT_CHECK_PY}" >/dev/null 2>&1; then
             DEEPEP_READY=1
         fi
-    elif [[ "${REBUILD_DEEPEP}" -eq 0 ]]; then
+    elif [[ "${DEEPEP_READY}" -eq 0 && "${REBUILD_DEEPEP}" -eq 0 ]]; then
         EXISTING_DEEPEP_FILE="$(LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import deep_ep, pathlib; print(pathlib.Path(deep_ep.__file__).resolve())" 2>/dev/null || true)"
         if [[ -n "${EXISTING_DEEPEP_FILE}" && "${EXISTING_DEEPEP_FILE}" == "$(canonical_path "${DEEPEP_DIR}")"* ]]; then
             if LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "${DEEPEP_IMPORT_CHECK_PY}" >/dev/null 2>&1; then
                 DEEPEP_READY=1
                 printf '%s\n' "${DEEPEP_FP}" > "${DEEPEP_STAMP}"
             fi
+        elif [[ -n "${EXISTING_DEEPEP_FILE}" ]]; then
+            log_warn "检测到镜像已自带 DeepEP (${EXISTING_DEEPEP_FILE})；当前将改为以 editable 模式安装 ${DEEPEP_DIR}（若想保留镜像原装 DeepEP，可加 --use-existing-deepep）"
         fi
     fi
 

@@ -87,6 +87,7 @@ LOG_DIR="${LOG_DIR:-${REPO_ROOT}/logs/setup_all}"
 
 # 可手动覆盖的探测目标
 DEEPEP_DIR="${DEEPEP_DIR:-}"
+DEEPEP_NCCL_ROOT="${EP_NCCL_ROOT_DIR:-}"
 EXT_NCCL_DIR="${NCCL_DIR:-}"
 NVSHMEM_DIR="${NVSHMEM_DIR:-}"
 PYTHON_BIN="${PYTHON_BIN:-}"
@@ -134,6 +135,7 @@ Usage: bash scripts/setup_all.sh [options]
 
 核心路径与检测覆盖（不传则全部自动探测）：
   --deepep-dir DIR             指定已 clone 的 DeepEP 源码目录
+  --deepep-nccl-dir DIR        指定 DeepEP V2 (NCCL GIN) 链接的 NCCL 根目录（默认 VComm-NCCL build）
   --nccl-dir DIR               指定已 clone 的外部 NCCL 源码目录
   --nvshmem-dir DIR            指定本机已安装的 NVSHMEM 目录
   --python PATH                指定带 CUDA PyTorch 的 python 路径
@@ -177,6 +179,7 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --deepep-dir)                DEEPEP_DIR="$2"; shift 2 ;;
+        --deepep-nccl-dir)           DEEPEP_NCCL_ROOT="$2"; shift 2 ;;
         --nccl-dir)                  EXT_NCCL_DIR="$2"; shift 2 ;;
         --nvshmem-dir)               NVSHMEM_DIR="$2"; shift 2 ;;
         --python)                    PYTHON_BIN="$2"; shift 2 ;;
@@ -1166,13 +1169,14 @@ else
 fi
 
 # ==============================================================================
-# [7/9] 配置 NVSHMEM (IBGDA) 并编译安装 DeepEP（严格保护 PyTorch）
+# [7/9] 配置 DeepEP（自动适配 V1-NVSHMEM / V2-NCCL-GIN+DeepJIT，严格保护 PyTorch）
 # ==============================================================================
 CURRENT_PHASE="7/9 NVSHMEM & DeepEP"
-log_section "[7/9] 配置 NVSHMEM (含 IBGDA) 并编译安装 DeepEP（严格保护 PyTorch）"
+log_section "[7/9] 配置 DeepEP（自动适配 V1-NVSHMEM 与 V2-NCCL-GIN + DeepJIT，保护 PyTorch）"
 
 NVSHMEM_LIB_DIR=""
 HAS_IBGDA=0
+DEEPEP_GEN="unknown"
 
 ensure_nvshmem_symlinks() {
     local d="$1"
@@ -1239,6 +1243,7 @@ build_nvshmem_from_source() {
         cmake --build build -j "${JOBS}"
         cmake --install build
     ) > "${CURRENT_LOG}" 2>&1
+    CURRENT_LOG=""
     NVSHMEM_DIR="${install_dir}"
 }
 
@@ -1247,13 +1252,81 @@ if [[ "${SKIP_DEEPEP}" -eq 1 ]]; then
     STATUS_MAP[deepep]="SKIP"
     log_info "已指定 --skip-deepep，跳过 NVSHMEM 与 DeepEP 配置"
 else
-    # 7A. NVSHMEM 检测 / 安装
+    # 7A. 先确认 DeepEP 源码目录、自动初始化 submodules（如 third-party/deep_jit），并识别 V1 vs V2
+    if [[ -z "${DEEPEP_DIR}" ]]; then
+        if [[ "${ALLOW_CLONE_MISSING}" -eq 0 ]]; then
+            log_err "未找到已 clone 的 DeepEP 目录且已开启 --no-clone，请用 --deepep-dir 指定路径！"
+            exit 1
+        fi
+        DEEPEP_DIR="${WORK_BASE}/src/DeepEP"
+        if [[ ! -d "${DEEPEP_DIR}/.git" ]]; then
+            log_info "本地未找到 DeepEP，正在克隆 ${GITHUB_PREFIX}/deepseek-ai/DeepEP.git -> ${DEEPEP_DIR}"
+            git -c "url.${GITHUB_PREFIX}/.insteadOf=https://github.com/" \
+                -c "url.${GITHUB_PREFIX}/.insteadOf=git@github.com:" \
+                clone --depth 1 --recursive "${GITHUB_PREFIX}/deepseek-ai/DeepEP.git" "${DEEPEP_DIR}"
+        fi
+    fi
+
+    # 自动初始化 DeepEP 的 git submodules（DeepEP V2 的 third-party/deep_jit 等，统一走镜像前缀）
+    if [[ -f "${DEEPEP_DIR}/.gitmodules" ]]; then
+        NEED_SUBMOD=0
+        if git -C "${DEEPEP_DIR}" submodule status --recursive 2>/dev/null | grep -qE '^[[:space:]]*-'; then
+            NEED_SUBMOD=1
+        fi
+        if grep -q "deep_jit" "${DEEPEP_DIR}/.gitmodules" && [[ ! -f "${DEEPEP_DIR}/third-party/deep_jit/include/deep_jit/backend/cuda/driver.hpp" ]]; then
+            NEED_SUBMOD=1
+        fi
+        if [[ "${NEED_SUBMOD}" -eq 1 ]]; then
+            log_info "检测到 DeepEP 缺少 git submodule（如 third-party/deep_jit），通过镜像 ${GITHUB_PREFIX} 自动拉取..."
+            git -C "${DEEPEP_DIR}" \
+                -c "url.${GITHUB_PREFIX}/.insteadOf=https://github.com/" \
+                -c "url.${GITHUB_PREFIX}/.insteadOf=git@github.com:" \
+                submodule sync --recursive || true
+            git -C "${DEEPEP_DIR}" \
+                -c "url.${GITHUB_PREFIX}/.insteadOf=https://github.com/" \
+                -c "url.${GITHUB_PREFIX}/.insteadOf=git@github.com:" \
+                submodule update --init --recursive
+            log_ok "DeepEP git submodules 初始化完成"
+        else
+            log_ok "DeepEP git submodules 已就绪"
+        fi
+    fi
+
+    # 自动识别 DeepEP 架构代际：V2 (NCCL GIN: nccl_device.h / EP_NCCL_ROOT_DIR) vs V1 (NVSHMEM)
+    if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' "${DEEPEP_DIR}/csrc" "${DEEPEP_DIR}/setup.py" "${DEEPEP_DIR}/deep_ep" 2>/dev/null; then
+        DEEPEP_GEN="v2_nccl_gin"
+        log_ok "识别到 DeepEP V2 (NCCL GIN + DeepJIT 架构)"
+    else
+        DEEPEP_GEN="v1_nvshmem"
+        log_ok "识别到 DeepEP V1 (NVSHMEM 架构)"
+    fi
+
+    # 7B. 配置底层通信依赖：V2 配 EP_NCCL_ROOT_DIR（默认接入已编好的 VComm-NCCL v2.32.7）；V1/可选复用 NVSHMEM
+    if [[ "${DEEPEP_GEN}" == "v2_nccl_gin" ]]; then
+        if [[ -z "${DEEPEP_NCCL_ROOT}" ]]; then
+            if [[ -f "${VCOMM_NCCL_DIR}/build/include/nccl_device.h" && -f "${VCOMM_NCCL_DIR}/build/lib/libnccl.so" ]]; then
+                DEEPEP_NCCL_ROOT="${VCOMM_NCCL_DIR}/build"
+            elif [[ -n "${UPSTREAM_NCCL_DIR}" && -f "${UPSTREAM_NCCL_DIR}/build/include/nccl_device.h" ]]; then
+                DEEPEP_NCCL_ROOT="${UPSTREAM_NCCL_DIR}/build"
+            else
+                log_err "DeepEP V2 需要包含 include/nccl_device.h 与 lib/libnccl.so 的 NCCL (>=2.30.4) 目录；请先编译 VComm-NCCL 或用 --deepep-nccl-dir 指定！"
+                exit 1
+            fi
+        fi
+        if [[ ! -f "${DEEPEP_NCCL_ROOT}/include/nccl_device.h" || ! -f "${DEEPEP_NCCL_ROOT}/include/nccl_device/core.h" ]]; then
+            log_err "指定的 EP_NCCL_ROOT_DIR (${DEEPEP_NCCL_ROOT}) 缺少 include/nccl_device.h 或 include/nccl_device/core.h！"
+            exit 1
+        fi
+        log_ok "DeepEP V2 已绑定 NCCL GIN 根目录: EP_NCCL_ROOT_DIR=${DEEPEP_NCCL_ROOT}"
+    fi
+
+    # NVSHMEM 检测（V1 必需；V2 若本机已有则一并复用记录，若缺失且为 V2 则无需强行安装）
     if [[ "${BUILD_NVSHMEM_SRC}" -eq 1 ]]; then
         build_nvshmem_from_source
     elif found_nv="$(detect_existing_nvshmem)"; then
         NVSHMEM_DIR="${found_nv}"
         log_ok "复用已存在的 NVSHMEM: ${NVSHMEM_DIR}"
-    else
+    elif [[ "${DEEPEP_GEN}" == "v1_nvshmem" ]]; then
         local_nv_pkg="nvidia-nvshmem-cu12>=3.2.5"
         if [[ "${CUDA_MAJOR}" -ge 13 ]]; then local_nv_pkg="nvidia-nvshmem-cu13"; fi
         log_info "未检测到本地 NVSHMEM，通过 pip 安装 ${local_nv_pkg}（严格 --no-deps，绝不动 torch）..."
@@ -1269,29 +1342,21 @@ else
         fi
     fi
 
-    ensure_nvshmem_symlinks "${NVSHMEM_DIR}"
-    NVSHMEM_LIB_DIR="${NVSHMEM_DIR}/lib"
-    [[ -d "${NVSHMEM_LIB_DIR}" ]] || NVSHMEM_LIB_DIR="${NVSHMEM_DIR}/lib64"
-    if ls "${NVSHMEM_LIB_DIR}"/*ibgda* >/dev/null 2>&1 || grep -qa "ibgda" "${NVSHMEM_LIB_DIR}"/libnvshmem_host.so* 2>/dev/null; then
-        HAS_IBGDA=1
-    fi
-    STATUS_MAP[nvshmem]="PASS (IBGDA=${HAS_IBGDA})"
-    log_ok "NVSHMEM 就绪: ${NVSHMEM_DIR} (lib=${NVSHMEM_LIB_DIR}, IBGDA=${HAS_IBGDA})"
-
-    # 7B. DeepEP 源码确认与编译安装
-    if [[ -z "${DEEPEP_DIR}" ]]; then
-        if [[ "${ALLOW_CLONE_MISSING}" -eq 0 ]]; then
-            log_err "未找到已 clone 的 DeepEP 目录且已开启 --no-clone，请用 --deepep-dir 指定路径！"
-            exit 1
+    if [[ -n "${NVSHMEM_DIR}" ]]; then
+        ensure_nvshmem_symlinks "${NVSHMEM_DIR}"
+        NVSHMEM_LIB_DIR="${NVSHMEM_DIR}/lib"
+        [[ -d "${NVSHMEM_LIB_DIR}" ]] || NVSHMEM_LIB_DIR="${NVSHMEM_DIR}/lib64"
+        if ls "${NVSHMEM_LIB_DIR}"/*ibgda* >/dev/null 2>&1 || grep -qa "ibgda" "${NVSHMEM_LIB_DIR}"/libnvshmem_host.so* 2>/dev/null; then
+            HAS_IBGDA=1
         fi
-        DEEPEP_DIR="${WORK_BASE}/src/DeepEP"
-        if [[ ! -d "${DEEPEP_DIR}/.git" ]]; then
-            log_info "本地未找到 DeepEP，正在克隆 ${GITHUB_PREFIX}/deepseek-ai/DeepEP.git -> ${DEEPEP_DIR}"
-            git -c "url.${GITHUB_PREFIX}/.insteadOf=https://github.com/" clone --depth 1 "${GITHUB_PREFIX}/deepseek-ai/DeepEP.git" "${DEEPEP_DIR}"
-        fi
+        STATUS_MAP[nvshmem]="PASS (IBGDA=${HAS_IBGDA})"
+        log_ok "NVSHMEM 就绪: ${NVSHMEM_DIR} (lib=${NVSHMEM_LIB_DIR}, IBGDA=${HAS_IBGDA})"
+    else
+        STATUS_MAP[nvshmem]="SKIP (DeepEP V2 走 NCCL GIN)"
+        log_info "DeepEP V2 使用 NCCL GIN 后端，无需强制安装 NVSHMEM"
     fi
 
-    # 确认 --no-build-isolation 所需的轻量构建依赖存在（绝不触碰 torch）
+    # 7C. 确认 --no-build-isolation 所需的轻量构建依赖存在（绝不触碰 torch）
     for mod in setuptools wheel packaging; do
         if ! "${PYTHON_BIN}" -c "import ${mod}" >/dev/null 2>&1; then
             log_info "补装轻量构建工具 ${mod}（--no-deps）..."
@@ -1301,19 +1366,38 @@ else
         fi
     done
 
+    # 组装 DeepEP 编译与运行时库路径
+    DEEPEP_LD_EXTRA="${CUDA_HOME}/lib64"
+    if [[ -n "${NVSHMEM_LIB_DIR}" ]]; then
+        DEEPEP_LD_EXTRA="${NVSHMEM_LIB_DIR}:${DEEPEP_LD_EXTRA}"
+    fi
+    if [[ -n "${DEEPEP_NCCL_ROOT}" && -d "${DEEPEP_NCCL_ROOT}/lib" ]]; then
+        DEEPEP_LD_EXTRA="${DEEPEP_NCCL_ROOT}/lib:${REPO_ROOT}/vcomm_pool/build:${DEEPEP_LD_EXTRA}"
+    fi
+
+    DEEPEP_IMPORT_CHECK_PY='
+import torch, deep_ep
+exported = [n for n in ("EPBuffer", "BucketBuffer", "Buffer") if hasattr(deep_ep, n)]
+assert exported, f"deep_ep loaded from {deep_ep.__file__} without EPBuffer/BucketBuffer/Buffer"
+'
+
     DEEPEP_STAMP="${DEEPEP_DIR}/.vcomm_build_stamp"
-    DEEPEP_FP="$(component_fingerprint "${DEEPEP_DIR}" "." "${NVSHMEM_DIR}|${TORCH_CUDA_ARCH_LIST}|${ORIG_TORCH_VER}|${NVCC_VER}")"
+    DEEPEP_FP="$(component_fingerprint "${DEEPEP_DIR}" "." "${DEEPEP_GEN}|${DEEPEP_NCCL_ROOT}|${NVSHMEM_DIR}|${TORCH_CUDA_ARCH_LIST}|${ORIG_TORCH_VER}|${NVCC_VER}")"
+
+    DEEPEP_PRELOAD=""
+    if [[ "${DEEPEP_GEN}" == "v2_nccl_gin" && -f "${DEEPEP_NCCL_ROOT}/lib/libnccl.so.2" ]]; then
+        DEEPEP_PRELOAD="${DEEPEP_NCCL_ROOT}/lib/libnccl.so.2"
+    fi
 
     DEEPEP_READY=0
     if [[ "${REBUILD_DEEPEP}" -eq 0 && -f "${DEEPEP_STAMP}" && "$(cat "${DEEPEP_STAMP}" 2>/dev/null || true)" == "${DEEPEP_FP}" ]]; then
-        if LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import torch, deep_ep; from deep_ep import Buffer" >/dev/null 2>&1; then
+        if LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "${DEEPEP_IMPORT_CHECK_PY}" >/dev/null 2>&1; then
             DEEPEP_READY=1
         fi
     elif [[ "${REBUILD_DEEPEP}" -eq 0 ]]; then
-        # 兼容首次运行前用户已手动安装好的 DeepEP，确认其指向当前目录（或已正常可用）
-        EXISTING_DEEPEP_FILE="$(LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import deep_ep, pathlib; print(pathlib.Path(deep_ep.__file__).resolve())" 2>/dev/null || true)"
+        EXISTING_DEEPEP_FILE="$(LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import deep_ep, pathlib; print(pathlib.Path(deep_ep.__file__).resolve())" 2>/dev/null || true)"
         if [[ -n "${EXISTING_DEEPEP_FILE}" && "${EXISTING_DEEPEP_FILE}" == "$(canonical_path "${DEEPEP_DIR}")"* ]]; then
-            if LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import torch, deep_ep; from deep_ep import Buffer" >/dev/null 2>&1; then
+            if LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "${DEEPEP_IMPORT_CHECK_PY}" >/dev/null 2>&1; then
                 DEEPEP_READY=1
                 printf '%s\n' "${DEEPEP_FP}" > "${DEEPEP_STAMP}"
             fi
@@ -1321,20 +1405,27 @@ else
     fi
 
     if [[ "${DEEPEP_READY}" -eq 1 ]]; then
-        log_ok "DeepEP (${DEEPEP_DIR}) 已编译安装且可用，跳过重复编译（强制重编请加 --rebuild-deepep）"
+        log_ok "DeepEP (${DEEPEP_DIR}, ${DEEPEP_GEN}) 已编译安装且可用，跳过重复编译（强制重编请加 --rebuild-deepep）"
     else
         CURRENT_LOG="${LOG_DIR}/build_deepep.log"
-        log_info "正在编译安装 DeepEP (${DEEPEP_DIR}, arch=${TORCH_CUDA_ARCH_LIST}, NVSHMEM=${NVSHMEM_DIR}) -> ${CURRENT_LOG}"
+        log_info "正在编译安装 DeepEP (${DEEPEP_DIR}, gen=${DEEPEP_GEN}, arch=${TORCH_CUDA_ARCH_LIST}, EP_NCCL_ROOT_DIR=${DEEPEP_NCCL_ROOT:-N/A}, NVSHMEM=${NVSHMEM_DIR:-N/A}) -> ${CURRENT_LOG}"
         (
             cd "${DEEPEP_DIR}"
             if [[ "${REBUILD_DEEPEP}" -eq 1 ]]; then
-                rm -rf build dist ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so 2>/dev/null || true
+                rm -rf build dist ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so deep_ep/_C*.so 2>/dev/null || true
             fi
             export MAX_JOBS="${DEEPEP_MAX_JOBS}"
-            export NVSHMEM_DIR="${NVSHMEM_DIR}"
             export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}"
             export CUDA_HOME="${CUDA_HOME}"
-            export LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${CUDA_HOME}/lib64:${LD_LIBRARY_PATH:-}"
+            if [[ -n "${NVSHMEM_DIR}" ]]; then
+                export NVSHMEM_DIR="${NVSHMEM_DIR}"
+            fi
+            if [[ -n "${DEEPEP_NCCL_ROOT}" ]]; then
+                export EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}"
+                export NCCL_HOME="${DEEPEP_NCCL_ROOT}"
+                export NCCL_DIR="${DEEPEP_NCCL_ROOT}"
+            fi
+            export LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${LD_LIBRARY_PATH:-}"
             # 非 Hopper/Blackwell (< sm_90) 自动关闭 SM90 TMA 特性；H20 (sm_90) 保持开启
             if [[ "${COMPUTE_CAP_INT:-90}" -lt 90 ]]; then
                 export DISABLE_SM90_FEATURES=1
@@ -1342,6 +1433,7 @@ else
             "${PYTHON_BIN}" -m pip install --no-build-isolation --no-deps -v -e .
         ) > "${CURRENT_LOG}" 2>&1
         printf '%s\n' "${DEEPEP_FP}" > "${DEEPEP_STAMP}"
+        CURRENT_LOG=""
     fi
 
     # 校验 PyTorch 丝毫未被篡改
@@ -1351,8 +1443,7 @@ else
         exit 1
     fi
 
-    # 验证 deep_ep 可导入且 C++ 扩展动态依赖干净
-    CURRENT_LOG=""
+    # 验证 deep_ep 可导入（兼容 V1 Buffer 与 V2 EPBuffer/BucketBuffer）且 C++ 扩展动态依赖干净
     TORCH_EXTRA_LIBS="$("${PYTHON_BIN}" -c "
 import pathlib, torch
 libs = [str(pathlib.Path(torch.__file__).parent / 'lib')]
@@ -1364,13 +1455,26 @@ if nv.is_dir():
             libs.append(str(d))
 print(':'.join(libs))
 " 2>/dev/null || true)"
-    DEEPEP_SO_PATH="$(LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${CUDA_HOME}/lib64:${TORCH_EXTRA_LIBS}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import torch, deep_ep, deep_ep_cpp; from deep_ep import Buffer; print(deep_ep_cpp.__file__)" 2>/dev/null || \
-        LD_LIBRARY_PATH="${NVSHMEM_LIB_DIR}:${CUDA_HOME}/lib64:${TORCH_EXTRA_LIBS}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "import torch, deep_ep; from deep_ep import Buffer; print(deep_ep.__file__)")"
+    DEEPEP_SO_PATH="$(LD_PRELOAD="${DEEPEP_PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}" EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}" LD_LIBRARY_PATH="${DEEPEP_LD_EXTRA}:${TORCH_EXTRA_LIBS}:${LD_LIBRARY_PATH:-}" "${PYTHON_BIN}" -c "
+import torch, deep_ep
+exported = [n for n in ('EPBuffer', 'BucketBuffer', 'Buffer') if hasattr(deep_ep, n)]
+assert exported, f'No DeepEP buffer class found in {deep_ep.__file__}'
+ext_path = deep_ep.__file__
+for mod_name in ('deep_ep._C', 'deep_ep_cpp'):
+    try:
+        m = __import__(mod_name, fromlist=['*'])
+        if getattr(m, '__file__', None):
+            ext_path = m.__file__
+            break
+    except Exception:
+        pass
+print(ext_path)
+")"
     if [[ "${DEEPEP_SO_PATH}" == *.so ]]; then
-        check_ldd_clean "${DEEPEP_SO_PATH}" "${NVSHMEM_LIB_DIR}:${CUDA_HOME}/lib64:${TORCH_EXTRA_LIBS}"
+        check_ldd_clean "${DEEPEP_SO_PATH}" "${DEEPEP_LD_EXTRA}:${TORCH_EXTRA_LIBS}"
     fi
-    STATUS_MAP[deepep]="PASS"
-    log_ok "DeepEP 验收通过: ${DEEPEP_SO_PATH}（PyTorch=${CUR_TORCH_VER} 完整未改动）"
+    STATUS_MAP[deepep]="PASS (${DEEPEP_GEN})"
+    log_ok "DeepEP 验收通过 (${DEEPEP_GEN}): ${DEEPEP_SO_PATH}（PyTorch=${CUR_TORCH_VER} 完整未改动）"
 fi
 
 # ==============================================================================
@@ -1426,6 +1530,8 @@ export UPSTREAM_NCCL_DIR="${UPSTREAM_NCCL_DIR}"
 export UPSTREAM_NCCL_LIB="${UPSTREAM_NCCL_LIB}"
 export EXT_NCCL_DIR="${EXT_NCCL_DIR}"
 export DEEPEP_DIR="${DEEPEP_DIR}"
+export DEEPEP_GEN="${DEEPEP_GEN}"
+$( if [[ -n "${DEEPEP_NCCL_ROOT}" ]]; then echo "export EP_NCCL_ROOT_DIR=\"${DEEPEP_NCCL_ROOT}\""; fi )
 export NVSHMEM_DIR="${NVSHMEM_DIR}"
 export NVSHMEM_LIB_DIR="${NVSHMEM_LIB_DIR}"
 export BUNDLE_DIR="${BUNDLE_DIR}"
@@ -1479,7 +1585,8 @@ vcomm_status() {
     echo "VCOMM_POOL_LIB   = \${VCOMM_POOL_LIB}"
     echo "VCOMM_NCCL_LIB   = \${VCOMM_NCCL_LIB}"
     echo "VCOMM_LD_PRELOAD = \${VCOMM_LD_PRELOAD}"
-    echo "DEEPEP_DIR       = \${DEEPEP_DIR}"
+    echo "DEEPEP_DIR       = \${DEEPEP_DIR} (\${DEEPEP_GEN:-unknown})"
+    echo "EP_NCCL_ROOT_DIR = \${EP_NCCL_ROOT_DIR:-<unset>}"
     echo "NVSHMEM_DIR      = \${NVSHMEM_DIR} (IBGDA=\${NVSHMEM_IB_ENABLE_IBGDA})"
     echo "RDMA             = \${LINK_TYPE} | HCA=\${NCCL_IB_HCA:-auto} | GID=\${NCCL_IB_GID_INDEX} | IF=\${NCCL_SOCKET_IFNAME}"
 }
@@ -1555,6 +1662,8 @@ export UPSTREAM_NCCL_LIB="${UPSTREAM_NCCL_LIB}"
 export EXT_NCCL_DIR="${EXT_NCCL_DIR}"
 export EXT_NCCL_FLAVOR="${EXT_NCCL_FLAVOR}"
 export DEEPEP_DIR="${DEEPEP_DIR}"
+export DEEPEP_GEN="${DEEPEP_GEN}"
+export EP_NCCL_ROOT_DIR="${DEEPEP_NCCL_ROOT}"
 export NVSHMEM_DIR="${NVSHMEM_DIR}"
 export HAS_IBGDA="${HAS_IBGDA}"
 export AMEM_DIR="${AMEM_DIR}"
@@ -1580,7 +1689,8 @@ else
     # shellcheck disable=SC1090
     source "${ENV_VCOMM_FULL}"
 
-    # 9A. Python 全栈 + CUDA Driver VMM/GDRDMA 属性 + DeepEP + VComm 模块校验
+    # 9A. Python 全栈 + CUDA Driver VMM/GDRDMA 属性 + VComm 模块校验
+    # 注：DeepEP V2 在 import 时校验加载的 libnccl.so 与 EP_NCCL_ROOT_DIR 一致，故优先走 9B 的 vcomm_run (LD_PRELOAD) 联合验收
     VERIFY_SKIP_DEEPEP="${SKIP_DEEPEP}" "${PYTHON_BIN}" - <<'PY' 2>&1 | tee "${CURRENT_LOG}"
 import ctypes
 import os
@@ -1631,11 +1741,12 @@ from vcomm.rl_lifecycle import VCommColocatedManager
 symm_lib = _load_symm_ep_lib()
 print(f"[PASS] vcomm Python package + libvcomm_symm_ep.so loaded: {symm_lib._name}")
 
-# 4. DeepEP (if enabled)
-if os.environ.get("VERIFY_SKIP_DEEPEP") != "1" and os.environ.get("DEEPEP_DIR"):
+# 4. DeepEP (if enabled and V1; V2 with NCCL GIN is verified under LD_PRELOAD in 9B so libnccl.so.2.32.7 loads first)
+if os.environ.get("VERIFY_SKIP_DEEPEP") != "1" and os.environ.get("DEEPEP_DIR") and os.environ.get("DEEPEP_GEN") != "v2_nccl_gin":
     import deep_ep
-    from deep_ep import Buffer
-    print(f"[PASS] DeepEP imported cleanly: {deep_ep.__file__}")
+    exported = [n for n in ("EPBuffer", "BucketBuffer", "Buffer") if hasattr(deep_ep, n)]
+    assert exported, f"deep_ep imported from {deep_ep.__file__} without EPBuffer/BucketBuffer/Buffer"
+    print(f"[PASS] DeepEP ({os.environ.get('DEEPEP_GEN', 'unknown')}) imported cleanly: {deep_ep.__file__} (exports={exported})")
 
 # 5. libibverbs / mlx5dv probe
 try:
@@ -1652,11 +1763,12 @@ except Exception as e:
     print(f"[WARN] libibverbs runtime probe skipped: {e}")
 PY
 
-    # 9B. 真实 LD_PRELOAD 拦截验收（验证 libvcomm_pg_hook.so + VComm-NCCL 同时注入无冲突）
+    # 9B. 真实 LD_PRELOAD 拦截验收（验证 libvcomm_pg_hook.so + VComm-NCCL + DeepEP 同时加载无冲突）
     if [[ -f "${VCOMM_NCCL_LIB}" ]]; then
-        log_info "正在验证 LD_PRELOAD 透明拦截链路 (libvcomm_pg_hook.so -> libnccl.so.2.32.7 -> libvcomm_pool.so)..."
-        vcomm_run "${PYTHON_BIN}" - <<'PY' 2>&1 | tee -a "${CURRENT_LOG}"
+        log_info "正在验证 LD_PRELOAD 透明拦截链路 (libvcomm_pg_hook.so -> libnccl.so.2.32.7 -> libvcomm_pool.so + DeepEP)..."
+        VERIFY_SKIP_DEEPEP="${SKIP_DEEPEP}" vcomm_run "${PYTHON_BIN}" - <<'PY' 2>&1 | tee -a "${CURRENT_LOG}"
 import ctypes
+import os
 import torch
 proc = ctypes.CDLL(None)
 assert hasattr(proc, "vcomm_pg_suspend_all"), "LD_PRELOAD did not expose vcomm_pg_suspend_all!"
@@ -1666,7 +1778,13 @@ proc.vcomm_pg_get_comm_count.argtypes = [ctypes.c_int]
 proc.vcomm_pg_get_comm_count.restype = ctypes.c_int
 cnt = proc.vcomm_pg_get_comm_count(-1)
 assert torch.cuda.is_available()
-print(f"[PASS] LD_PRELOAD 透明拦截链路验收通过 (tracked_comms={cnt}, torch_cuda=True)")
+extra = ""
+if os.environ.get("VERIFY_SKIP_DEEPEP") != "1" and os.environ.get("DEEPEP_DIR"):
+    import deep_ep
+    exported = [n for n in ("EPBuffer", "BucketBuffer", "Buffer") if hasattr(deep_ep, n)]
+    assert exported, f"deep_ep loaded without buffer classes: {deep_ep.__file__}"
+    extra = f", deep_ep={os.environ.get('DEEPEP_GEN', 'ok')}({','.join(exported)})"
+print(f"[PASS] LD_PRELOAD 透明拦截链路验收通过 (tracked_comms={cnt}, torch_cuda=True{extra})")
 PY
     fi
 

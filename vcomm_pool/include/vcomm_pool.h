@@ -57,7 +57,7 @@ typedef enum {
 // Explicit orthogonal feature toggles to cleanly isolate Layer-1 Mechanism vs Layer-2 Speedup
 typedef struct vcommPoolConfig {
   int cuda_dev;
-  size_t va_slab_cap_bytes;      // Contiguous VA reservation per pool (default 2 GiB, 0 HBM when unmapped)
+  size_t va_slab_cap_bytes;      // Contiguous SCRATCH VA reservation per pool (default 2 GiB, 0 HBM when unmapped)
   size_t max_superslab_bytes;    // Max coalesced physical SuperSlab size (default 2 GiB)
   CUdeviceptr fixed_va_hint;     // Optional fixed VA hint (e.g., 0x200000000000 for symmetric heaps)
   int fixed_va_exact;            // If 1, require exact fixed_va_hint match
@@ -66,21 +66,27 @@ typedef struct vcommPoolConfig {
   int enable_offload;            // Default 1: VMM unmap + dma-buf unpin + MR rebind
 
   // Layer-2 Suspend/Resume Speedup & Active-Memory Optimizations (independently toggleable for ablation!)
-  int enable_opt_ctrl_compaction; // Opt 1: 2 MiB persistent Control-Plane Compaction Pool (0 B PCIe + saves active HBM)
-  int enable_opt_superslab_vmm;   // Opt 2: Contiguous VA -> O(1) physical SuperSlab coalescing + parallel VMM
+  int enable_opt_ctrl_compaction; // Opt 1: Whole-pool packed STATEFUL chunk slab (any object size, pool-level offload)
+  int enable_opt_superslab_vmm;   // Opt 2: Contiguous VA -> O(1) physical SuperSlab coalescing (SCRATCH + STATEFUL)
   int enable_opt_umbrella_mr;     // Opt 3: Single Umbrella leaf dma-buf MR per SuperSlab + GPU/CPU stream overlap
   int enable_opt_parallel_batch;  // Opt 4: Multi-thread parallel batch execution across pools
+
+  // Whole-STATEFUL-pool sizing & offload policy (Opt 1)
+  size_t stateful_va_cap_bytes;            // Contiguous STATEFUL VA reservation per pool (default 512 MiB, 0 HBM unmapped)
+  size_t stateful_resident_threshold_bytes;// If total mapped STATEFUL slab <= threshold, skip backup & keep resident (0 B PCIe).
+                                           // If > threshold, offload entire STATEFUL slab by live high-water mark and coalesce
+                                           // adjacent chunks into 1 SuperSlab on resume! Default 0 (0 B sleep residual).
 } vcommPoolConfig_t;
 
 // Detailed per-cycle telemetry for isolating Mechanism vs Speedup costs
 typedef struct vcommPoolStats {
   size_t total_aligned_bytes;    // Total suspendable VMM granularity-aligned bytes managed
   size_t total_scratch_bytes;    // Zero-copy scratch bytes
-  size_t total_stateful_bytes;   // VMM-aligned non-compacted stateful bytes
-  size_t total_live_payload;     // Actual requestedSize bytes of non-compacted stateful allocs backed up to host
-  size_t host_arena_bytes;       // Active pinned host backup bytes held during suspend (0 B when Opt 1 compacts control plane)
-  int num_allocs;                // Number of active dynamic VMM sub-allocations
-  int num_superslabs;            // Number of coalesced physical SuperSlabs
+  size_t total_stateful_bytes;   // Total VMM-mapped stateful bytes (packed slab + any standalone stateful allocs)
+  size_t total_live_payload;     // Actual requestedSize bytes of standalone (non-packed) stateful allocs
+  size_t host_arena_bytes;       // Pinned host backup bytes held by this pool (0 B when skipped/resident)
+  int num_allocs;                // Number of active standalone VMM sub-allocations
+  int num_superslabs;            // Number of coalesced physical SuperSlabs (SCRATCH + STATEFUL)
   int num_registered_mrs;        // Number of upper-layer MR handles issued
   int num_backing_leaf_mrs;      // Actual kernel ibv_reg_dmabuf_mr objects pinned on NIC
   int num_indirect_mkeys;        // Number of ConnectX Indirect MKeys (Invariant-RKey)
@@ -99,11 +105,11 @@ typedef struct vcommPoolStats {
   double last_res_gpu_sync_us;
   double last_res_total_us;
 
-  // Opt 1: Control-Plane Compaction Pool telemetry
-  size_t total_ctrl_compacted_bytes;   // 256B-aligned persistent control-plane bytes owned by this pool
-  size_t total_ctrl_compacted_payload; // Exact requestedSize payload bytes compacted for this pool
-  size_t ctrl_pool_slab_bytes;         // Total shared 2 MiB persistent control-plane slab bytes on this GPU
-  int num_ctrl_compacted_allocs;       // Number of compacted small control-plane allocations in this pool
+  // Opt 1: Whole-pool packed STATEFUL slab telemetry
+  size_t total_ctrl_compacted_bytes;   // Resident (non-offloaded) packed STATEFUL bytes in this pool (0 if offloaded)
+  size_t total_ctrl_compacted_payload; // Exact requestedSize live payload bytes inside packed STATEFUL slab
+  size_t ctrl_pool_slab_bytes;         // Total physically mapped bytes in this pool's packed STATEFUL slab
+  int num_ctrl_compacted_allocs;       // Number of live packed STATEFUL allocations in this pool
 } vcommPoolStats_t;
 
 // Opaque pool handle

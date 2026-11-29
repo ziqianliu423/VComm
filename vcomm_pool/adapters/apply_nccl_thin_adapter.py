@@ -2,7 +2,7 @@
 """
 Apply the ultra-thin (~165 LOC) VCommPool adapter onto clean upstream NVIDIA NCCL v2.32.7.
 
-Proves that ALL offloading mechanisms (VMM, 2 MiB Control-Plane Compaction Pool, SuperSlab,
+Proves that ALL offloading mechanisms (VMM, Whole-Pool Packed STATEFUL Slab, SuperSlab,
 Umbrella DMA-BUF MR, Indirect MKey + UMR, Batching) live inside standalone pure-C++ `libvcomm_pool.so`
 with ZERO changes to NCCL proxy.cc / proxy.h / transport.h / net_ib/p2p.cc and ZERO
 custom CUDA kernels!

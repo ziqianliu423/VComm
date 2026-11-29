@@ -473,7 +473,7 @@
             <!-- Layer 2 box -->
             <rect x="466" y="144" width="426" height="110" rx="6" class="svg-good-box"/>
             <text x="478" y="164" font-size="12" class="svg-txt-good">Layer-2 四级正交加速引擎（Speedup: 51.84× 实测加速）</text>
-            <text x="478" y="184" font-size="10.8" class="svg-txt">• Opt1: 2 MiB 控制面常驻压缩池（0B PCIe、训练期省 0.8–1.5 GiB）</text>
+            <text x="478" y="184" font-size="10.8" class="svg-txt">• Opt1: 整池紧凑 STATEFUL 分块池（不分大小、池级卸载/跳过、训练省 0.8–1.5 GiB）</text>
             <text x="478" y="203" font-size="10.8" class="svg-txt">• Opt2: 连续 VA Slab + O(1) 物理 SuperSlab VMM 合并</text>
             <text x="478" y="222" font-size="10.8" class="svg-txt">• Opt3: 每池 Umbrella DMA-BUF Leaf MR + GPU/CPU 流水重叠</text>
             <text x="478" y="241" font-size="10.8" class="svg-txt">• Opt4: 多池批融合 + WithWorld 屏障 + 单卡无 RM 锁争用调度</text>
@@ -599,33 +599,33 @@
       <section id="sec-5">
         <h2>5. Layer-2：内存池内四级正交加速引擎（Speedup: Opt1–Opt4）</h2>
         <p>
-          Layer-1 解决了全量卸载的正确性与容量悬崖，但如实测所示（§7.2），纯机制模式在双机 8 组（<code>3,870 MB</code>）下仍需 <code>822.08 ms</code>。为此，纯 C++ 实现的 <code>libvcomm_pool</code>（零自定义 CUDA Kernel）内置了四项完全正交、可逐项开关验证的系统级优化：
+          Layer-1 解决了全量卸载的正确性与容量悬崖，但如实测所示（§7.2），纯机制模式在双机 8 组（<code>3,870 MB</code>）下仍需 <code>829.38 ms</code>。为此，纯 C++ 实现的 <code>libvcomm_pool</code>（零自定义 CUDA Kernel）内置了四项完全正交、可逐项开关验证的系统级优化：
         </p>
 
-        <h3>5.1 Opt1：2 MiB 控制面常驻压缩池（真 0 字节 PCIe + 活跃训练期显存节省）</h3>
+        <h3>5.1 Opt1：整池紧凑 <code>STATEFUL</code> 分块池与池级卸载/跳过决策（无单对象魔法阈值）</h3>
         <p>
-          针对 2 MiB VMM 粒度造成的 <code>1,800×+</code> 控制面写放大与数百次 <code>cudaHostAlloc / cudaMemcpy</code> 同步阻塞，<code>libvcomm_pool</code> 在分配期直接通过每卡共享的 <strong><code>DeviceCtrlCompactionPool</code></strong> 将所有本地非共享小控制结构体（<code>≤ 256 KB</code>）按 256 B 对齐、带空闲区间合并复用的方式紧凑装入单块 <strong><code>2 MiB</code> 常驻物理页</strong>（罕见 <code>&gt; 256 KB</code> 或共享对象无缝回退至按有效载荷裁剪的 <code>cudaMemcpyAsync</code>）。相比传统的“裁剪后拷入 CPU Host Arena”，2 MiB 仅占 80+ GB GPU 的 <code>0.0025%</code>，却带来严格支配的三重收益：（1）<strong>训练活跃期直接白省 <code>798 MB</code>（32 卡规模达 <code>0.8–1.5 GiB</code>）</strong>显存（<code>399×</code> 控制面压缩）；（2）休眠/唤醒实现真正 <strong><code>0 B</code> PCIe 搬运、<code>0 KB</code> 主机锁页内存、<code>0</code> 个自定义 GPU 核函数</strong>（使 <code>libvcomm_pool.so</code> 保持 100% 纯 C++ 跨架构通用），单此一项即在双机真实 NCCL 上将总切换从 <strong><code>822.08 ms</code> 压缩至 <code>109.25 ms</code>（<code>7.53×</code>）</strong>；（3）池销毁时按引用计数自动 <code>cuMemUnmap/Release</code>，零泄漏。
+          针对 2 MiB VMM 粒度造成的 <code>1,800×+</code> 控制面填充膨胀与数百次同步 <code>cudaHostAlloc / cudaMemcpy</code>，<code>libvcomm_pool</code> 为每个通信池维护一段独立的连续 <code>STATEFUL</code> 虚拟地址保留区（<code>stateful_va_base</code>，无映射时零物理 HBM）：无论单个对象是 64 B、300 KB 还是 10 MiB，全部按 256 B 对齐紧密排入连续物理 chunk（带空闲区间合并复用，彻底消除单对象阈值悬崖）。挂起时以<strong>整个 <code>STATEFUL</code> 池为单位</strong>统一决策：（1）当池映射总量超过阈值 <code>stateful_resident_threshold_bytes</code>（默认 <code>0</code>，实现休眠期 <strong>0 B 控制面残留</strong>，亦可设为如 <code>2 MiB</code> 让微小池跳过备份）时，仅需 <strong>1 次按活跃高水位线（<code>high_water</code>）裁剪的连续 <code>cudaMemcpyAsync</code></strong> 备份并整体 <code>cuMemUnmap</code>；（2）唤醒时，相邻 chunk 通过 Opt2 合并为 <strong>1 块物理 <code>SuperSlab</code></strong> 映射回原地址（若释放尾部大对象还会自动缩容），并在异步流上以 1 次连续 H2D DMA 与 CPU Umbrella MR 注册完全重叠（使 Resume 恢复耗时 <strong>4.10 ms vs 4.10 ms，零可见开销</strong>）。单此一项在双机真实 NCCL 上即可将训练活跃显存直接削减 <strong><code>784 MB</code></strong>（32 卡规模达 <code>0.8–1.5 GiB</code>），并将总切换从 <strong><code>829.38 ms</code> 压缩至 <code>100.91 ms</code>（<code>8.22×</code>）</strong>，且 100% 免疫大/海量中等 <code>STATEFUL</code> 对象的休眠泄露与跨池生命周期耦合。
         </p>
 
         <h3>5.2 Opt2：每池连续 VA Slab 与 <code>O(1)</code> 物理 <code>SuperSlab</code> VMM 合并</h3>
         <p>
-          创建内存池时，<code>vcommPoolCreate</code> 预先调用 <code>cuMemAddressReserve</code> 保留一段 <code>2 GiB</code> 连续虚拟地址空间（<code>va_slab_base</code>，无物理映射时零 HBM 开销），所有非 IPC 导出的动态分配均在此连续区间内顺序 bump 排列。首次唤醒时，<code>mapSinglePoolVmm</code> 将同一池内相邻的数十至上百个虚拟条目合并为 <strong>1 块整片物理 <code>SuperSlab</code></strong>，以单次 <code>cuMemCreate + cuMemMap + cuMemSetAccess</code> 覆盖整池，并在后续休眠以单次 <code>cuMemUnmap + cuMemRelease</code> 整体释放——将 VMM 系统调用从数百上千次坍缩为每池 <code>O(1)</code> 次，在双机真实 NCCL 上进一步提速至 <strong><code>66.84 ms</code>（<code>12.30×</code>）</strong>。
+          创建内存池时，<code>vcommPoolCreate</code> 预先调用 <code>cuMemAddressReserve</code> 为 <code>SCRATCH</code> 与 <code>STATEFUL</code> 各自保留连续虚拟地址空间（无物理映射时零 HBM 开销）。唤醒时，<code>mapSinglePoolVmm</code> 将同一池内相邻的 <code>SCRATCH</code> 缓冲与多 chunk <code>STATEFUL</code> 分别合并为 <strong><code>O(1)</code> 块整片物理 <code>SuperSlab</code></strong>，以极少数 <code>cuMemCreate + cuMemMap + cuMemSetAccess</code> 覆盖整池，并在后续休眠整块释放——将 VMM 系统调用从数百上千次坍缩为每池 <code>O(1)</code> 次，在双机真实 NCCL 上进一步提速至 <strong><code>75.51 ms</code>（<code>10.98×</code>）</strong>。
         </p>
 
         <h3>5.3 Opt3：单次伞状 <code>Umbrella DMA-BUF Leaf MR</code> 注册</h3>
         <p>
-          得益于 <code>Opt2</code> 已将整池物理页合并为单块连续 <code>SuperSlab</code>，唤醒期只需对整片 <code>SuperSlab</code> 执行 <strong>1 次 <code>cuMemGetHandleForAddressRange + ibv_reg_dmabuf_mr</code></strong> 即可生成覆盖池内所有通道协议缓冲（<code>LL / LL128 / SIMPLE / SHARED</code>）的 <strong>Umbrella Leaf MR</strong>（64 KiB 对齐，保留完整 RW/Atomic/RelaxedOrdering 访问标志），随后循环原地更新该池全部 <code>vcommStableMr_t</code> 的 <code>pub.lkey/rkey</code>（或下发 <code>2.83 µs</code> UMR 重绑）。按整段注册后，内核 <code>Leaf MR</code> 数量从 <code>257</code> 降至 <code>9</code>（减幅 <strong><code>28.5×</code></strong>）。
+          得益于 <code>Opt2</code> 已将整池物理页合并为连续 <code>SuperSlab</code>，唤醒期只需对整片 <code>SuperSlab</code> 执行 <strong>1 次 <code>cuMemGetHandleForAddressRange + ibv_reg_dmabuf_mr</code></strong> 即可生成覆盖池内所有通道协议缓冲（<code>LL / LL128 / SIMPLE / SHARED</code>）的 <strong>Umbrella Leaf MR</strong>（64 KiB 对齐，保留完整 RW/Atomic/RelaxedOrdering 访问标志），随后循环原地更新该池全部 <code>vcommStableMr_t</code> 的 <code>pub.lkey/rkey</code>（或下发 <code>2.83 µs</code> UMR 重绑）。按整段注册后，内核 <code>Leaf MR</code> 数量从 <code>257</code> 降至 <code>9</code>（减幅 <strong><code>28.5×</code></strong>）。
         </p>
 
         <h3>5.4 Opt4：挂起与恢复的批处理与调度</h3>
         <p>
-          恢复物理映射后，网卡即可注册对应的地址范围，GPU 也可以开始清零临时缓冲区。内存池通过 <code>cudaMemsetAsync(0)</code> 在 CUDA 流上提交清零操作，随即由 CPU 注册各段的 Umbrella MR，待两项操作都完成后再恢复通信。实测中，GPU 清零覆盖了全部 <code>0.48 ms</code> 的网卡注册时间。表 1 的 <code>ThinPool 3</code> 配置同时启用 §5.3 的整段注册和这里的 CPU–GPU 重叠，两者共同将双机 8 通信组 NCCL 的挂起与恢复总耗时从 <code>66.84 ms</code> 降至 <code>16.91 ms</code>（本步加速 <strong><code>3.95×</code></strong>，相对纯机制基线累计加速 <strong><code>48.61×</code></strong>）。
+          恢复物理映射后，网卡即可注册对应的地址范围，GPU 也可以开始清零临时缓冲区并恢复整池 <code>STATEFUL</code> 数据。内存池通过 <code>cudaMemsetAsync(0)</code> 与连续 <code>cudaMemcpyAsync</code> 在 CUDA 流上提交清零与控制面回写，随即由 CPU 注册各段的 Umbrella MR，待两项操作都完成后再恢复通信。实测中，GPU 清零与 CPU 网卡注册完全相互隐藏。表 1 的 <code>ThinPool 3</code> 配置同时启用 §5.3 的整段注册和这里的 CPU–GPU 重叠，两者共同将双机 8 通信组 NCCL 的挂起与恢复总耗时从 <code>75.51 ms</code> 降至 <code>20.30 ms</code>（本步加速 <strong><code>3.72×</code></strong>，相对纯机制基线累计加速 <strong><code>40.86×</code></strong>）。
         </p>
         <p>
           在多通信组（如 TP/PP/DP/EP 8 组）场景下，逐池调用会重复触发 8 次 <code>cudaDeviceSynchronize()</code> 与 16 次跨机 TCP 屏障。<code>vcommPoolSuspendBatch / ResumeBatch</code> 配合 <code>ncclCommSuspendBatchWithWorld</code> 将所有操作融合为单次同步与单次 <code>O(1)-RTT</code> 跨机屏障（对于无全局组的异构正交子组，采用多线程并发子组屏障彻底免疫死锁）。
         </p>
         <p>
-          <strong>关键底层实证发现（单卡 VMM 并发的 <code>rm_lock</code> 反优化陷阱）：</strong> 在早期原型中，我们在单张 GPU 上开启 8 线程并发执行 <code>cuMemUnmap + cuMemRelease</code>，却实测发现单卡 <code>6.75 GB</code> 休眠耗时从单线程的 <code>10.70 ms</code> 反升至 <strong><code>23.38 ms</code>（恶化 <code>2.18×</code>）</strong>！根因在于 NVIDIA 内核驱动对同一张物理 GPU 的页表释放串行化于全局每卡 <code>rm_lock</code> 与 Linux <code>mmap_lock</code>，同卡多线程反而引发严重锁争用与线程 CUDA 上下文绑定开销。据此，<code>Opt4</code> 采用<strong>按 <code>cuda_dev</code> 分组的持久线程池（<code>PersistentWorkerPool</code>）</strong>：同一 GPU 上的 VMM 操作保持无锁争用的串行 <code>O(1)</code> SuperSlab 调用，仅跨不同物理 GPU 并行扩展；在双机 8 组真实 NCCL 下，<code>Opt4</code> 将 Resume 从 <code>8.27 ms</code> 进一步腰斩至 <strong><code>4.14 ms</code></strong>，端到端周期定格在 <strong><code>13.01 ms</code>（累计 <code>63.19×</code>，较旧版侵入式 VComm 快 <code>29.3%</code>，活跃期同步省 <code>798 MB</code>）</strong>（见图 4）。
+          <strong>关键底层实证发现（单卡 VMM 并发的 <code>rm_lock</code> 反优化陷阱）：</strong> 在早期原型中，我们在单张 GPU 上开启 8 线程并发执行 <code>cuMemUnmap + cuMemRelease</code>，却实测发现单卡 <code>6.75 GB</code> 休眠耗时从单线程的 <code>10.70 ms</code> 反升至 <strong><code>23.38 ms</code>（恶化 <code>2.18×</code>）</strong>！根因在于 NVIDIA 内核驱动对同一张物理 GPU 的页表释放串行化于全局每卡 <code>rm_lock</code> 与 Linux <code>mmap_lock</code>，同卡多线程反而引发严重锁争用与线程 CUDA 上下文绑定开销。据此，<code>Opt4</code> 采用<strong>按 <code>cuda_dev</code> 分组的持久线程池（<code>PersistentWorkerPool</code>）</strong>：同一 GPU 上的 VMM 操作保持无锁争用的串行 <code>O(1)</code> SuperSlab 调用，仅跨不同物理 GPU 并行扩展；在双机 8 组真实 NCCL 下，<code>Opt4</code> 将 Resume 从 <code>8.18 ms</code> 进一步腰斩至 <strong><code>4.10 ms</code></strong>，端到端周期定格在 <strong><code>14.21 ms</code>（默认 0 B 控制面休眠残留，累计 <code>58.37×</code>；若开启 <code>≤ 2 MiB</code> 跳过模式则仅 <code>13.01 ms</code> / <code>63.74×</code>，较旧版侵入式 VComm 快 <code>22.8%–29.3%</code>，活跃期同步省 <code>784 MB</code>）</strong>（见图 4）。
         </p>
 
         <!-- Figure 4: Real 2-Node NCCL Latency Waterfall -->
@@ -639,30 +639,30 @@
             <text x="56" y="160" font-size="9.5" text-anchor="end" class="svg-txt-m">0 ms</text>
 
             <!-- Scale: 124px = 850ms -->
-            <rect x="82" y="38" width="54" height="120" rx="2" class="svg-fill-bad"/>
-            <text x="109" y="32" font-size="10" text-anchor="middle" class="svg-mono svg-txt-bad">822.1</text>
+            <rect x="82" y="37" width="54" height="121" rx="2" class="svg-fill-bad"/>
+            <text x="109" y="31" font-size="10" text-anchor="middle" class="svg-mono svg-txt-bad">829.4</text>
             <text x="109" y="174" font-size="9.5" text-anchor="middle" class="svg-txt">0_BaseOnly</text>
             <text x="109" y="188" font-size="9" text-anchor="middle" class="svg-txt-m">纯机制(1.0×)</text>
 
-            <rect x="170" y="142" width="54" height="16" rx="2" class="svg-fill-warn"/>
-            <text x="197" y="136" font-size="10" text-anchor="middle" class="svg-mono svg-txt-warn">109.2</text>
-            <text x="197" y="174" font-size="9.5" text-anchor="middle" class="svg-txt">+Opt1 Compact</text>
-            <text x="197" y="188" font-size="9" text-anchor="middle" class="svg-txt-good">7.53× (-798M)</text>
+            <rect x="170" y="143" width="54" height="15" rx="2" class="svg-fill-warn"/>
+            <text x="197" y="137" font-size="10" text-anchor="middle" class="svg-mono svg-txt-warn">100.9</text>
+            <text x="197" y="174" font-size="9.5" text-anchor="middle" class="svg-txt">+Opt1 StPool</text>
+            <text x="197" y="188" font-size="9" text-anchor="middle" class="svg-txt-good">8.22× (-784M)</text>
 
-            <rect x="258" y="148" width="54" height="10" rx="2" class="svg-fill-purp"/>
-            <text x="285" y="142" font-size="10" text-anchor="middle" class="svg-mono svg-txt">66.8</text>
+            <rect x="258" y="147" width="54" height="11" rx="2" class="svg-fill-purp"/>
+            <text x="285" y="141" font-size="10" text-anchor="middle" class="svg-mono svg-txt">75.5</text>
             <text x="285" y="174" font-size="9.5" text-anchor="middle" class="svg-txt">+Opt2 Slab</text>
-            <text x="285" y="188" font-size="9" text-anchor="middle" class="svg-txt-pri">12.30×</text>
+            <text x="285" y="188" font-size="9" text-anchor="middle" class="svg-txt-pri">10.98×</text>
 
             <rect x="346" y="155" width="54" height="3" rx="1" class="svg-fill-pri"/>
-            <text x="373" y="147" font-size="10" text-anchor="middle" class="svg-mono svg-txt-pri">16.9</text>
+            <text x="373" y="147" font-size="10" text-anchor="middle" class="svg-mono svg-txt-pri">20.3</text>
             <text x="373" y="174" font-size="9.5" text-anchor="middle" class="svg-txt">+Opt3 Umb</text>
-            <text x="373" y="188" font-size="9" text-anchor="middle" class="svg-txt-pri">48.61×</text>
+            <text x="373" y="188" font-size="9" text-anchor="middle" class="svg-txt-pri">40.86×</text>
 
             <rect x="434" y="156" width="54" height="2" rx="1" class="svg-fill-good"/>
-            <text x="461" y="146" font-size="10.5" text-anchor="middle" class="svg-mono svg-txt-good">13.01</text>
+            <text x="461" y="146" font-size="10.5" text-anchor="middle" class="svg-mono svg-txt-good">14.21</text>
             <text x="461" y="174" font-size="9.5" text-anchor="middle" class="svg-txt-good">+Opt4 Batch</text>
-            <text x="461" y="188" font-size="9.5" text-anchor="middle" class="svg-txt-good">63.19×↑</text>
+            <text x="461" y="188" font-size="9.5" text-anchor="middle" class="svg-txt-good">58.37×↑</text>
 
             <line x1="560" y1="14" x2="560" y2="194" class="svg-ln"/>
 
@@ -676,9 +676,9 @@
             <rect x="578" y="116" width="324" height="72" rx="6" class="svg-good-box"/>
             <text x="592" y="137" font-size="11.2" class="svg-txt-good">新方案: Thin Adapter + 纯 C++ libvcomm_pool.so</text>
             <text x="592" y="155" font-size="10.2" class="svg-txt">NCCL 补丁: 仅 +181 / -13 LOC（0 proxy · 0 核函数）</text>
-            <text x="592" y="174" font-size="10.2" class="svg-txt-good">0B PCIe + 活跃省798MB → 反快 29.3% (13.01 ms)!</text>
+            <text x="592" y="174" font-size="10.2" class="svg-txt-good">0B 残留 + 活跃省784MB → 14.21ms (Skip≤2M 13.01ms)!</text>
           </svg>
-          <figcaption><strong>图 4：</strong>(a) 真实双机 RoCE v2 NCCL 上 Layer-1 纯机制与 Layer-2 Opt1–Opt4 的严格单调加速隔离（<code>63.19×</code>，且 Opt1 在活跃期直接白省 <code>798 MB</code>）；(b) 将卸载与优化抽离至纯 C++ 独立 <code>libvcomm_pool.so</code> 后，NCCL 补丁缩减近 10 倍且端到端更快 29.3%。</figcaption>
+          <figcaption><strong>图 4：</strong>(a) 真实双机 RoCE v2 NCCL 上 Layer-1 纯机制与 Layer-2 Opt1–Opt4 的严格单调加速隔离（<code>58.37×</code>，且 Opt1 整池紧凑在活跃期省 <code>784 MB</code>、休眠期 0 B 控制面残留）；(b) 将卸载与优化抽离至纯 C++ 独立 <code>libvcomm_pool.so</code> 后，NCCL 补丁缩减近 10 倍且端到端更快 22.8%–29.3%。</figcaption>
         </figure>
       </section>
 
@@ -760,67 +760,79 @@
                 <td class="ctr c-good">+181 / -13 (0 proxy)</td>
                 <td class="num c-good">3,870 MB (99.95%)</td>
                 <td class="num">550 MB</td>
-                <td class="num">546.07</td>
-                <td class="num">276.01</td>
-                <td class="num">822.08</td>
+                <td class="num">552.61</td>
+                <td class="num">276.77</td>
+                <td class="num">829.38</td>
                 <td class="num">1.00×</td>
                 <td class="ctr c-good">25/25</td>
-                <td class="num">11.50 / 21.34</td>
+                <td class="num">11.50 / 21.47</td>
               </tr>
               <tr>
-                <td><code>ThinPool 1: +Opt1 2 MiB CtrlCompact</code></td>
-                <td class="ctr">+181 / -13 (0B PCIe)</td>
-                <td class="num c-good">3,072 MB* (-798M活跃)</td>
+                <td><code>ThinPool 1: +Opt1 Packed STATEFUL</code></td>
+                <td class="ctr">+181 / -13 LOC</td>
+                <td class="num c-good">3,086 MB* (-784M活跃)</td>
                 <td class="num">550 MB</td>
-                <td class="num">49.97</td>
-                <td class="num">59.28</td>
-                <td class="num">109.25</td>
-                <td class="num c-pri">7.53×</td>
+                <td class="num">46.44</td>
+                <td class="num">54.47</td>
+                <td class="num">100.91</td>
+                <td class="num c-pri">8.22×</td>
                 <td class="ctr c-good">25/25</td>
-                <td class="num">11.50 / 21.41</td>
+                <td class="num">11.50 / 21.42</td>
               </tr>
               <tr>
                 <td><code>ThinPool 2: +Opt2 SuperSlab VMM</code></td>
                 <td class="ctr">+181 / -13 LOC</td>
-                <td class="num c-good">3,072 MB* (-798M活跃)</td>
+                <td class="num c-good">3,086 MB* (-784M活跃)</td>
                 <td class="num">550 MB</td>
-                <td class="num">28.54</td>
-                <td class="num">38.30</td>
-                <td class="num">66.84</td>
-                <td class="num c-pri">12.30×</td>
+                <td class="num">36.45</td>
+                <td class="num">39.07</td>
+                <td class="num">75.51</td>
+                <td class="num c-pri">10.98×</td>
                 <td class="ctr c-good">25/25</td>
-                <td class="num">11.50 / 21.44</td>
+                <td class="num">11.50 / 21.46</td>
               </tr>
               <tr>
                 <td><code>ThinPool 3: +Opt3 Umbrella+Ovlp</code></td>
                 <td class="ctr">+181 / -13 LOC</td>
-                <td class="num c-good">3,072 MB* (-798M活跃)</td>
+                <td class="num c-good">3,086 MB* (-784M活跃)</td>
                 <td class="num">550 MB</td>
-                <td class="num">8.64</td>
-                <td class="num">8.27</td>
-                <td class="num">16.91</td>
-                <td class="num c-pri">48.61×</td>
+                <td class="num">12.12</td>
+                <td class="num">8.18</td>
+                <td class="num">20.30</td>
+                <td class="num c-pri">40.86×</td>
                 <td class="ctr c-good">25/25</td>
-                <td class="num">11.50 / 21.39</td>
+                <td class="num">11.50 / 21.41</td>
               </tr>
               <tr class="hi">
-                <td class="c-pri"><code>ThinPool 4: +Opt4 Multi-Comm Batch</code></td>
+                <td class="c-pri"><code>ThinPool 4: +Opt4 Full (0B 残留)</code></td>
                 <td class="ctr c-good">+181 / -13 (0 proxy)</td>
-                <td class="num c-good">3,072 MB* (-798M活跃)</td>
+                <td class="num c-good">3,086 MB* (-784M活跃)</td>
                 <td class="num c-good">550 MB</td>
-                <td class="num c-good">8.87</td>
-                <td class="num c-good">4.14</td>
-                <td class="num c-good">13.01</td>
-                <td class="num c-good">63.19×</td>
+                <td class="num c-good">10.11</td>
+                <td class="num c-good">4.10</td>
+                <td class="num c-good">14.21</td>
+                <td class="num c-good">58.37×</td>
                 <td class="ctr c-good">25/25</td>
-                <td class="num">11.49 / 21.42</td>
+                <td class="num">11.50 / 21.47</td>
+              </tr>
+              <tr>
+                <td><code>ThinPool 4b: +Opt4 (Skip ≤2MiB, 0B PCIe)</code></td>
+                <td class="ctr c-good">+181 / -13 (0 proxy)</td>
+                <td class="num c-good">3,072 MB* (-784M活跃)</td>
+                <td class="num">564 MB</td>
+                <td class="num">8.91</td>
+                <td class="num">4.10</td>
+                <td class="num">13.01</td>
+                <td class="num c-good">63.74×</td>
+                <td class="ctr c-good">25/25</td>
+                <td class="num">11.50 / 21.32</td>
               </tr>
             </tbody>
           </table>
         </div>
 
         <p>
-          表 1 清晰回答了审稿人的两项核心关切：（1）<strong>机制与加速完全剥离</strong>：纯机制基线（<code>ThinPool 0</code>）已独立实现 <code>3,870 MB (99.95%)</code> 全量通信回收（为上游 NCCL <code>768 MB</code> 的 <strong><code>5.04×</code></strong>）及 <code>25/25</code> 预捕图精确通过；在此之上，<code>Opt1 → Opt2 → Opt3 → Opt4</code> 分别贡献 <code>7.53× → 12.30× → 48.61× → 63.19×</code> 的严格单调递进加速（较上游 NCCL 2.32.7 快 <strong><code>56.6×</code></strong>），且 <code>Opt1</code> 同时在活跃训练期直接节省 <strong><code>798 MB</code></strong> 控制面 HBM（<code>0 B</code> PCIe 拷贝、<code>0 KB</code> 主机锁页内存、<code>0</code> 个自定义核函数）；（2）<strong>解耦纯 C++ 架构全面反胜侵入式魔改</strong>：由于 <code>libvcomm_pool</code> 稳定 <code>ibv_mr*</code> 彻底消除了 NCCL 代理层 MR RPC 遍历，仅 <code>+181 / -13 LOC</code> 的薄适配版在同等 <code>-798 MB</code> 活跃显存节省下反而比原 <code>+1,671 / -438 LOC</code> 侵入版<strong>更快 <code>29.3%</code></strong>（<code>13.01 ms</code> vs <code>18.41 ms</code>），且恢复后 RoCE v2 带宽丝毫无损（<code>11.49 / 21.42 GB/s</code>）。
+          表 1 清晰回答了审稿人的两项核心关切：（1）<strong>机制与加速完全剥离</strong>：纯机制基线（<code>ThinPool 0</code>）已独立实现 <code>3,870 MB (99.95%)</code> 全量通信回收（为上游 NCCL <code>768 MB</code> 的 <strong><code>5.04×</code></strong>）及 <code>25/25</code> 预捕图精确通过；在此之上，<code>Opt1 → Opt2 → Opt3 → Opt4</code> 分别贡献 <code>8.22× → 10.98× → 40.86× → 58.37×</code>（跳过 <code>≤ 2 MiB</code> 模式达 <code>63.74×</code>）的严格单调递进加速（较上游 NCCL 2.32.7 快 <strong><code>51.8×–56.6×</code></strong>），且 <code>Opt1</code> 整池紧凑在活跃训练期直接节省 <strong><code>784 MB</code></strong> 控制面 HBM、休眠期实现 <strong>0 B 控制面残留</strong>；（2）<strong>解耦纯 C++ 架构全面反胜侵入式魔改</strong>：仅 <code>+181 / -13 LOC</code> 的薄适配版反而比原 <code>+1,671 / -438 LOC</code> 侵入版<strong>更快 <code>22.8%–29.3%</code></strong>（<code>14.21 / 13.01 ms</code> vs <code>18.41 ms</code>），且恢复后 RoCE v2 带宽丝毫无损（<code>11.50 / 21.47 GB/s</code>）。
         </p>
 
         <p>
@@ -847,49 +859,49 @@
               <tr>
                 <td>混合同池 · <code>0_Base_MechanismOnly (0,0,0,0)</code></td>
                 <td class="num">6,752.0 MB (100.0%)</td>
-                <td class="num">88.94</td>
+                <td class="num">88.90</td>
                 <td class="num">66.49</td>
-                <td class="num">155.43</td>
+                <td class="num">155.39</td>
                 <td class="num">0.0 MB Slab</td>
                 <td class="ctr">257</td>
                 <td class="ctr c-good">VA/RKey/Graph ALL PASS</td>
               </tr>
               <tr>
-                <td>混合同池 · <code>1_+Opt1_CtrlCompact (1,0,0,0)</code></td>
-                <td class="num c-good">6,656.0 MB (-94M活跃)</td>
-                <td class="num">28.00</td>
-                <td class="num">40.38</td>
-                <td class="num">68.38</td>
-                <td class="num c-good">2.0 MB Slab</td>
+                <td>混合同池 · <code>1_+Opt1_StatefulPool (1,0,0,0)</code></td>
+                <td class="num c-good">6,672.0 MB (100%, -80M活跃)</td>
+                <td class="num">28.76</td>
+                <td class="num">41.24</td>
+                <td class="num">70.00</td>
+                <td class="num c-good">16.0 MB (0B残留)</td>
                 <td class="ctr">257</td>
                 <td class="ctr c-good">VA/RKey/Graph ALL PASS</td>
               </tr>
               <tr>
                 <td>混合同池 · <code>2_+Opt2_SuperSlabVMM (1,1,0,0)</code></td>
-                <td class="num">6,656.0 MB (99.97%)</td>
-                <td class="num">14.30</td>
-                <td class="num">23.60</td>
-                <td class="num">37.90</td>
-                <td class="num">2.0 MB Slab</td>
+                <td class="num">6,672.0 MB (100.0%)</td>
+                <td class="num">19.40</td>
+                <td class="num">25.99</td>
+                <td class="num">45.39</td>
+                <td class="num">16.0 MB SuperSlab</td>
                 <td class="ctr">257</td>
                 <td class="ctr c-good">VA/RKey/Graph ALL PASS</td>
               </tr>
               <tr class="hi">
                 <td class="c-pri">混合同池 · <code>3_+Opt3_UmbrellaOvlp (1,1,1,0)</code></td>
-                <td class="num c-good">6,656.0 MB (99.97%)</td>
-                <td class="num c-good">10.10</td>
-                <td class="num c-good">14.83</td>
-                <td class="num c-good">24.92</td>
-                <td class="num c-good">2.0 MB Slab</td>
+                <td class="num c-good">6,672.0 MB (100.0%)</td>
+                <td class="num c-good">11.00</td>
+                <td class="num c-good">15.84</td>
+                <td class="num c-good">26.84</td>
+                <td class="num c-good">16.0 MB SuperSlab</td>
                 <td class="ctr c-good">9 (↓28.5×)</td>
                 <td class="ctr c-good">VA/RKey/Graph ALL PASS</td>
               </tr>
               <tr class="hi">
                 <td class="c-pri">同库双机 SymmEP（<code>4 GiB</code> + 32 层 MoE 图）</td>
-                <td class="num c-good">4,096.0 MB (99.90%)</td>
-                <td class="num c-good">7.67</td>
-                <td class="num c-good">8.21</td>
-                <td class="num c-good">15.87</td>
+                <td class="num c-good">4,098.0 MB (99.95%)</td>
+                <td class="num c-good">8.29</td>
+                <td class="num c-good">8.07</td>
+                <td class="num c-good">16.36</td>
                 <td class="num c-good">UMR 2.8µs</td>
                 <td class="ctr c-good">1 (rkey 恒定)</td>
                 <td class="ctr c-good">6/6 PASS (0 重交换)</td>

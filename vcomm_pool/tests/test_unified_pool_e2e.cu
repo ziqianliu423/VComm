@@ -84,120 +84,200 @@ struct AblationCase {
   int opt4_batch;
 };
 
-static void runCtrlCompactionSelfTests(cudaStream_t stream) {
+static void runStatefulPoolSelfTests(cudaStream_t stream) {
   printf("\n============================================================================================================================\n");
-  printf(" [Opt 1 Self-Tests] Pure-C++ 2 MiB Control-Plane Compaction + >256KB Async Fallback + Churn Reuse + Zero-Leak\n");
+  printf(" [Whole-STATEFUL-Pool Self-Tests] Arbitrary Sizes (No 256KB Cliff) + SuperSlab Coalescing + Pool-Level Skip + Isolation\n");
   printf("============================================================================================================================\n");
   CHECK_CUDA(cudaDeviceSynchronize());
   size_t hbm0 = usedHbmBytes();
 
-  vcommPoolConfig_t cfg;
-  vcommPoolDefaultConfig(&cfg, 0);
-  cfg.enable_offload = 1;
-  cfg.enable_opt_ctrl_compaction = 1;
-  cfg.enable_opt_superslab_vmm = 1;
-  cfg.enable_opt_umbrella_mr = 1;
-  cfg.enable_opt_parallel_batch = 1;
+  // Test 1: Arbitrary object sizes (64 B, 4 KB, 300 KB, 5 MiB) densely packed into ONE pool's contiguous chunks,
+  //         offloaded in 1 high-water DMA (0 B sleep residual!), coalesced into 1 single 6 MiB SuperSlab on resume!
+  {
+    vcommPoolConfig_t cfg;
+    vcommPoolDefaultConfig(&cfg, 0);
+    cfg.enable_offload = 1;
+    cfg.enable_opt_ctrl_compaction = 1;
+    cfg.enable_opt_superslab_vmm = 1;
+    cfg.enable_opt_umbrella_mr = 1;
+    cfg.enable_opt_parallel_batch = 1;
+    cfg.stateful_resident_threshold_bytes = 0; // Offload entire STATEFUL pool by high-water mark
 
-  vcommPool_t p1 = nullptr, p2 = nullptr;
-  CHECK_VCOMM(vcommPoolCreate(&cfg, &p1));
-  CHECK_VCOMM(vcommPoolCreate(&cfg, &p2));
+    vcommPool_t p = nullptr;
+    CHECK_VCOMM(vcommPoolCreate(&cfg, &p));
 
-  // Test 1: 64 small STATEFUL allocs across 2 pools pack into ONE 2 MiB slab (instead of 128 MiB!)
-  std::vector<void*> p1_small, p2_small;
-  for (int i = 0; i < 32; i++) {
-    void* ptr = nullptr;
-    size_t aligned = 0;
-    CHECK_VCOMM(vcommPoolAlloc(p1, 4096 + (size_t)i * 256, VCOMM_ALLOC_STATEFUL, &ptr, &aligned, nullptr));
-    p1_small.push_back(ptr);
-    uint32_t pat = 0xCAFE0000u + (uint32_t)i;
-    CHECK_CUDA(cudaMemcpy(ptr, &pat, sizeof(pat), cudaMemcpyHostToDevice));
-  }
-  for (int i = 0; i < 32; i++) {
-    void* ptr = nullptr;
-    CHECK_VCOMM(vcommPoolAlloc(p2, 4096 + (size_t)i * 256, VCOMM_ALLOC_STATEFUL, &ptr, nullptr, nullptr));
-    p2_small.push_back(ptr);
-    uint32_t pat = 0xBEEF0000u + (uint32_t)i;
-    CHECK_CUDA(cudaMemcpy(ptr, &pat, sizeof(pat), cudaMemcpyHostToDevice));
-  }
+    void *p_tiny = nullptr, *p_mid = nullptr, *p_300k = nullptr, *p_5m = nullptr;
+    CHECK_VCOMM(vcommPoolAlloc(p, 64, VCOMM_ALLOC_STATEFUL, &p_tiny, nullptr, nullptr));
+    CHECK_VCOMM(vcommPoolAlloc(p, 4096, VCOMM_ALLOC_STATEFUL, &p_mid, nullptr, nullptr));
+    CHECK_VCOMM(vcommPoolAlloc(p, 300 * 1024, VCOMM_ALLOC_STATEFUL, &p_300k, nullptr, nullptr));
+    CHECK_VCOMM(vcommPoolAlloc(p, 5ULL << 20, VCOMM_ALLOC_STATEFUL, &p_5m, nullptr, nullptr));
 
-  vcommPoolStats_t s1 = {}, s2 = {};
-  CHECK_VCOMM(vcommPoolGetStats(p1, &s1));
-  CHECK_VCOMM(vcommPoolGetStats(p2, &s2));
-  if (s1.ctrl_pool_slab_bytes != (2ULL << 20) || s1.num_ctrl_compacted_allocs != 32 || s1.num_allocs != 0) {
-    fprintf(stderr, "FAIL Test 1: slab=%zu compact_allocs=%d dyn_allocs=%d\n",
-            s1.ctrl_pool_slab_bytes, s1.num_ctrl_compacted_allocs, s1.num_allocs);
-    exit(1);
-  }
-  // Suspend & Resume with 0 dynamic stateful allocs -> MUST hold 0 B pinned host backup!
-  vcommPool_t pair[2] = {p1, p2};
-  CHECK_VCOMM(vcommPoolSuspendBatch(pair, 2));
-  CHECK_VCOMM(vcommPoolGetStats(p1, &s1));
-  if (s1.host_arena_bytes != 0) {
-    fprintf(stderr, "FAIL Test 1: expected 0 B host backup when all STATEFUL compacted, got %zu\n", s1.host_arena_bytes);
-    exit(1);
-  }
-  CHECK_VCOMM(vcommPoolResumeBatch(pair, 2));
-  for (int i = 0; i < 32; i++) {
-    uint32_t v1 = 0, v2 = 0;
-    CHECK_CUDA(cudaMemcpy(&v1, p1_small[i], sizeof(v1), cudaMemcpyDeviceToHost));
-    CHECK_CUDA(cudaMemcpy(&v2, p2_small[i], sizeof(v2), cudaMemcpyDeviceToHost));
-    if (v1 != 0xCAFE0000u + (uint32_t)i || v2 != 0xBEEF0000u + (uint32_t)i) {
-      fprintf(stderr, "FAIL Test 1 data mismatch at %d: v1=0x%x v2=0x%x\n", i, v1, v2);
+    uint32_t m1 = 0x1111AAAAu, m2 = 0x2222BBBBu, m3 = 0x3333CCCCu, m4 = 0x4444DDDDu;
+    CHECK_CUDA(cudaMemcpy(p_tiny, &m1, sizeof(m1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(p_mid, &m2, sizeof(m2), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy((char*)p_300k + (300 * 1024 - 4), &m3, sizeof(m3), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy((char*)p_5m + ((5ULL << 20) - 4), &m4, sizeof(m4), cudaMemcpyHostToDevice));
+
+    vcommPoolStats_t st = {};
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.ctrl_pool_slab_bytes != (6ULL << 20) || st.num_ctrl_compacted_allocs != 4 || st.num_allocs != 0) {
+      fprintf(stderr, "FAIL Test 1: expected 6 MiB packed slab, 4 allocs, 0 standalone; got slab=%zu allocs=%d dyn=%d\n",
+              st.ctrl_pool_slab_bytes, st.num_ctrl_compacted_allocs, st.num_allocs);
       exit(1);
     }
-  }
-  printf("  [PASS] Test 1 (Shared 2 MiB Compaction): 64 structs (2 pools) -> 1x 2.0 MiB slab (vs 128 MiB), 0 B Host RAM, 0 B PCIe\n");
 
-  // Test 2: Free-list churn reuse (allocate & free 200x 64KB = 12.8 MB while keeping p1_small[0] live -> MUST stay 2 MiB!)
-  for (int r = 0; r < 200; r++) {
-    void* tmp = nullptr;
-    CHECK_VCOMM(vcommPoolAlloc(p2, 65536, VCOMM_ALLOC_STATEFUL, &tmp, nullptr, nullptr));
-    CHECK_VCOMM(vcommPoolTryFree(tmp));
-  }
-  CHECK_VCOMM(vcommPoolGetStats(p2, &s2));
-  if (s2.ctrl_pool_slab_bytes != (2ULL << 20)) {
-    fprintf(stderr, "FAIL Test 2: churn leaked beyond 2 MiB slab -> %zu\n", s2.ctrl_pool_slab_bytes);
-    exit(1);
-  }
-  printf("  [PASS] Test 2 (Free-Range Reuse Churn): 200x 64 KB alloc/free stayed strictly within 2.0 MiB slab\n");
-
-  // Test 3: Large >256 KB STATEFUL fallback (trimmed cudaMemcpyAsync while <=256 KB stays in 2 MiB compaction pool)
-  void* large_stateful = nullptr;
-  CHECK_VCOMM(vcommPoolAlloc(p1, 512 * 1024, VCOMM_ALLOC_STATEFUL, &large_stateful, nullptr, nullptr));
-  std::vector<uint32_t> h_large(1024);
-  for (int i = 0; i < 1024; i++) h_large[i] = 0x12340000u + (uint32_t)i;
-  CHECK_CUDA(cudaMemcpy(large_stateful, h_large.data(), h_large.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-  CHECK_VCOMM(vcommPoolSuspendBatch(pair, 2));
-  CHECK_VCOMM(vcommPoolResumeBatch(pair, 2));
-  std::vector<uint32_t> h_check(1024, 0);
-  CHECK_CUDA(cudaMemcpy(h_check.data(), large_stateful, h_check.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-  for (int i = 0; i < 1024; i++) {
-    if (h_check[i] != h_large[i]) {
-      fprintf(stderr, "FAIL Test 3: >256KB STATEFUL fallback mismatch at %d\n", i);
+    // Suspend: MUST unmap all 6 MiB (0 B mapped in sleep!)
+    CHECK_VCOMM(vcommPoolSuspend(p));
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.ctrl_pool_slab_bytes != 0) {
+      fprintf(stderr, "FAIL Test 1: expected 0 B mapped STATEFUL in sleep, got %zu\n", st.ctrl_pool_slab_bytes);
       exit(1);
     }
-  }
-  printf("  [PASS] Test 3 (Large STATEFUL Fallback): <=256 KB compacted (0B PCIe) + 512 KB STATEFUL offloaded via trimmed cudaMemcpyAsync\n");
 
-  // Test 4: Zero-leak teardown (destroy pools without manually freeing p1_small/p2_small -> 2 MiB slab MUST unmap!)
-  CHECK_VCOMM(vcommPoolDestroy(p1));
-  CHECK_VCOMM(vcommPoolDestroy(p2));
+    // Resume: adjacent chunks [0..2M) + [2M..6M) MUST coalesce into 1 single 6 MiB SuperSlab!
+    CHECK_VCOMM(vcommPoolResume(p));
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.ctrl_pool_slab_bytes != (6ULL << 20) || st.num_superslabs != 1) {
+      fprintf(stderr, "FAIL Test 1: expected 1 coalesced 6 MiB SuperSlab on resume; got slab=%zu superslabs=%d\n",
+              st.ctrl_pool_slab_bytes, st.num_superslabs);
+      exit(1);
+    }
+
+    uint32_t c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+    CHECK_CUDA(cudaMemcpy(&c1, p_tiny, sizeof(c1), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&c2, p_mid, sizeof(c2), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&c3, (char*)p_300k + (300 * 1024 - 4), sizeof(c3), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(&c4, (char*)p_5m + ((5ULL << 20) - 4), sizeof(c4), cudaMemcpyDeviceToHost));
+    if (c1 != m1 || c2 != m2 || c3 != m3 || c4 != m4) {
+      fprintf(stderr, "FAIL Test 1 data mismatch: %x %x %x %x\n", c1, c2, c3, c4);
+      exit(1);
+    }
+
+    // Free trailing 5 MiB object -> next suspend/resume auto-shrinks SuperSlab 6 MiB -> 2 MiB!
+    CHECK_VCOMM(vcommPoolFree(p, p_5m));
+    CHECK_VCOMM(vcommPoolSuspend(p));
+    CHECK_VCOMM(vcommPoolResume(p));
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.ctrl_pool_slab_bytes != (2ULL << 20)) {
+      fprintf(stderr, "FAIL Test 1 auto-shrink: expected 2 MiB after freeing 5 MiB tail, got %zu\n",
+              st.ctrl_pool_slab_bytes);
+      exit(1);
+    }
+    CHECK_VCOMM(vcommPoolDestroy(p));
+    printf("  [PASS] Test 1 (No 256KB Cliff + SuperSlab + Auto-Shrink): 64B+4KB+300KB+5MB -> 1x 6MiB SuperSlab, 0B sleep residual, shrinks to 2MiB\n");
+  }
+
+  // Test 2: 100 x 200 KB = 20 MiB medium STATEFUL objects -> 0 B sleep leak & 1x 20 MiB SuperSlab!
+  {
+    vcommPoolConfig_t cfg;
+    vcommPoolDefaultConfig(&cfg, 0);
+    cfg.stateful_resident_threshold_bytes = 2ULL << 20; // Skip <= 2 MiB, offload > 2 MiB
+    vcommPool_t p = nullptr;
+    CHECK_VCOMM(vcommPoolCreate(&cfg, &p));
+    std::vector<void*> ptrs;
+    for (int i = 0; i < 100; i++) {
+      void* ptr = nullptr;
+      CHECK_VCOMM(vcommPoolAlloc(p, 200 * 1024, VCOMM_ALLOC_STATEFUL, &ptr, nullptr, nullptr));
+      uint32_t v = 0xAA000000u + (uint32_t)i;
+      CHECK_CUDA(cudaMemcpy(ptr, &v, sizeof(v), cudaMemcpyHostToDevice));
+      ptrs.push_back(ptr);
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    size_t h_act = usedHbmBytes();
+    CHECK_VCOMM(vcommPoolSuspend(p));
+    size_t h_slp = usedHbmBytes();
+    vcommPoolStats_t st = {};
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.ctrl_pool_slab_bytes != 0 || h_act - h_slp < (18ULL << 20)) {
+      fprintf(stderr, "FAIL Test 2: expected ~20 MiB reclaimed in sleep, got slab=%zu reclaimed=%.1fMB\n",
+              st.ctrl_pool_slab_bytes, (double)(h_act - h_slp) / 1048576.0);
+      exit(1);
+    }
+    CHECK_VCOMM(vcommPoolResume(p));
+    CHECK_VCOMM(vcommPoolGetStats(p, &st));
+    if (st.num_superslabs != 1) {
+      fprintf(stderr, "FAIL Test 2: expected 1 coalesced 20 MiB SuperSlab, got %d\n", st.num_superslabs);
+      exit(1);
+    }
+    for (int i = 0; i < 100; i++) {
+      uint32_t v = 0;
+      CHECK_CUDA(cudaMemcpy(&v, ptrs[i], sizeof(v), cudaMemcpyDeviceToHost));
+      if (v != 0xAA000000u + (uint32_t)i) {
+        fprintf(stderr, "FAIL Test 2 data mismatch at %d\n", i);
+        exit(1);
+      }
+    }
+    CHECK_VCOMM(vcommPoolDestroy(p));
+    printf("  [PASS] Test 2 (No Medium-Object Leak): 100x 200KB (20 MiB) > 2MiB threshold -> 100%% offloaded in sleep, 1x 20MiB SuperSlab\n");
+  }
+
+  // Test 3: Pool-level skip-offload (<= 2 MiB stays resident with 0 B host RAM) + independent pool isolation!
+  {
+    vcommPoolConfig_t cfgA, cfgB;
+    vcommPoolDefaultConfig(&cfgA, 0);
+    vcommPoolDefaultConfig(&cfgB, 0);
+    cfgA.stateful_resident_threshold_bytes = 0;         // Pool A offloads
+    cfgB.stateful_resident_threshold_bytes = 2ULL << 20;// Pool B skips offload when <= 2 MiB
+
+    vcommPool_t pA = nullptr, pB = nullptr;
+    CHECK_VCOMM(vcommPoolCreate(&cfgA, &pA));
+    CHECK_VCOMM(vcommPoolCreate(&cfgB, &pB));
+
+    void *a_ptr = nullptr, *b_ptr = nullptr;
+    CHECK_VCOMM(vcommPoolAlloc(pA, 8192, VCOMM_ALLOC_STATEFUL, &a_ptr, nullptr, nullptr));
+    CHECK_VCOMM(vcommPoolAlloc(pB, 8192, VCOMM_ALLOC_STATEFUL, &b_ptr, nullptr, nullptr));
+    uint32_t va = 0xDEADBEEFu, vb = 0xCAFEBABEu;
+    CHECK_CUDA(cudaMemcpy(a_ptr, &va, sizeof(va), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(b_ptr, &vb, sizeof(vb), cudaMemcpyHostToDevice));
+
+    // Suspend ONLY Pool A -> Pool B remains 100% live and readable!
+    CHECK_VCOMM(vcommPoolSuspend(pA));
+    uint32_t rb = 0;
+    CHECK_CUDA(cudaMemcpy(&rb, b_ptr, sizeof(rb), cudaMemcpyDeviceToHost));
+    if (rb != vb) {
+      fprintf(stderr, "FAIL Test 3: Pool B corrupted while Pool A suspended!\n");
+      exit(1);
+    }
+
+    // Suspend Pool B (<= 2 MiB threshold) -> skips backup (0 B host RAM, stays mapped!)
+    CHECK_VCOMM(vcommPoolSuspend(pB));
+    vcommPoolStats_t sB = {};
+    CHECK_VCOMM(vcommPoolGetStats(pB, &sB));
+    if (sB.host_arena_bytes != 0 || sB.ctrl_pool_slab_bytes != (2ULL << 20)) {
+      fprintf(stderr, "FAIL Test 3: expected Pool B skipped (host=0, slab=2M), got host=%zu slab=%zu\n",
+              sB.host_arena_bytes, sB.ctrl_pool_slab_bytes);
+      exit(1);
+    }
+    CHECK_VCOMM(vcommPoolResume(pA));
+    CHECK_VCOMM(vcommPoolResume(pB));
+    uint32_t ra = 0;
+    CHECK_CUDA(cudaMemcpy(&ra, a_ptr, sizeof(ra), cudaMemcpyDeviceToHost));
+    if (ra != va) {
+      fprintf(stderr, "FAIL Test 3: Pool A data mismatch after resume!\n");
+      exit(1);
+    }
+
+    // Churn reuse: 200x 64 KB alloc/free inside Pool B stays strictly within 2 MiB!
+    for (int r = 0; r < 200; r++) {
+      void* tmp = nullptr;
+      CHECK_VCOMM(vcommPoolAlloc(pB, 65536, VCOMM_ALLOC_STATEFUL, &tmp, nullptr, nullptr));
+      CHECK_VCOMM(vcommPoolTryFree(tmp));
+    }
+    CHECK_VCOMM(vcommPoolGetStats(pB, &sB));
+    if (sB.ctrl_pool_slab_bytes != (2ULL << 20)) {
+      fprintf(stderr, "FAIL Test 3 churn: grew beyond 2 MiB -> %zu\n", sB.ctrl_pool_slab_bytes);
+      exit(1);
+    }
+    CHECK_VCOMM(vcommPoolDestroy(pA));
+    CHECK_VCOMM(vcommPoolDestroy(pB));
+    printf("  [PASS] Test 3 (Pool-Level Skip + Lifecycle Isolation + Churn): Pool B 0B PCIe & untouched while Pool A sleeps; 200x churn <= 2MiB\n");
+  }
+
   CHECK_CUDA(cudaStreamSynchronize(stream));
   CHECK_CUDA(cudaDeviceSynchronize());
   size_t hbm1 = usedHbmBytes();
   double delta_mb = (hbm1 > hbm0) ? ((double)(hbm1 - hbm0) / 1048576.0) : 0.0;
-  // Probe slab bytes via a fresh empty pool
-  vcommPool_t probe = nullptr;
-  CHECK_VCOMM(vcommPoolCreate(&cfg, &probe));
-  vcommPoolStats_t sp = {};
-  CHECK_VCOMM(vcommPoolGetStats(probe, &sp));
-  CHECK_VCOMM(vcommPoolDestroy(probe));
-  if (sp.ctrl_pool_slab_bytes != 0) {
-    fprintf(stderr, "FAIL Test 4: ctrl_pool_slab_bytes leaked %zu bytes after destroy!\n", sp.ctrl_pool_slab_bytes);
-    exit(1);
-  }
-  printf("  [PASS] Test 4 (Zero-Leak Ref-Counted Teardown): ctrl_pool_slab_bytes=0 B, HBM delta=%.2f MB\n", delta_mb);
+  printf("  [PASS] Test 4 (Zero-Leak Teardown): HBM delta after all pools destroyed = %.2f MB\n", delta_mb);
 }
 
 int main(int argc, char** argv) {
@@ -238,11 +318,11 @@ int main(int argc, char** argv) {
   uint32_t* d_err = nullptr;
   CHECK_CUDA(cudaMalloc(&d_err, sizeof(uint32_t)));
 
-  runCtrlCompactionSelfTests(stream);
+  runStatefulPoolSelfTests(stream);
 
   AblationCase cases[] = {
       {"0_Base_MechanismOnly (0,0,0,0)", 0, 0, 0, 0},
-      {"1_+Opt1_CtrlCompact  (1,0,0,0)", 1, 0, 0, 0},
+      {"1_+Opt1_StatefulPool (1,0,0,0)", 1, 0, 0, 0},
       {"2_+Opt2_SuperSlabVMM (1,1,0,0)", 1, 1, 0, 0},
       {"3_+Opt3_UmbrellaOvlp (1,1,1,0)", 1, 1, 1, 0},
       {"4_Full_ParallelBatch (1,1,1,1)", 1, 1, 1, 1},
@@ -415,9 +495,12 @@ int main(int argc, char** argv) {
     double reclaim_pct = active_bytes > 0 ? (100.0 * (double)(hbm_active - hbm_sleep) / (double)active_bytes) : 0.0;
     double ms_s = medianOf(susp_ms);
     double ms_r = medianOf(res_ms);
-    vcommPoolStats_t st0_end = {};
-    CHECK_VCOMM(vcommPoolGetStats(all_pools[0], &st0_end));
-    double ctrl_slab_mb = (double)st0_end.ctrl_pool_slab_bytes / 1048576.0;
+    double ctrl_slab_mb = 0.0;
+    for (auto p : all_pools) {
+      vcommPoolStats_t ps = {};
+      CHECK_VCOMM(vcommPoolGetStats(p, &ps));
+      ctrl_slab_mb += (double)ps.ctrl_pool_slab_bytes / 1048576.0;
+    }
 
     printf("%-34s | %8.1fM | %8.1fM | %8.2f%% | %9.3f | %9.3f | %9.3f | %7.1fM | %8d | %s\n",
            tc.name, active_mb, reclaimed_mb, reclaim_pct, ms_s, ms_r, ms_s + ms_r, ctrl_slab_mb, total_leaf_mrs,

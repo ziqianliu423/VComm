@@ -44,3 +44,8 @@ venv/
 *.key
 *.exp
 .env
+
+# Generated local environment profiles, build stamps & logs
+results/env/
+logs/
+.vcomm_build_stamp*

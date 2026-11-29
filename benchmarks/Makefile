@@ -39,7 +39,7 @@ vcomm_symm_ep_bench: vcomm_symm_ep_bench.cu
 		-lcuda -lcudart -libverbs -lmlx5 -lpthread -o $@
 
 vcomm_nccl_e2e_bench: vcomm_nccl_e2e_bench.cpp
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) $(CXX_RPATH) \
+	$(NVCC) $(NVCCFLAGS) -x cu $< $(INC_FLAGS) $(LIB_FLAGS) $(NVCC_RPATH) \
 		-lnccl -lcudart -ldl -lpthread -o $@
 
 vcomm_colocated_rl_e2e: vcomm_colocated_rl_e2e.cu

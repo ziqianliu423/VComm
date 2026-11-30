@@ -43,10 +43,10 @@ ctrl = ClusterController(
 )
 ctrl.start_and_wait_for_workers(start_local_rank0=True)
 sync_cmd = (
-    "pkill -9 -f 'eval_subeval|eval_amem' 2>/dev/null || true; "
+    "pkill -9 -f '[e]val_subeval|[e]val_amem' 2>/dev/null || true; "
     "rm -rf /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true; "
     "rm -rf results/h20_32gpu logs benchmarks/h20_32gpu/eval_sec6_checks 2>/dev/null || true; "
-    "git checkout -- . && git pull origin main && "
+    "git fetch origin main && git reset --hard origin/main && "
     "cp -f python/vcomm/nccl_hook.py /opt/vcomm/python/vcomm/nccl_hook.py && "
     "cp -f scripts/h20_32gpu/*.py scripts/h20_32gpu/*.sh /opt/vcomm/scripts/h20_32gpu/ && "
     "cp -f benchmarks/h20_32gpu/*.py benchmarks/h20_32gpu/*.cu /opt/vcomm/benchmarks/h20_32gpu/"

@@ -425,9 +425,9 @@ def main() -> None:
         repo_py = str(Path(__file__).resolve().parents[1] / "python")
         if repo_py not in sys.path:
             sys.path.insert(0, repo_py)
-        from vcomm.deepep_hook import install_deepep_hook
+        from vcomm.deepep_hook import enable_deepep_hook
 
-        install_deepep_hook()
+        enable_deepep_hook()
 
     import torch
     import torch.distributed as dist

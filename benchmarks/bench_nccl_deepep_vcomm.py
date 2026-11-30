@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import faulthandler
 import gc
 import json
 import os
+import signal
 import statistics
 import sys
 import time
@@ -521,6 +523,20 @@ def main() -> None:
     local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(torch.cuda.device_count())))
     num_nodes = max(1, world_size // max(1, local_world_size))
 
+    faulthandler.enable()
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
+
+    def _stage(msg: str, timeout_s: int = 60) -> float:
+        faulthandler.cancel_dump_traceback_later()
+        if timeout_s > 0:
+            faulthandler.dump_traceback_later(timeout_s, repeat=False)
+        if rank == 0:
+            print(f"[{args.mode.upper()}] {msg}", flush=True)
+        return time.perf_counter()
+
     # Materialize WORLD NCCL communicator
     probe = torch.ones((1024,), dtype=torch.bfloat16, device=device)
     dist.all_reduce(probe)
@@ -528,13 +544,16 @@ def main() -> None:
     del probe
 
     # 1. Steady-state NCCL AllReduce
+    t_s = _stage("Stage 1/5: NCCL AllReduce steady-state ...")
     nccl_res = bench_nccl_allreduce(
         sizes_mb, args.warmup, args.iters, args.trials, device, local_rank, world_size, rank
     )
+    if rank == 0:
+        print(f"[{args.mode.upper()}] Stage 1/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
     # 2. Steady-state DeepEP V1 (auto NVLink for 1-node, Hybrid NVLink+RDMA for 2+ nodes)
     ep_buf = None
-    ep_res: List[Dict[str, float]] = []
+    ep_res: List[Dict[str, Any]] = []
     deepep_mode = "skipped"
     num_experts = max(args.experts, world_size * 2)
     if num_experts % world_size != 0:
@@ -554,6 +573,10 @@ def main() -> None:
             num_rdma_bytes = 0
             deepep_mode = "v1_nvl"
 
+        t_s = _stage(
+            f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={args.nvl_mb}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
+            timeout_s=90,
+        )
         ep_buf = deep_ep.Buffer(
             dist.group.WORLD,
             num_nvl_bytes=num_nvl_bytes,
@@ -563,11 +586,20 @@ def main() -> None:
         )
         if args.mode == "vcomm":
             assert hasattr(ep_buf, "_vcomm_adapter"), "VComm mode expected hooked deep_ep.Buffer!"
+            if rank == 0:
+                print(
+                    f"[{args.mode.upper()}] Stage 2/5 done ({time.perf_counter() - t_s:.2f}s) | "
+                    f"ep_stats={ep_buf.vcomm_stats()}",
+                    flush=True,
+                )
         else:
             assert not hasattr(ep_buf, "_vcomm_adapter"), (
                 "Native mode accidentally loaded VComm DeepEP hook! Ensure VCOMM_AUTOLOAD=0."
             )
+            if rank == 0:
+                print(f"[{args.mode.upper()}] Stage 2/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
+        t_s = _stage("Stage 3/5: DeepEP V1 Dispatch+Combine steady-state ...")
         ep_res = bench_deepep(
             ep_buf,
             ep_tokens,
@@ -583,11 +615,13 @@ def main() -> None:
             rank,
             topk_dtype,
         )
+        if rank == 0:
+            print(f"[{args.mode.upper()}] Stage 3/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
     # 3. In VComm mode: execute 1 full Offload -> Onload cycle and re-verify steady-state performance
     vcomm_offload_info: Optional[Dict[str, Any]] = None
-    nccl_post_res: List[Dict[str, float]] = []
-    ep_post_res: List[Dict[str, float]] = []
+    nccl_post_res: List[Dict[str, Any]] = []
+    ep_post_res: List[Dict[str, Any]] = []
 
     if args.mode == "vcomm" and not args.no_offload_cycle:
         from vcomm.rl_lifecycle import VCommColocatedManager
@@ -598,12 +632,22 @@ def main() -> None:
         torch.cuda.synchronize(device)
         hbm_before = gpu_used_mb()
 
+        t_s = _stage("Stage 4a/5: VComm offload_actor ...")
         off_res = vcomm_mgr.offload_actor(empty_cache=True)
         torch.cuda.synchronize(device)
         hbm_sleep = gpu_used_mb()
+        if rank == 0:
+            print(
+                f"[{args.mode.upper()}] Stage 4a/5 done ({time.perf_counter() - t_s:.2f}s) | "
+                f"HBM {hbm_before:.0f}->{hbm_sleep:.0f} MB",
+                flush=True,
+            )
 
+        t_s = _stage("Stage 4b/5: VComm onload_actor ...")
         on_res = vcomm_mgr.onload_actor()
         torch.cuda.synchronize(device)
+        if rank == 0:
+            print(f"[{args.mode.upper()}] Stage 4b/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
         vcomm_offload_info = {
             "hbm_before_mb": round(float(off_res.get("hbm_used_before_mb", hbm_before)), 1),
@@ -619,10 +663,14 @@ def main() -> None:
             "va_invariant": bool(on_res.get("all_vas_invariant", True)),
         }
 
+        t_s = _stage("Stage 5a/5: Post-Resume NCCL AllReduce ...")
         nccl_post_res = bench_nccl_allreduce(
             sizes_mb, args.warmup, args.iters, args.trials, device, local_rank, world_size, rank
         )
+        if rank == 0:
+            print(f"[{args.mode.upper()}] Stage 5a/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
         if ep_buf is not None:
+            t_s = _stage("Stage 5b/5: Post-Resume DeepEP V1 Dispatch+Combine ...")
             ep_post_res = bench_deepep(
                 ep_buf,
                 ep_tokens,
@@ -638,6 +686,10 @@ def main() -> None:
                 rank,
                 topk_dtype,
             )
+            if rank == 0:
+                print(f"[{args.mode.upper()}] Stage 5b/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
+
+    faulthandler.cancel_dump_traceback_later()
 
     payload: Dict[str, Any] = {
         "mode": args.mode,

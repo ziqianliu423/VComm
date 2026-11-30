@@ -18,12 +18,14 @@ NVCCFLAGS := -ccbin $(CXX) -O3 -std=c++17 -arch=$(GPU_ARCH) -I$(POOL_INC) -I$(CU
 LDFLAGS   := -L$(POOL_LIB) -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs \
              -Xlinker -rpath,$(POOL_LIB) -lvcomm_pool -lcuda -lcudart -libverbs -lmlx5 -lpthread -ldl
 
-all: eval_sec6_checks
+OUT_BIN ?= /tmp/eval_sec6_checks
 
-eval_sec6_checks: eval_sec6_checks.cu
+all: $(OUT_BIN)
+
+$(OUT_BIN): eval_sec6_checks.cu
 	$(NVCC) $(NVCCFLAGS) $< $(LDFLAGS) -o $@
 
 clean:
-	rm -f eval_sec6_checks
+	rm -f $(OUT_BIN) eval_sec6_checks
 
 .PHONY: all clean

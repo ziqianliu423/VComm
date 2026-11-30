@@ -9,6 +9,20 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 export MASTER_IP="${MASTER_IP:-28.58.243.48}"
+export PYTHONDONTWRITEBYTECODE=1
+export VCOMM_OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
+mkdir -p "${VCOMM_OUT_DIR}/results" "${VCOMM_OUT_DIR}/logs"
+
+# Migrate any previously generated files out of VComm repo so git tree stays 100% clean
+if [ -d "${REPO_ROOT}/results/h20_32gpu" ]; then
+  cp -rf "${REPO_ROOT}/results/h20_32gpu/"* "${VCOMM_OUT_DIR}/results/" 2>/dev/null || true
+  rm -rf "${REPO_ROOT}/results/h20_32gpu"
+fi
+if [ -d "${REPO_ROOT}/logs/h20_32gpu" ]; then
+  cp -rf "${REPO_ROOT}/logs/h20_32gpu/"* "${VCOMM_OUT_DIR}/logs/" 2>/dev/null || true
+  rm -rf "${REPO_ROOT}/logs"
+fi
+rm -f "${REPO_ROOT}/benchmarks/h20_32gpu/eval_sec6_checks" 2>/dev/null || true
 
 # Sync latest repo files onto /opt/vcomm locally on Node 0
 cp -f python/vcomm/nccl_hook.py /opt/vcomm/python/vcomm/nccl_hook.py 2>/dev/null || true
@@ -30,6 +44,7 @@ ctrl.start_and_wait_for_workers(start_local_rank0=True)
 sync_cmd = (
     "pkill -9 -f 'eval_subeval|eval_amem' 2>/dev/null || true; "
     "rm -rf /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true; "
+    "rm -rf results/h20_32gpu logs benchmarks/h20_32gpu/eval_sec6_checks 2>/dev/null || true; "
     "git checkout -- . && git pull origin main && "
     "cp -f python/vcomm/nccl_hook.py /opt/vcomm/python/vcomm/nccl_hook.py && "
     "cp -f scripts/h20_32gpu/*.py scripts/h20_32gpu/*.sh /opt/vcomm/scripts/h20_32gpu/ && "

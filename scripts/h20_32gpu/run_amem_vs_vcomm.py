@@ -29,6 +29,7 @@ def main() -> None:
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
     ap.add_argument("--ep-mb", type=int, default=4096)
     ap.add_argument("--amem-timeout", type=float, default=90.0)
+    ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     args = ap.parse_args()
 
     ctrl = ClusterController(master_ip=args.master_ip, ctrl_port=args.ctrl_port, num_nodes=args.num_nodes)
@@ -40,6 +41,7 @@ def main() -> None:
     ib_hca = os.environ.get("NCCL_IB_HCA", "").strip() or ",".join(p0.get("active_nics", []))
 
     common_env: Dict[str, str] = {
+        "PYTHONDONTWRITEBYTECODE": "1",
         "NCCL_CUMEM_ENABLE": "1",
         "NCCL_NET_GDR_LEVEL": "SYS",
         "NCCL_NET_PLUGIN": "none",
@@ -89,8 +91,9 @@ def main() -> None:
     ]
 
     py_bench = str(REPO_ROOT / "benchmarks/h20_32gpu/eval_amem_vs_vcomm.py")
-    out_dir = REPO_ROOT / "results" / "h20_32gpu"
-    log_dir = REPO_ROOT / "logs" / "h20_32gpu" / "amem_vs_vcomm"
+    out_root = Path(args.out_dir).resolve()
+    out_dir = out_root / "results"
+    log_dir = out_root / "logs" / "amem_vs_vcomm"
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 

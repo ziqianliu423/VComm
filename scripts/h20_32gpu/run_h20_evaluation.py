@@ -49,12 +49,13 @@ class H20EvaluationRunner:
             ctrl_port=args.ctrl_port,
             num_nodes=self.num_nodes,
         )
-        self.results_dir = REPO_ROOT / "results" / "h20_32gpu"
-        self.logs_dir = REPO_ROOT / "logs" / "h20_32gpu"
+        out_root = Path(os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out"))).resolve()
+        self.results_dir = out_root / "results"
+        self.logs_dir = out_root / "logs"
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._port_cursor = int(args.dist_port)
-        self.common_net_env: Dict[str, str] = {}
+        self.common_net_env: Dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
         self.has_upstream_nccl = False
         self.has_amem = False
 
@@ -236,7 +237,7 @@ class H20EvaluationRunner:
             return
         print("\n=== [§6 Correctness Checks] Running C1 (EINVAL), C2 (Local_Inv Fence), C3 (1..1024 Frag KLM UMR) ===", flush=True)
         port = self.next_port()
-        bin_p = str(REPO_ROOT / "benchmarks/h20_32gpu/eval_sec6_checks")
+        bin_p = "/tmp/eval_sec6_checks"
         gid_idx = self.common_net_env.get("NCCL_IB_GID_INDEX", "0")
         nic0 = self.ctrl.profiles[0].get("gpu_to_nic", {}).get("0", "")
         nic1 = self.ctrl.profiles[1].get("gpu_to_nic", {}).get("0", "")
@@ -445,7 +446,7 @@ class H20EvaluationRunner:
         # Tiny-packet (64B..4KB) Indirect MKey RTT on Node 0 <-> Node 1
         if self.num_nodes >= 2:
             port = self.next_port()
-            bin_p = str(REPO_ROOT / "benchmarks/h20_32gpu/eval_sec6_checks")
+            bin_p = "/tmp/eval_sec6_checks"
             gid_idx = self.common_net_env.get("NCCL_IB_GID_INDEX", "0")
             nic0 = self.ctrl.profiles[0].get("gpu_to_nic", {}).get("0", "")
             nic1 = self.ctrl.profiles[1].get("gpu_to_nic", {}).get("0", "")

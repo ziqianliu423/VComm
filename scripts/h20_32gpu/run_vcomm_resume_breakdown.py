@@ -57,6 +57,240 @@ UPSTREAM_REF = {
 }
 
 PROF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([-+]?\d+(?:\.\d+)?)")
+NCCL_TS_RE = re.compile(r"\[(\d{2}):(\d{2}):(\d{2})\.(\d{6})\]_")
+
+
+def _parse_nccl_ts_ms(line: str) -> Optional[float]:
+    m = NCCL_TS_RE.search(line)
+    if not m:
+        return None
+    hh, mm, ss, us = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return ((hh * 3600 + mm * 60 + ss) * 1000.0) + (us / 1000.0)
+
+
+def parse_upstream_nccl_resume_log(
+    log_text: str,
+    measured_resume_ms: Optional[float] = None,
+    nranks: int = 16,
+    local_ranks: int = 8,
+) -> Optional[Dict[str, Any]]:
+    """
+    Parse Rank-0 microsecond-timestamped stock Upstream NCCL v2.32.7 log
+    (NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ALLOC,PROXY, format '[%T.%6f]_')
+    into the exact 5 Resume stages (R1, R2_3, R4a, R4b [cnt/avg/max], R5, R_TOT).
+    """
+    cycles: List[Dict[str, Any]] = []
+    cur: Optional[Dict[str, Any]] = None
+    day_offset_ms = 0.0
+    prev_raw_ts: Optional[float] = None
+
+    for ln in log_text.splitlines():
+        raw_ts = _parse_nccl_ts_ms(ln)
+        if raw_ts is None:
+            continue
+        if prev_raw_ts is not None and raw_ts + 60000.0 < prev_raw_ts:
+            day_offset_ms += 86400000.0
+        prev_raw_ts = raw_ts
+        ts = raw_ts + day_offset_ms
+
+        if "ncclCommResume: rank 0 resuming all resources" in ln:
+            cur = {
+                "t_start": ts,
+                "t_local_done": None,
+                "t_all_resumed": None,
+                "local_entries": 0,
+                "peer_entries": 0,
+                "uds_starts": [],
+                "uds_ends": [],
+            }
+            continue
+        if cur is None:
+            continue
+
+        if "MemManager: rank 0 resumed " in ln and "local entries, waiting at barrier" in ln:
+            cur["t_local_done"] = ts
+            m_loc = re.search(r"resumed\s+(\d+)\s+local entries", ln)
+            if m_loc:
+                cur["local_entries"] = int(m_loc.group(1))
+        elif "ProxyCall UDS comm" in ln and "- DONE" not in ln and cur["t_local_done"] is not None and cur["t_all_resumed"] is None:
+            cur["uds_starts"].append(ts)
+        elif "UDS: ClientGetFd handle" in ln and cur["t_local_done"] is not None and cur["t_all_resumed"] is None:
+            cur["uds_ends"].append(ts)
+        elif "MemManager: rank 0 resumed " in ln and "peer entries" in ln:
+            cur["t_all_resumed"] = ts
+            m_both = re.search(r"resumed\s+(\d+)\s+local\s+\+\s+(\d+)\s+peer entries", ln)
+            if m_both:
+                cur["local_entries"] = int(m_both.group(1))
+                cur["peer_entries"] = int(m_both.group(2))
+            cycles.append(cur)
+            cur = None
+
+    if not cycles:
+        return None
+    # Prefer the steady-state cycle (last cycle when >= 2 iters)
+    cyc = cycles[-1]
+    t0 = cyc["t_start"]
+    t_loc = cyc["t_local_done"]
+    t_all = cyc["t_all_resumed"]
+    if t_loc is None or t_all is None:
+        return None
+
+    starts: List[float] = cyc["uds_starts"]
+    ends: List[float] = cyc["uds_ends"]
+    n_ops = min(len(starts), len(ends))
+
+    r1_ms = max(0.0, t_loc - t0)
+    if n_ops > 0:
+        r23_ms = max(0.0, starts[0] - t_loc)
+        r4a_ops = [max(0.0, ends[i] - starts[i]) for i in range(n_ops)]
+        r4b_ops = [
+            max(0.0, (starts[i + 1] if i + 1 < n_ops else t_all) - ends[i])
+            for i in range(n_ops)
+        ]
+        r4a_ms = sum(r4a_ops)
+        r4b_ms = sum(r4b_ops)
+        r4a_avg = r4a_ms / n_ops
+        r4a_max = max(r4a_ops)
+        r4b_avg = r4b_ms / n_ops
+        r4b_max = max(r4b_ops)
+    else:
+        r23_ms = max(0.0, t_all - t_loc)
+        r4a_ms = r4b_ms = r4a_avg = r4a_max = r4b_avg = r4b_max = 0.0
+
+    pre_barrier_ms = max(0.0, t_all - t0)
+    r_tot_ms = measured_resume_ms if (measured_resume_ms is not None and measured_resume_ms >= pre_barrier_ms) else pre_barrier_ms
+    r5_ms = max(0.0, r_tot_ms - pre_barrier_ms)
+
+    return {
+        "nRanks": float(nranks),
+        "localRanks": float(local_ranks),
+        "local_entries": int(cyc["local_entries"]),
+        "peer_entries": int(cyc["peer_entries"] or n_ops),
+        "R1_ms": r1_ms,
+        "R2_3_ms": r23_ms,
+        "R4a_ms": r4a_ms,
+        "R4a_cnt": float(n_ops),
+        "R4a_avg_ms": r4a_avg,
+        "R4a_max_ms": r4a_max,
+        "R4b_ms": r4b_ms,
+        "R4b_cnt": float(n_ops),
+        "R4b_avg_ms": r4b_avg,
+        "R4b_max_ms": r4b_max,
+        "R5_ms": r5_ms,
+        "R_TOT_ms": r_tot_ms,
+    }
+
+
+def write_upstream_breakdown_csv(
+    csv_path: Path,
+    sample: Dict[str, Any],
+    suspend_ms: float,
+    gpus_per_node: int,
+) -> None:
+    """Write `upstream_k1_resume_breakdown.csv` with the exact same schema as `m2_1_k1_resume_breakdown.csv`."""
+    r1 = sample["R1_ms"]
+    r23 = sample["R2_3_ms"]
+    r4a = sample["R4a_ms"]
+    r4b = sample["R4b_ms"]
+    r5 = sample["R5_ms"]
+    rtot = sample["R_TOT_ms"]
+    denom = max(rtot, 1e-6)
+    nranks = int(round(sample.get("nRanks", 16)))
+    local_ranks = int(round(sample.get("localRanks", gpus_per_node)))
+    loc_cnt = int(sample.get("local_entries", 0))
+    peer_cnt = int(round(sample.get("R4b_cnt", 0)))
+
+    rows = [
+        {
+            "phase": "Suspend",
+            "stage_id": "S0",
+            "stage_name": f"Suspend_Total_Local{loc_cnt}_Peer{peer_cnt}",
+            "call_count": loc_cnt + peer_cnt,
+            "latency_ms": f"{suspend_ms:.2f}",
+            "avg_ms": "",
+            "max_ms": "",
+            "pct_of_resume": "0.00",
+            "root_cause": f"{loc_cnt} discrete cuMemUnmap/Release + sync D2H cudaMemcpy + {peer_cnt} peer unmap",
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R1",
+            "stage_name": f"Stage1_Local_{loc_cnt}_VMM_CreateMap_H2D",
+            "call_count": loc_cnt,
+            "latency_ms": f"{r1:.2f}",
+            "avg_ms": f"{(r1 / max(loc_cnt, 1)):.2f}",
+            "max_ms": "",
+            "pct_of_resume": f"{100.0 * r1 / denom:.2f}",
+            "root_cause": f"{loc_cnt} discrete cuMemCreate/Map + sync H2D cudaMemcpy",
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R2_3",
+            "stage_name": f"Stage2_3_Barrier_And_{nranks}Rank_ON2_HandleExchange",
+            "call_count": nranks,
+            "latency_ms": f"{r23:.2f}",
+            "avg_ms": "",
+            "max_ms": "",
+            "pct_of_resume": f"{100.0 * r23 / denom:.2f}",
+            "root_cause": f"bootstrapBarrier(0xBEEF) + O(N^2) bootstrapSend/Recv across all {nranks} ranks",
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R4a",
+            "stage_name": "Stage4a_Serial_UDS_GetFd_RPC",
+            "call_count": peer_cnt,
+            "latency_ms": f"{r4a:.2f}",
+            "avg_ms": f"{sample.get('R4a_avg_ms', 0.0):.2f}",
+            "max_ms": f"{sample.get('R4a_max_ms', 0.0):.2f}",
+            "pct_of_resume": f"{100.0 * r4a / denom:.2f}",
+            "root_cause": "Serial UDS RPC to peer proxy thread calling cuMemExportToShareableHandle under RM lock contention",
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R4b",
+            "stage_name": "Stage4b_Serial_cuMemImport_cuMemMap_SetAccess",
+            "call_count": peer_cnt,
+            "latency_ms": f"{r4b:.2f}",
+            "avg_ms": f"{sample.get('R4b_avg_ms', 0.0):.2f}",
+            "max_ms": f"{sample.get('R4b_max_ms', 0.0):.2f}",
+            "pct_of_resume": f"{100.0 * r4b / denom:.2f}",
+            "root_cause": (
+                f"PRIMARY BOTTLENECK: {local_ranks} GPUs/node x {peer_cnt} handles = {local_ranks * peer_cnt} "
+                f"concurrent cross-GPU P2P ioctls serialized on NVIDIA RM lock & NVLink TLB shootdown"
+            ),
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R5",
+            "stage_name": "Stage5_Final_Barrier_Straggler_Wait",
+            "call_count": nranks,
+            "latency_ms": f"{r5:.2f}",
+            "avg_ms": "",
+            "max_ms": "",
+            "pct_of_resume": f"{100.0 * r5 / denom:.2f}",
+            "root_cause": f"Unbalanced {local_ranks}-GPU RM lock tail latency across {nranks} ranks waiting at bootstrapBarrier(0xCAFE)",
+        },
+        {
+            "phase": "Resume",
+            "stage_id": "R_TOT",
+            "stage_name": "Resume_Total_Measured",
+            "call_count": loc_cnt + peer_cnt,
+            "latency_ms": f"{rtot:.2f}",
+            "avg_ms": "",
+            "max_ms": "",
+            "pct_of_resume": "100.00",
+            "root_cause": f"Stage 4b + Stage 5 account for {r4b + r5:.2f} ms ({100.0 * (r4b + r5) / denom:.2f}%) of total Resume latency",
+        },
+    ]
+
+    fieldnames = [
+        "phase", "stage_id", "stage_name", "call_count",
+        "latency_ms", "avg_ms", "max_ms", "pct_of_resume", "root_cause",
+    ]
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(rows)
 
 
 def _default_master_ip() -> str:
@@ -346,6 +580,12 @@ def main() -> None:
     ap.add_argument("--force-rebuild", action="store_true", help="Force rebuild libnccl.so.2.32.7 + bench on all nodes")
     ap.add_argument("--no-timing-verify", action="store_true", help="Skip clean VCOMM_RESUME_PROF=0 overhead sanity pass")
     ap.add_argument("--no-1gpu-ref", action="store_true", help="Skip 2-GPU single-node low-contention cuMemImport ref")
+    ap.add_argument(
+        "--include-upstream",
+        action="store_true",
+        help="Also run stock Upstream NCCL 2.32.7 K=1 breakdown on the exact same cluster (auto-enabled when num_nodes != 4)",
+    )
+    ap.add_argument("--skip-upstream", action="store_true", help="Explicitly skip Upstream NCCL 2.32.7 even when num_nodes != 4")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     args = ap.parse_args()
 
@@ -411,6 +651,114 @@ def main() -> None:
         k1_cluster_max_r4b_op = 0.0
         k1_clean_resume_ms: Optional[float] = None
         uncontended_ref_ms: Optional[float] = None
+        upstream_measured: Optional[Dict[str, Any]] = None
+        upstream_summary: Optional[Dict[str, Any]] = None
+        upstream_csv_path: Optional[Path] = None
+
+        # Auto-run Upstream NCCL 2.32.7 on the exact same cluster when num_nodes != 4 (e.g. 2x8 = 16 GPUs)
+        # so the figure is 100% apples-to-apples on the exact same cluster size!
+        bundle_dir = os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines")
+        up_nccl_so = f"{bundle_dir}/upstream_nccl/libnccl.so.2.32.7"
+        want_upstream = (args.include_upstream or args.num_nodes != 4) and (not args.skip_upstream)
+
+        # ---------------------------------------------------------------------
+        # 0. Optional Apples-to-Apples Upstream NCCL v2.32.7 K=1 Breakdown
+        # ---------------------------------------------------------------------
+        if want_upstream:
+            chk = ctrl.run_single_per_node(
+                node_list,
+                ["bash", "-lc", f"test -f '{up_nccl_so}'"],
+                label="check_upstream_nccl",
+            )
+            if all(r.get("rc") == 0 for r in chk.values()):
+                ctrl.run_single_per_node(
+                    node_list,
+                    ["bash", "-lc", "rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true"],
+                    label="clean_shm_up",
+                )
+                port += 1
+                env_up = dict(base_env)
+                env_up["LD_PRELOAD"] = up_nccl_so
+                env_up["LD_LIBRARY_PATH"] = f"{bundle_dir}/upstream_nccl:{os.environ.get('LD_LIBRARY_PATH', '')}"
+                env_up["VCOMM_ENABLE_OFFLOAD"] = "0"
+                env_up["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+                env_up["VCOMM_RESUME_PROF"] = "0"
+                tag_up = f"Upstream_{args.num_nodes}N{world_size}G_K1_Prof"
+                print(
+                    f"\n>>> [Upstream] Running stock Upstream NCCL 2.32.7 {tag_up} "
+                    f"({world_size} GPUs, ncomms=1, iters=2, Rank-0 microsecond timestamps) ...",
+                    flush=True,
+                )
+                up_wrapper = (
+                    'if [ "${RANK}" = "0" ]; then '
+                    'export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ALLOC,PROXY '
+                    'NCCL_DEBUG_TIMESTAMP_LEVELS=ALL NCCL_DEBUG_TIMESTAMP_FORMAT="[%T.%6f]_"; '
+                    'fi; exec ' + bench_bin + ' "$@"'
+                )
+                res_up = ctrl.run_distributed_ranks(
+                    node_ranks=node_list,
+                    gpus_per_node_list=gpu_list,
+                    argv=[
+                        "bash", "-c", up_wrapper, "_",
+                        "--rank", "{RANK}",
+                        "--local-rank", "{LOCAL_RANK}",
+                        "--nranks", str(world_size),
+                        "--master-ip", "{MASTER_ADDR}",
+                        "--port", "{MASTER_PORT}",
+                        "--ncomms", "1",
+                        "--iters", "2",
+                        "--batch", "0",
+                        "--mode", "suspend",
+                        "--label", tag_up,
+                    ],
+                    master_port=port,
+                    env=env_up,
+                    timeout_sec=600.0,
+                    label=tag_up,
+                )
+                r0_up = res_up.get(0, {}).get("per_rank", {}).get("0", {})
+                r0_up_out = r0_up.get("stdout", "") or res_up.get(0, {}).get("stdout", "")
+                r0_up_err = r0_up.get("stderr", "")
+                (log_dir / f"{tag_up}_rank0.log").write_text(r0_up_out + "\n" + r0_up_err, encoding="utf-8")
+                if all(r.get("rc") == 0 for r in res_up.values()):
+                    upstream_summary = parse_csv_summary(r0_up_out)
+                    up_res_ms = upstream_summary["steady_resume_ms"] if upstream_summary else None
+                    upstream_measured = parse_upstream_nccl_resume_log(
+                        r0_up_out + "\n" + r0_up_err,
+                        measured_resume_ms=up_res_ms,
+                        nranks=world_size,
+                        local_ranks=args.gpus_per_node,
+                    )
+                    if upstream_measured:
+                        upstream_csv_path = res_dir / f"upstream_{args.num_nodes}n{world_size}g_k1_resume_breakdown.csv"
+                        write_upstream_breakdown_csv(
+                            upstream_csv_path,
+                            sample=upstream_measured,
+                            suspend_ms=upstream_summary["steady_suspend_ms"] if upstream_summary else 0.0,
+                            gpus_per_node=args.gpus_per_node,
+                        )
+                        print(
+                            f"  [Upstream {world_size}G K=1] "
+                            f"R1={upstream_measured['R1_ms']:.2f}ms | R2+3={upstream_measured['R2_3_ms']:.2f}ms | "
+                            f"R4a={upstream_measured['R4a_ms']:.2f}ms (x{int(upstream_measured['R4a_cnt'])}) | "
+                            f"R4b={upstream_measured['R4b_ms']:.2f}ms (avg={upstream_measured['R4b_avg_ms']:.2f}, max={upstream_measured['R4b_max_ms']:.2f}) | "
+                            f"R5={upstream_measured['R5_ms']:.2f}ms | TOT={upstream_measured['R_TOT_ms']:.2f}ms",
+                            flush=True,
+                        )
+                        if upstream_summary:
+                            print(
+                                f"  [Upstream HBM] Active={upstream_summary['active_hbm_mb']:.1f}MB | "
+                                f"Reclaimed={upstream_summary['reclaimed_hbm_mb']:.1f}MB ({upstream_summary['reclaim_pct']:.2f}%)",
+                                flush=True,
+                            )
+                else:
+                    print(f"  [WARN] Upstream NCCL run failed; falling back to embedded 32-GPU Upstream ref. See {log_dir / f'{tag_up}_rank0.log'}", flush=True)
+            else:
+                print(
+                    f"  [WARN] {up_nccl_so} not found on all nodes; skipping Upstream run "
+                    f"(build with `GPU_ARCH=sm_90 bash scripts/h20_32gpu/build_optional_baselines.sh`).",
+                    flush=True,
+                )
 
         # ---------------------------------------------------------------------
         # 1. Optional low-contention 2-GPU single-node reference (1 peer import)
@@ -657,22 +1005,43 @@ def main() -> None:
             "k1_cluster_max_r4b_op_ms": k1_cluster_max_r4b_op,
             "k1_clean_timing_resume_ms": k1_clean_resume_ms,
             "uncontended_1n2g_r4b_avg_ms": uncontended_ref_ms,
+            "upstream_breakdown": upstream_measured,
+            "upstream_summary": upstream_summary,
+            "upstream_csv": str(upstream_csv_path) if upstream_csv_path else None,
         }
         meta_json.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
 
         # ---------------------------------------------------------------------
         # 5. Print side-by-side comparison & copy-paste plotting snippet
         # ---------------------------------------------------------------------
+        up_ref = (
+            {
+                "R1": upstream_measured["R1_ms"],
+                "R2_3": upstream_measured["R2_3_ms"],
+                "R4a": upstream_measured["R4a_ms"],
+                "R4b": upstream_measured["R4b_ms"],
+                "R4b_cnt": int(round(upstream_measured["R4b_cnt"])),
+                "R4b_avg": upstream_measured["R4b_avg_ms"],
+                "R4b_max": upstream_measured["R4b_max_ms"],
+                "R5": upstream_measured["R5_ms"],
+                "R_TOT": upstream_measured["R_TOT_ms"],
+                "reclaim_pct": upstream_summary["reclaim_pct"] if upstream_summary else UPSTREAM_REF["reclaim_pct"],
+            }
+            if upstream_measured
+            else UPSTREAM_REF
+        )
+        up_tag = f"Upstream ({world_size}G Real)" if upstream_measured else "Upstream (32G Ref)"
+
         vc_tot = k1_chosen["R_TOT_ms"]
         vc_r4b_cnt = int(round(k1_chosen["R4b_cnt"]))
         vc_ioctls = vc_r4b_cnt * args.gpus_per_node
-        up_ioctls = UPSTREAM_REF["R4b_cnt"] * args.gpus_per_node
+        up_ioctls = int(up_ref["R4b_cnt"]) * args.gpus_per_node
 
-        print("\n" + "=" * 86)
-        print(f" [DONE] VComm {args.num_nodes}x{args.gpus_per_node} ({world_size} GPUs) K=1 Resume Breakdown vs Upstream NCCL 2.32.7")
-        print("=" * 86)
-        print(f"{'Stage':<30} | {'Upstream (ms)':>13} | {'VComm (ms)':>11} | {'Speedup':>9}")
-        print("-" * 86)
+        print("\n" + "=" * 90)
+        print(f" [DONE] VComm {args.num_nodes}x{args.gpus_per_node} ({world_size} GPUs) K=1 Resume Breakdown vs {up_tag}")
+        print("=" * 90)
+        print(f"{'Stage':<30} | {up_tag:>18} | {'VComm (ms)':>11} | {'Speedup':>9}")
+        print("-" * 90)
         for name, uk, vk in [
             ("Stage 1: Local VMM+MR+NVLS", "R1", "R1_ms"),
             ("Stage 2+3: Meta Exchange",   "R2_3", "R2_3_ms"),
@@ -681,18 +1050,18 @@ def main() -> None:
             ("Stage 5: Final Barrier",     "R5", "R5_ms"),
             ("Resume Total",               "R_TOT", "R_TOT_ms"),
         ]:
-            uv = UPSTREAM_REF[uk]
+            uv = up_ref[uk]
             vv = k1_chosen[vk]
             sp = uv / max(vv, 1e-6)
-            print(f"{name:<30} | {uv:13.2f} | {vv:11.2f} | {sp:8.1f}x")
-        print("-" * 86)
+            print(f"{name:<30} | {uv:18.2f} | {vv:11.2f} | {sp:8.1f}x")
+        print("-" * 90)
         print(
-            f"Stage 4b Ioctls/Node: Upstream={up_ioctls} (8x57) vs VComm={vc_ioctls} (8x{vc_r4b_cnt}) -> "
-            f"{up_ioctls / max(vc_ioctls, 1):.1f}x fewer"
+            f"Stage 4b Ioctls/Node: Upstream={up_ioctls} ({args.gpus_per_node}x{int(up_ref['R4b_cnt'])}) vs "
+            f"VComm={vc_ioctls} ({args.gpus_per_node}x{vc_r4b_cnt}) -> {up_ioctls / max(vc_ioctls, 1):.1f}x fewer"
         )
         print(
-            f"Stage 4b Per-Op Avg : Upstream={UPSTREAM_REF['R4b_avg']:.2f} ms vs VComm={k1_chosen['R4b_avg_ms']:.2f} ms "
-            f"(max={k1_chosen['R4b_max_ms']:.2f} ms, cluster_max={k1_cluster_max_r4b_op:.2f} ms)"
+            f"Stage 4b Per-Op Avg : Upstream={up_ref['R4b_avg']:.2f} ms (max={up_ref['R4b_max']:.2f}) vs "
+            f"VComm={k1_chosen['R4b_avg_ms']:.2f} ms (max={k1_chosen['R4b_max_ms']:.2f}, cluster_max={k1_cluster_max_r4b_op:.2f})"
         )
         if k1_summary:
             print(
@@ -700,7 +1069,7 @@ def main() -> None:
                 f"Reclaimed={k1_summary['reclaimed_hbm_mb']:.1f} MB ({k1_summary['reclaim_pct']:.2f}%) | "
                 f"Residual={k1_summary['residual_hbm_mb']:.1f} MB"
             )
-        print("=" * 86)
+        print("=" * 90)
         print("\n--- Copy-Paste into local `plot_resume_breakdown.py` ---")
         print(
             f"VCOMM_DATA = {{\n"
@@ -719,7 +1088,10 @@ def main() -> None:
             f"    \"reclaimed_mb\": {(k1_summary['reclaimed_hbm_mb'] if k1_summary else 0.0):.1f},\n"
             f"}}"
         )
-        print(f"\nSaved files:\n  - {k1_csv}\n  - {raw_csv}\n  - {summ_csv}\n  - {meta_json}", flush=True)
+        saved_list = [f"  - {k1_csv}", f"  - {raw_csv}", f"  - {summ_csv}", f"  - {meta_json}"]
+        if upstream_csv_path:
+            saved_list.insert(0, f"  - {upstream_csv_path}")
+        print("\nSaved files:\n" + "\n".join(saved_list), flush=True)
 
         # Try auto-plotting right on the server if matplotlib is installed
         plotter = SCRIPT_DIR / "plot_resume_breakdown.py"
@@ -731,6 +1103,8 @@ def main() -> None:
                     "--vcomm-meta", str(meta_json),
                     "--out-dir", str(fig_dir),
                 ]
+                if upstream_csv_path:
+                    cmd.extend(["--upstream-csv", str(upstream_csv_path)])
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
                 if proc.returncode == 0:
                     print(proc.stdout.strip(), flush=True)

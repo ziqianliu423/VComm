@@ -11,14 +11,14 @@
 #   - Stage 5  (R5)  : Final Global Barrier (0xCAFE) Straggler Wait
 #
 # Usage on Master Node 0:
-#   # 4x8 H20 (32 GPUs, default):
-#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh --num-nodes 4
+#   # 2x8 H20 (16 GPUs, default — auto-runs both Upstream NCCL 2.32.7 & VComm apples-to-apples!):
+#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh
 #
-#   # 2x8 H20 (16 GPUs):
-#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh --num-nodes 2
+#   # 4x8 H20 (32 GPUs):
+#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh 4
 #
-#   # Also collect VComm K=1,2,4,8 scaling:
-#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh --num-nodes 4 --k-list 1,2,4,8
+#   # Also collect VComm K=1,2,4,8 scaling on 2x8 (16 GPUs):
+#   bash scripts/h20_32gpu/run_vcomm_resume_breakdown.sh 2 --k-list 1,2,4,8
 # ==============================================================================
 
 set -euo pipefail
@@ -51,7 +51,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-export NUM_NODES="${NUM_NODES_ARG:-${NUM_NODES:-4}}"
+export NUM_NODES="${NUM_NODES_ARG:-${NUM_NODES:-2}}"
 
 detect_local_ip() {
   local ip=""

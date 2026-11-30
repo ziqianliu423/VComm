@@ -422,6 +422,8 @@ def main() -> None:
         world_size = int(meta.get("world_size", world_size))
         if meta.get("k1_summary") and meta["k1_summary"].get("reclaim_pct") is not None:
             vc_stats["reclaim_pct"] = float(meta["k1_summary"]["reclaim_pct"])
+        if meta.get("upstream_summary") and meta["upstream_summary"].get("reclaim_pct") is not None:
+            up_stats["reclaim_pct"] = float(meta["upstream_summary"]["reclaim_pct"])
         if meta.get("uncontended_1n2g_r4b_avg_ms"):
             uncontended_ms = float(meta["uncontended_1n2g_r4b_avg_ms"])
 

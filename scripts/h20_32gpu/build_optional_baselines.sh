@@ -51,6 +51,9 @@ if [ ! -f "${BUNDLE_DIR}/amem/libamem_nccl.so.1" ]; then
       git -C "${TMP_AMEM}/nccl" apply "${PATCH_FILE}" || true
     fi
     sed -i 's|/var/run/gmm_lock|/tmp/gmm_lock|g' $(grep -rl '/var/run/gmm_lock' "${TMP_AMEM}" 2>/dev/null || true) 2>/dev/null || true
+    if [ -f "${TMP_AMEM}/nccl/makefiles/common.mk" ]; then
+      sed -i 's/-std=c++11/-std=c++17/g; s/-std=c++14/-std=c++17/g' "${TMP_AMEM}/nccl/makefiles/common.mk" || true
+    fi
     make -C "${TMP_AMEM}/nccl" -j "${JOBS}" src.build CUDA_HOME="${CUDA_HOME}" NVCC_GENCODE="${NVCC_GENCODE}"
     cp -f "${TMP_AMEM}/nccl/build/lib/libnccl.so"* "${BUNDLE_DIR}/amem/"
     # Build AMem plugin library

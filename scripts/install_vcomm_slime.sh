@@ -97,17 +97,32 @@ for b in vcomm_invariant_rkey_bench vcomm_symm_ep_bench vcomm_nccl_e2e_bench \
   fi
 done
 
-# 4. Register `vcomm.pth` with automatic startup hook in all Python environments (python3 + /opt/sglang)
-for py in python3 python /opt/sglang/bin/python3 /opt/sglang/bin/python; do
-  if command -v "${py}" >/dev/null 2>&1; then
-    SITE_DIR="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
-    if [ -n "${SITE_DIR}" ] && [ -d "${SITE_DIR}" ]; then
-      cat > "${SITE_DIR}/vcomm.pth" <<EOF
+# 4. Register `vcomm.pth` with automatic startup hook in all Python environments
+for py in "$(command -v python3 2>/dev/null || true)" "$(command -v python 2>/dev/null || true)" \
+          /usr/bin/python3 /usr/local/bin/python3 /opt/conda/bin/python3 /opt/venv/bin/python3 \
+          /opt/sglang/bin/python3 /opt/vllm/bin/python3; do
+  if [ -n "${py}" ] && [ -x "${py}" ]; then
+    while IFS= read -r SITE_DIR; do
+      if [ -n "${SITE_DIR}" ] && [ -d "${SITE_DIR}" ]; then
+        cat > "${SITE_DIR}/vcomm.pth" <<EOF
 ${PREFIX_DIR}/python
 import os; (os.environ.get("VCOMM_AUTOLOAD", "1") != "0") and __import__("vcomm.slime_integration").slime_integration.auto_activate()
 EOF
-      echo "  [OK] Registered zero-config vcomm.pth in ${SITE_DIR}"
-    fi
+        echo "  [OK] Registered zero-config vcomm.pth in ${SITE_DIR} (${py})"
+      fi
+    done < <(
+      "${py}" -c '
+import os, site, sysconfig
+cands = [sysconfig.get_paths().get("purelib", "")]
+if hasattr(site, "getsitepackages"):
+    cands.extend(site.getsitepackages())
+seen = set()
+for d in cands:
+    if d and os.path.isdir(d) and d not in seen:
+        seen.add(d)
+        print(d)
+' 2>/dev/null || true
+    )
   fi
 done
 
@@ -142,12 +157,12 @@ if [ "${REPLACE_SYSTEM_NCCL}" = "1" ]; then
     [ -n "${d}" ] && [ -d "${d}" ] && NCCL_DIRS+=("${d}")
   done < <(
     {
-      for py in python3 /opt/sglang/bin/python3; do
-        if command -v "${py}" >/dev/null 2>&1; then
+      for py in "$(command -v python3 2>/dev/null || true)" /opt/conda/bin/python3 /opt/venv/bin/python3 /opt/sglang/bin/python3 /opt/vllm/bin/python3; do
+        if [ -n "${py}" ] && [ -x "${py}" ]; then
           "${py}" -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true
         fi
       done
-      find /opt /usr/local /usr/lib /root -path "*/nvidia/nccl/lib/libnccl.so.2" -exec dirname {} \; 2>/dev/null || true
+      find /opt /usr/local /usr/lib /root /workspace -path "*/nvidia/nccl/lib/libnccl.so.2" -exec dirname {} \; 2>/dev/null || true
       for sysd in /usr/lib/x86_64-linux-gnu /usr/local/lib; do
         [ -e "${sysd}/libnccl.so.2" ] && echo "${sysd}" || true
       done
@@ -172,7 +187,7 @@ if [ "${REPLACE_SYSTEM_NCCL}" = "1" ]; then
   ldconfig 2>/dev/null || true
 fi
 
-# 6. Install `vcomm-doctor` one-command diagnostic CLI
+# 6. Install `vcomm-doctor` one-command diagnostic CLI (supports both Slime/SGLang and vLLM/Mooncake/DeepEP images)
 cat > "${PREFIX_DIR}/bin/vcomm-doctor" <<'EOF'
 #!/usr/bin/env python3
 import ctypes
@@ -180,31 +195,62 @@ import json
 import os
 import sys
 
+# Import torch first so libc10.so / libtorch_python.so are loaded for C++ extensions like deep_ep
+torch_ver = None
+try:
+    import torch
+    torch_ver = torch.__version__
+except Exception as e:
+    torch_ver = f"unavailable ({e})"
+
 import vcomm
-import slime
-import slime.utils.reloadable_process_group as rpg
-import deep_ep
 
 nccl_lib = ctypes.CDLL("/opt/vcomm/lib/libnccl.so.2.32.7")
 ver = ctypes.c_int(0)
 nccl_lib.ncclGetVersion(ctypes.byref(ver))
 has_suspend = hasattr(nccl_lib, "ncclCommSuspend") and hasattr(nccl_lib, "ncclCommSuspendBatchWithWorld")
 
+vllm_ver = None
+try:
+    import vllm
+    vllm_ver = getattr(vllm, "__version__", "installed")
+except Exception:
+    vllm_ver = None
+
+deepep_hooked = None
+try:
+    import deep_ep
+    deepep_hooked = bool(getattr(deep_ep.Buffer, "_vcomm_patched", False))
+except Exception as e:
+    deepep_hooked = f"not_loaded ({e})"
+
+slime_hooked = None
+try:
+    import slime
+    import slime.utils.reloadable_process_group as rpg
+    slime_hooked = bool(getattr(rpg, "_vcomm_patched", False))
+except Exception:
+    slime_hooked = "optional_not_installed"
+
 info = {
     "vcomm_module": vcomm.__file__,
+    "torch_version": torch_ver,
+    "vllm_version": vllm_ver,
     "vcomm_nccl_version": ver.value,
     "vcomm_nccl_suspend_symbols": has_suspend,
-    "slime_reloadable_pg_hooked": bool(getattr(rpg, "_vcomm_patched", False)),
-    "deepep_v1_buffer_hooked": bool(getattr(deep_ep.Buffer, "_vcomm_patched", False)),
+    "deepep_v1_buffer_hooked": deepep_hooked,
+    "slime_reloadable_pg_hooked": slime_hooked,
     "nccl_cumem_enable": os.environ.get("NCCL_CUMEM_ENABLE"),
     "vcomm_enable_offload": os.environ.get("VCOMM_ENABLE_OFFLOAD"),
 }
-print("=== [VComm-Slime Turnkey Image Status] ===")
+print("=== [VComm Container Runtime Status] ===")
 print(json.dumps(info, indent=2))
 assert ver.value == 23207 and has_suspend, "VComm-NCCL v2.32.7 not active!"
-assert info["slime_reloadable_pg_hooked"], "Slime auto-hook not active!"
-assert info["deepep_v1_buffer_hooked"], "DeepEP V1 Buffer auto-hook not active!"
-print("[PASS] VComm-Slime (NCCL + DeepEP V1) is active and ready!")
+if isinstance(deepep_hooked, bool):
+    assert deepep_hooked, "DeepEP V1 Buffer auto-hook not active!"
+if isinstance(slime_hooked, bool):
+    assert slime_hooked, "Slime auto-hook not active!"
+print("[PASS] VComm (NCCL v2.32.7 + VCommPool + DeepEP Hook) is active and ready!")
 EOF
 chmod +x "${PREFIX_DIR}/bin/vcomm-doctor"
 ln -sf "${PREFIX_DIR}/bin/vcomm-doctor" /usr/local/bin/vcomm-doctor

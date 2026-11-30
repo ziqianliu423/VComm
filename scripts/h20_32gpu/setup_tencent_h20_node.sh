@@ -1,28 +1,29 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# One-Click In-Container Environment Setup for Tencent 4x8 H20 (TENCENT64) Nodes
+# One-Click In-Container VComm Environment Setup for Tencent H20 (TENCENT64)
 #
-# Run inside `slimerl/slime:latest-cu129` container on EACH of the 4 H20 nodes:
-#   bash scripts/h20_32gpu/setup_tencent_h20_node.sh [--with-baselines]
+# Built and tested for:
+#   mirrors.tencent.com/xianyanxie/vllm-v023-mooncake-deepep:cu129-torch211-20261012
+# (Also compatible with PyTorch / SGLang / Slime CUDA 12.9 H20 containers)
 #
-# What it configures (zero files left dirty inside the VComm git repo):
-#   1. Configures Tencent internal GitHub mirror (`https://mirrors.tencent.com/github.com/`)
-#   2. Ensures `/root/slime` is present and registered via `00_slime.pth`
-#   3. Cleanly builds & installs VComm (`libvcomm_pool.so`, `VComm-NCCL 2.32.7`,
-#      `libvcomm_pg_hook.so`, `libvcomm_symm_ep.so`) into `/opt/vcomm`
-#   4. Writes `/etc/profile.d/vcomm.sh` with H20 8-Rail RoCEv2 (`mlx5_bond_1..8`,
-#      `GID=3`, `TC=160`, `NCCL_NET_PLUGIN=none`) and external `VCOMM_OUT_DIR`
-#   5. Optionally builds `Upstream NCCL 2.32.7` + `Ant AMem` into `/opt/vcomm_baselines`
-#   6. Verifies `vcomm-doctor`, 8x H20 CUDA visibility, RDMA NICs, and `ulimit -l`
+# Usage (run inside container on EACH H20 node):
+#   bash scripts/h20_32gpu/setup_tencent_h20_node.sh [--with-baselines] [--node-rank=0]
+#
+# Options:
+#   --with-baselines   Also compile Upstream NCCL 2.32.7 & Ant AMem into /opt/vcomm_baselines
+#   --with-slime       Also clone THUDM/slime into /root/slime if not present
+#   --node-rank=N      Tag shell prompt as [Node-N IP] so multi-node terminals never mix up
 # ==============================================================================
 
 set -euo pipefail
 
 WITH_BASELINES=0
+WITH_SLIME=0
 NODE_TAG=""
 for arg in "$@"; do
   case "${arg}" in
     --with-baselines) WITH_BASELINES=1 ;;
+    --with-slime)     WITH_SLIME=1 ;;
     --node-rank=*)    NODE_TAG="${arg#*=}" ;;
   esac
 done
@@ -31,37 +32,79 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 
-echo "=== [1/6] Configuring Tencent GitHub Mirror & External Output Directory ==="
+echo "=== [1/6] Configuring Tencent Mirrors & Checking Build Dependencies ==="
 git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
 mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
-echo "=== [2/6] Checking GPU, InfiniBand/RoCE Devices & Locked Memory Limit ==="
+NEED_PKGS=()
+command -v git >/dev/null 2>&1   || NEED_PKGS+=("git" "ca-certificates")
+command -v make >/dev/null 2>&1  || NEED_PKGS+=("make")
+command -v g++ >/dev/null 2>&1   || NEED_PKGS+=("g++")
+if [ "${WITH_BASELINES}" = "1" ] && ! command -v cmake >/dev/null 2>&1; then
+  NEED_PKGS+=("cmake")
+fi
+if [ ! -f /usr/include/infiniband/mlx5dv.h ] || [ ! -f /usr/include/infiniband/verbs.h ]; then
+  NEED_PKGS+=("libibverbs-dev" "rdma-core" "ibverbs-providers")
+fi
+
+if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
+  echo "  Installing missing system packages via Tencent Ubuntu mirror: ${NEED_PKGS[*]} ..."
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+    if [ -f "$f" ]; then
+      sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
+    fi
+  done
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update && apt-get install -y --no-install-recommends "${NEED_PKGS[@]}" && rm -rf /var/lib/apt/lists/*
+fi
+
+echo "=== [2/6] Checking CUDA, 8x H20 GPUs, InfiniBand/RoCE Devices & memlock ==="
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+if [ ! -x "${CUDA_HOME}/bin/nvcc" ]; then
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
+    if [ -x "${cand}/bin/nvcc" ]; then
+      CUDA_HOME="${cand}"
+      break
+    fi
+  done
+fi
+export CUDA_HOME
+echo "  CUDA_HOME=${CUDA_HOME} ($("${CUDA_HOME}/bin/nvcc" --version | awk '/release/ {print $5}' | tr -d ,))"
+
+PY_BIN="$(command -v python3)"
+PY_BIN_DIR="$(dirname "${PY_BIN}")"
+echo "  Python=${PY_BIN} ($(python3 --version 2>&1))"
+
 nvidia-smi -L | head -n 8
 ls /dev/infiniband/uverbs* >/dev/null
 ulimit -l unlimited 2>/dev/null || true
 echo "  memlock ulimit: $(ulimit -l)"
 
-echo "=== [3/6] Ensuring THUDM/slime is Installed & Registered in Python ==="
+echo "=== [3/6] Checking Optional Framework Hooks (vLLM / DeepEP / Slime) ==="
 SLIME_RPG="$(find /sgl-workspace /root /opt /workspace -maxdepth 4 -path "*/slime/utils/reloadable_process_group.py" 2>/dev/null | head -n 1 || true)"
+if [ -z "${SLIME_RPG}" ] && [ "${WITH_SLIME}" = "1" ]; then
+  rm -rf /root/slime
+  git clone --depth 1 https://github.com/THUDM/slime.git /root/slime
+  SLIME_RPG="/root/slime/slime/utils/reloadable_process_group.py"
+fi
 if [ -n "${SLIME_RPG}" ]; then
   SLIME_ROOT="$(cd "$(dirname "${SLIME_RPG}")/../.." && pwd)"
   [ -e /root/slime ] || ln -s "${SLIME_ROOT}" /root/slime
+  PY_DIST="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+  echo "${SLIME_ROOT}" > "${PY_DIST}/00_slime.pth"
+  echo "  [OK] Registered existing Slime at ${SLIME_ROOT}"
 else
-  rm -rf /root/slime
-  git clone --depth 1 https://github.com/THUDM/slime.git /root/slime
-  SLIME_ROOT="/root/slime"
+  echo "  [OK] Running in vLLM + Mooncake + DeepEP mode (no Slime image dependency)"
 fi
-PY_DIST="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-echo "${SLIME_ROOT}" > "${PY_DIST}/00_slime.pth"
-echo "  [OK] Registered ${SLIME_ROOT} -> ${PY_DIST}/00_slime.pth"
 
-echo "=== [4/6] Building & Installing VComm-Slime (Hopper sm_90) -> /opt/vcomm ==="
+echo "=== [4/6] Building & Installing VComm (Hopper sm_90) -> /opt/vcomm ==="
 cd "${REPO_ROOT}"
 rm -rf vcomm_pool/build python/vcomm/lib vcomm_nccl/build/lib/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
-make -C vcomm_pool all GPU_ARCH=sm_90
+make -C vcomm_pool all CUDA_HOME="${CUDA_HOME}" GPU_ARCH=sm_90
 mkdir -p vcomm_nccl/build/lib
 cp -f vcomm_pool/build/libvcomm_pool.so vcomm_nccl/build/lib/libvcomm_pool.so
 
+CUDA_HOME="${CUDA_HOME}" \
 GPU_ARCH=sm_90 \
 PREFIX_DIR=/opt/vcomm \
 REPLACE_SYSTEM_NCCL=1 \
@@ -69,14 +112,14 @@ CLEAN_BUILD_OBJS=1 \
 JOBS="$(nproc 2>/dev/null || echo 32)" \
   bash "${REPO_ROOT}/scripts/install_vcomm_slime.sh"
 
-echo "=== [5/6] Writing /etc/profile.d/vcomm.sh (H20 8-Rail RoCEv2 + VComm Env) ==="
+echo "=== [5/6] Writing /etc/profile.d/vcomm.sh (vLLM + DeepEP + H20 8-Rail RoCEv2) ==="
 MY_IP="$(ip -4 -o addr show bond1 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || hostname -I | awk '{print $1}')"
 SOCK_IF="bond1"
 if ! ip link show bond1 >/dev/null 2>&1; then
   SOCK_IF="$(ip -4 -o addr show | awk -v ip="${MY_IP}" '$4 ~ ip {print $2; exit}')"
 fi
 
-# Auto-detect bonded RoCEv2 data-plane HCAs (exclude mlx5_bond_0 management bond)
+# Auto-detect bonded RoCEv2 data-plane HCAs (exclude mlx5_bond_0 management bond & non-IPv4 SR-IOV slaves)
 BOND_HCAS="$(for d in /sys/class/infiniband/mlx5_bond_*; do
   [ -d "$d" ] || continue
   b="$(basename "$d")"
@@ -88,11 +131,13 @@ done | sort -V | paste -sd, -)"
 IB_HCA_SPEC="${BOND_HCAS:+=}${BOND_HCAS}"
 
 cat > /etc/profile.d/vcomm.sh <<EOF
+export CUDA_HOME=${CUDA_HOME}
 export VCOMM_HOME=/opt/vcomm
 export VCOMM_LIB_DIR=/opt/vcomm/lib
 export VCOMM_PG_HOOK_LIB=/opt/vcomm/lib/libvcomm_pg_hook.so
 export VCOMM_NCCL_LIB=/opt/vcomm/lib/libnccl.so.2.32.7
 export VCOMM_SYMM_EP_LIB=/opt/vcomm/lib/libvcomm_symm_ep.so
+export VLLM_NCCL_SO_PATH=/opt/vcomm/lib/libnccl.so.2.32.7
 export VCOMM_ENABLE_OFFLOAD=1
 export VCOMM_AUTOLOAD=1
 export VCOMM_POOL_ENABLE_OFFLOAD=1
@@ -113,8 +158,8 @@ export NCCL_IB_TC=160
 export NCCL_IB_QPS_PER_CONNECTION=4
 export PYTHONDONTWRITEBYTECODE=1
 export VCOMM_OUT_DIR=${OUT_DIR}
-export LD_LIBRARY_PATH=/opt/vcomm/lib:\${LD_LIBRARY_PATH:-}
-export PATH=/opt/vcomm/bin:\${PATH}
+export LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_HOME}/lib64:\${LD_LIBRARY_PATH:-}
+export PATH=/opt/vcomm/bin:${PY_BIN_DIR}:${CUDA_HOME}/bin:\${PATH}
 EOF
 
 if [ -n "${IB_HCA_SPEC}" ]; then
@@ -132,10 +177,19 @@ source /etc/profile.d/vcomm.sh
 
 if [ "${WITH_BASELINES}" = "1" ]; then
   echo "=== [Optional] Building Upstream NCCL 2.32.7 + Ant AMem -> /opt/vcomm_baselines ==="
-  GPU_ARCH=sm_90 bash "${REPO_ROOT}/scripts/h20_32gpu/build_optional_baselines.sh"
+  CUDA_HOME="${CUDA_HOME}" GPU_ARCH=sm_90 bash "${REPO_ROOT}/scripts/h20_32gpu/build_optional_baselines.sh"
 fi
 
-echo "=== [6/6] Running Final Verification (vcomm-doctor + PyTorch 8x H20 Check) ==="
+echo "=== [6/6] Running Final Verification (vcomm-doctor + PyTorch/vLLM/DeepEP 8x H20 Check) ==="
 vcomm-doctor
-python3 -c "import torch; print('Torch:', torch.__version__, 'CUDA_avail:', torch.cuda.is_available(), 'GPUs:', torch.cuda.device_count())"
-echo "=== [DONE] Node ${MY_IP} (${SOCK_IF}, HCAs=${IB_HCA_SPEC:-auto}) is 100% ready! ==="
+python3 -c '
+import torch
+print("Torch:", torch.__version__, "| CUDA_avail:", torch.cuda.is_available(), "| GPUs:", torch.cuda.device_count())
+for pkg in ("vllm", "deep_ep", "mooncake"):
+    try:
+        m = __import__(pkg)
+        print(f"  [OK] {pkg}:", getattr(m, "__version__", getattr(m, "__file__", "loaded")))
+    except Exception as e:
+        print(f"  [INFO] {pkg}: {e}")
+'
+echo "=== [DONE] Container on ${MY_IP} (${SOCK_IF}, HCAs=${IB_HCA_SPEC:-auto}) is 100% ready! ==="

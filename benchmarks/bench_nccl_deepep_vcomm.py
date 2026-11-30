@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc
 import json
 import os
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -51,6 +53,8 @@ def detect_loaded_libs() -> Dict[str, Any]:
         "ld_preload": os.environ.get("LD_PRELOAD", ""),
         "vcomm_autoload": os.environ.get("VCOMM_AUTOLOAD", ""),
         "vcomm_enable_offload": os.environ.get("VCOMM_ENABLE_OFFLOAD", ""),
+        "nccl_profiler_plugin": os.environ.get("NCCL_PROFILER_PLUGIN", ""),
+        "nccl_cumem_enable": os.environ.get("NCCL_CUMEM_ENABLE", ""),
     }
 
 
@@ -65,15 +69,32 @@ def bench_nccl_allreduce(
     sizes_mb: List[float],
     warmup: int,
     iters: int,
+    trials: int,
     device: Any,
+    local_rank: int,
     world_size: int,
     rank: int,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Any]]:
     import torch
     import torch.distributed as dist
 
-    results: List[Dict[str, float]] = []
+    results: List[Dict[str, Any]] = []
     bus_factor = 2.0 * (world_size - 1) / float(world_size) if world_size > 1 else 1.0
+    num_trials = max(1, int(trials))
+
+    # Global pre-warmup across small + medium message sizes so NCCL Tree/NVLS/Ring channels,
+    # RoCE QPs, and PyTorch allocator caches are fully hot before measuring the first point.
+    for pre_mb in (1.0, 32.0):
+        pre_numel = max(1, int(round(pre_mb * 1024 * 1024)) // 2)
+        pre_buf = torch.zeros((pre_numel,), dtype=torch.bfloat16, device=device)
+        pre_works = [dist.all_reduce(pre_buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(10)]
+        pre_works[-1].wait()
+        torch.cuda.synchronize(device)
+        for w in pre_works[:-1]:
+            w.wait()
+        del pre_works, pre_buf
+    dist.barrier(device_ids=[local_rank])
+    torch.cuda.synchronize(device)
 
     for mb in sizes_mb:
         msg_bytes = int(round(mb * 1024 * 1024))
@@ -81,31 +102,62 @@ def bench_nccl_allreduce(
         actual_bytes = numel * 2
         buf = torch.zeros((numel,), dtype=torch.bfloat16, device=device)
 
-        for _ in range(warmup):
-            dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+        # Adaptive warmup & iters so small/medium messages span >= 10 ms per trial (immune to micro-jitter)
+        eff_warmup = max(warmup, 20 if mb <= 32.0 else 10)
+        if mb <= 8.0:
+            eff_iters = max(iters, 80)
+        elif mb <= 32.0:
+            eff_iters = max(iters, 40)
+        else:
+            eff_iters = max(iters, 20)
+
+        w_works = [dist.all_reduce(buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(eff_warmup)]
+        w_works[-1].wait()
         torch.cuda.synchronize(device)
-        dist.barrier()
+        for w in w_works[:-1]:
+            w.wait()
+        del w_works
 
-        start_ev = torch.cuda.Event(enable_timing=True)
-        end_ev = torch.cuda.Event(enable_timing=True)
-        start_ev.record()
-        for _ in range(iters):
-            dist.all_reduce(buf, op=dist.ReduceOp.SUM)
-        end_ev.record()
-        torch.cuda.synchronize(device)
+        trial_ms_list: List[float] = []
+        gc.collect()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(num_trials):
+                dist.barrier(device_ids=[local_rank])
+                torch.cuda.synchronize(device)
 
-        local_ms = float(start_ev.elapsed_time(end_ev)) / float(iters)
-        t_tensor = torch.tensor([local_ms], dtype=torch.float64, device=device)
-        dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX)
-        avg_ms = float(t_tensor.item())
+                start_ev = torch.cuda.Event(enable_timing=True)
+                end_ev = torch.cuda.Event(enable_timing=True)
+                start_ev.record()
+                works = [dist.all_reduce(buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(eff_iters)]
+                works[-1].wait()
+                end_ev.record()
+                torch.cuda.synchronize(device)
+                for w in works[:-1]:
+                    w.wait()
+                del works
 
-        algbw = (actual_bytes / (avg_ms * 1e-3)) / 1e9
+                local_ms = float(start_ev.elapsed_time(end_ev)) / float(eff_iters)
+                t_tensor = torch.tensor([local_ms], dtype=torch.float64, device=device)
+                dist.all_reduce(t_tensor, op=dist.ReduceOp.MAX)
+                trial_ms_list.append(float(t_tensor.item()))
+        finally:
+            if was_gc:
+                gc.enable()
+
+        avg_ms = float(statistics.median(trial_ms_list))
+        algbw = (actual_bytes / (avg_ms * 1e-3)) / 1e9 if avg_ms > 0 else 0.0
         busbw = algbw * bus_factor
         results.append(
             {
                 "size_mb": float(mb),
                 "bytes": float(actual_bytes),
                 "avg_ms": round(avg_ms, 4),
+                "min_ms": round(min(trial_ms_list), 4),
+                "max_ms": round(max(trial_ms_list), 4),
+                "trials_ms": [round(v, 4) for v in trial_ms_list],
+                "eff_iters": int(eff_iters),
                 "algbw_gbps": round(algbw, 2),
                 "busbw_gbps": round(busbw, 2),
             }
@@ -123,16 +175,19 @@ def bench_deepep(
     num_topk: int,
     warmup: int,
     iters: int,
+    trials: int,
     device: Any,
+    local_rank: int,
     world_size: int,
     rank: int,
     topk_dtype: Any,
-) -> List[Dict[str, float]]:
+) -> List[Dict[str, Any]]:
     import torch
     import torch.distributed as dist
 
-    results: List[Dict[str, float]] = []
+    results: List[Dict[str, Any]] = []
     experts_per_rank = max(1, num_experts // world_size)
+    num_trials = max(1, int(trials))
 
     for num_tokens in token_counts:
         x = torch.randn((num_tokens, hidden_size), dtype=torch.bfloat16, device=device)
@@ -158,40 +213,60 @@ def bench_deepep(
         torch.cuda.synchronize(device)
         assert torch.isfinite(comb_x).all(), f"DeepEP combine produced non-finite values for tokens={num_tokens}"
 
+        eff_warmup = max(warmup, 10)
+        eff_iters = max(iters, 20) if num_tokens <= 512 else max(min(iters, 20), 10)
+
         # Warmup data-plane dispatch & combine
-        for _ in range(warmup):
+        for _ in range(eff_warmup):
             rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
             _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
         torch.cuda.synchronize(device)
-        dist.barrier()
 
-        # Time Dispatch
-        ev_d0 = torch.cuda.Event(enable_timing=True)
-        ev_d1 = torch.cuda.Event(enable_timing=True)
-        ev_d0.record()
+        disp_trials: List[float] = []
+        comb_trials: List[float] = []
         last_rx = recv_x
-        for _ in range(iters):
-            last_rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
-        ev_d1.record()
-        torch.cuda.synchronize(device)
-        d_local_ms = float(ev_d0.elapsed_time(ev_d1)) / float(iters)
 
-        dist.barrier()
+        gc.collect()
+        was_gc = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(num_trials):
+                dist.barrier(device_ids=[local_rank])
+                torch.cuda.synchronize(device)
 
-        # Time Combine
-        ev_c0 = torch.cuda.Event(enable_timing=True)
-        ev_c1 = torch.cuda.Event(enable_timing=True)
-        ev_c0.record()
-        for _ in range(iters):
-            _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w)
-        ev_c1.record()
-        torch.cuda.synchronize(device)
-        c_local_ms = float(ev_c0.elapsed_time(ev_c1)) / float(iters)
+                # Time Dispatch
+                ev_d0 = torch.cuda.Event(enable_timing=True)
+                ev_d1 = torch.cuda.Event(enable_timing=True)
+                ev_d0.record()
+                for _ in range(eff_iters):
+                    last_rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
+                ev_d1.record()
+                torch.cuda.synchronize(device)
+                d_local_ms = float(ev_d0.elapsed_time(ev_d1)) / float(eff_iters)
 
-        t_vec = torch.tensor([d_local_ms, c_local_ms], dtype=torch.float64, device=device)
-        dist.all_reduce(t_vec, op=dist.ReduceOp.MAX)
-        disp_ms = float(t_vec[0].item())
-        comb_ms = float(t_vec[1].item())
+                dist.barrier(device_ids=[local_rank])
+                torch.cuda.synchronize(device)
+
+                # Time Combine
+                ev_c0 = torch.cuda.Event(enable_timing=True)
+                ev_c1 = torch.cuda.Event(enable_timing=True)
+                ev_c0.record()
+                for _ in range(eff_iters):
+                    _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w)
+                ev_c1.record()
+                torch.cuda.synchronize(device)
+                c_local_ms = float(ev_c0.elapsed_time(ev_c1)) / float(eff_iters)
+
+                t_vec = torch.tensor([d_local_ms, c_local_ms], dtype=torch.float64, device=device)
+                dist.all_reduce(t_vec, op=dist.ReduceOp.MAX)
+                disp_trials.append(float(t_vec[0].item()))
+                comb_trials.append(float(t_vec[1].item()))
+        finally:
+            if was_gc:
+                gc.enable()
+
+        disp_ms = float(statistics.median(disp_trials))
+        comb_ms = float(statistics.median(comb_trials))
         tot_ms = disp_ms + comb_ms
 
         # Effective bytes sent per rank on dispatch (each token sent to min(num_topk, world_size) distinct ranks)
@@ -210,6 +285,9 @@ def bench_deepep(
                 "dispatch_ms": round(disp_ms, 4),
                 "combine_ms": round(comb_ms, 4),
                 "total_ms": round(tot_ms, 4),
+                "disp_trials_ms": [round(v, 4) for v in disp_trials],
+                "comb_trials_ms": [round(v, 4) for v in comb_trials],
+                "eff_iters": int(eff_iters),
                 "dispatch_bw_gbps": round(disp_bw, 2),
                 "combine_bw_gbps": round(comb_bw, 2),
                 "total_bw_gbps": round(tot_bw, 2),
@@ -404,8 +482,9 @@ def main() -> None:
     parser.add_argument("--topk", type=int, default=4)
     parser.add_argument("--nvl-mb", type=int, default=256)
     parser.add_argument("--rdma-mb", type=int, default=512)
-    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=20)
+    parser.add_argument("--trials", type=int, default=5, help="Number of independent trials per point (median reported)")
     parser.add_argument("--skip-deepep", action="store_true")
     parser.add_argument("--no-offload-cycle", action="store_true")
     parser.add_argument("--out-json", type=str, default="")
@@ -449,7 +528,9 @@ def main() -> None:
     del probe
 
     # 1. Steady-state NCCL AllReduce
-    nccl_res = bench_nccl_allreduce(sizes_mb, args.warmup, args.iters, device, world_size, rank)
+    nccl_res = bench_nccl_allreduce(
+        sizes_mb, args.warmup, args.iters, args.trials, device, local_rank, world_size, rank
+    )
 
     # 2. Steady-state DeepEP V1 (auto NVLink for 1-node, Hybrid NVLink+RDMA for 2+ nodes)
     ep_buf = None
@@ -495,7 +576,9 @@ def main() -> None:
             args.topk,
             args.warmup,
             args.iters,
+            args.trials,
             device,
+            local_rank,
             world_size,
             rank,
             topk_dtype,
@@ -511,7 +594,8 @@ def main() -> None:
 
         vcomm_mgr = VCommColocatedManager(world_group=dist.group.WORLD, use_world_barrier=True)
         torch.cuda.synchronize(device)
-        dist.barrier()
+        dist.barrier(device_ids=[local_rank])
+        torch.cuda.synchronize(device)
         hbm_before = gpu_used_mb()
 
         off_res = vcomm_mgr.offload_actor(empty_cache=True)
@@ -535,7 +619,9 @@ def main() -> None:
             "va_invariant": bool(on_res.get("all_vas_invariant", True)),
         }
 
-        nccl_post_res = bench_nccl_allreduce(sizes_mb, args.warmup, args.iters, device, world_size, rank)
+        nccl_post_res = bench_nccl_allreduce(
+            sizes_mb, args.warmup, args.iters, args.trials, device, local_rank, world_size, rank
+        )
         if ep_buf is not None:
             ep_post_res = bench_deepep(
                 ep_buf,
@@ -545,7 +631,9 @@ def main() -> None:
                 args.topk,
                 args.warmup,
                 args.iters,
+                args.trials,
                 device,
+                local_rank,
                 world_size,
                 rank,
                 topk_dtype,

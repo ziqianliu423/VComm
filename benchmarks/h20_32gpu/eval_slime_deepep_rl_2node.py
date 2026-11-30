@@ -1831,6 +1831,8 @@ def main() -> None:
         "NCCL_MNNVL_ENABLE",
         "NCCL_NET_GDR_LEVEL",
         "NCCL_CUMEM_ENABLE",
+        "NCCL_DEBUG",
+        "NCCL_DEBUG_SUBSYS",
         "NVSHMEM_IB_ENABLE_IBGDA",
         "NVSHMEM_IB_GID_INDEX",
         "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME",

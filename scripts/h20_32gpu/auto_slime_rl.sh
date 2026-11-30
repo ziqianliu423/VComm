@@ -73,7 +73,7 @@ fi
 
 GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
 [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
-RAY_PORT="${RAY_HEAD_PORT:-6379}"
+RAY_PORT="${RAY_HEAD_PORT:-6389}"
 OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
@@ -91,6 +91,21 @@ else
 fi
 
 git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
+
+# 0. Automatically release any leftover GPU compute & Ray/Torch processes before starting
+echo "=== [0/4] 自动清理残留 GPU / Ray / Torch 进程 (Node-${NODE_TAG}: ${MY_IP}) ==="
+ray stop --force >/dev/null 2>&1 || true
+pkill -9 -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true
+GPU_PIDS="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
+if [ -n "${GPU_PIDS}" ]; then
+  echo "  [CLEAN] 发现残留 GPU 进程，强制释放: $(echo "${GPU_PIDS}" | tr '\n' ' ')"
+  for gp in ${GPU_PIDS}; do
+    [ "${gp}" = "$$" ] && continue
+    [ "${gp}" = "${PPID:-0}" ] && continue
+    kill -9 "${gp}" 2>/dev/null || true
+  done
+  sleep 2
+fi
 
 # 1. Ensure VComm is installed & synced with latest scripts
 if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || [ ! -f /etc/profile.d/vcomm.sh ]; then
@@ -273,7 +288,7 @@ echo "========================================================================"
 echo ">>> 主节点 Ray Head 已就绪！本机主节点 IP: ${MASTER_IP} (共 ${NUM_NODES} 台机器 = ${EXPECTED_GPUS} 卡)"
 echo ">>> 请去另外 $((NUM_NODES - 1)) 台从节点的容器里，整行复制粘贴下面这条命令："
 echo "------------------------------------------------------------------------"
-echo "git config --global url.\"https://mirrors.tencent.com/github.com/\".insteadOf \"https://github.com/\" && mkdir -p /root/workspace && cd /root/workspace && ([ -d VComm ] || git clone https://github.com/ziqianliu423/VComm.git) && cd VComm && git fetch origin main && git reset --hard origin/main && bash scripts/h20_32gpu/auto_slime_rl.sh worker ${MASTER_IP}"
+echo "git config --global url.\"https://mirrors.tencent.com/github.com/\".insteadOf \"https://github.com/\" && mkdir -p /root/workspace && cd /root/workspace && ([ -d VComm ] || git clone https://github.com/ziqianliu423/VComm.git) && cd VComm && git fetch origin main && git reset --hard origin/main && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/auto_slime_rl.sh worker ${MASTER_IP}"
 echo "========================================================================"
 echo ">>> 等待所有 ${EXPECTED_GPUS} 张 H20 GPU 加入 Ray 集群..."
 

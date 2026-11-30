@@ -933,8 +933,17 @@ def run_tp1_rollout_kv_benchmark(
                     v_e = v_l[:, :, None, :, :].expand(bsz, num_kv_heads, grp, ctx_len, head_dim).reshape(bsz, num_heads, ctx_len, head_dim)
                     _ = F.scaled_dot_product_attention(q_dec, k_e, v_e)
                 e_base = base + attn_elems
-                w_exp = rollout_tp1_wt[e_base : e_base + exp_elems].view(exp_rows, hidden_size)
-                _ = F.linear(h_dec, w_exp)
+                # Chunk active expert GEMMs into <=16-expert slices (<=36,864 rows) for clean Hopper cuBLASLt paths
+                rem_e = e_act
+                cur_off = e_base
+                while rem_e > 0:
+                    blk_e = min(rem_e, 16)
+                    blk_rows = blk_e * per_exp_cols
+                    blk_elems = blk_rows * hidden_size
+                    w_exp = rollout_tp1_wt[cur_off : cur_off + blk_elems].view(blk_rows, hidden_size)
+                    _ = F.linear(h_dec, w_exp)
+                    cur_off += blk_elems
+                    rem_e -= blk_e
 
         for _ in range(1):
             _one_decode_step()
@@ -1280,6 +1289,19 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.orig_ep_rdma_va = self.ep_buf._vcomm_adapter._initial_rdma_ptr
         torch.cuda.synchronize()
         self.after_deepep_hbm_mb = gpu_used_mb()
+
+        # Prime cuBLAS/cuBLASLt & SDPA workspaces OUTSIDE torch_memory_saver so Rollout GEMMs
+        # never dereference a TMS-paused cuBLAS workspace while Train Actor is asleep!
+        with _tms_ctx(self.use_tms), torch.no_grad():
+            _pa = torch.ones((16, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
+            _pb = torch.ones((16384, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
+            _pc = F.linear(_pa, _pb)
+            _pq = torch.ones((1, 4, 1, int(args.head_dim)), dtype=torch.bfloat16, device=self.device)
+            _pk = torch.ones((1, 4, 64, int(args.head_dim)), dtype=torch.bfloat16, device=self.device)
+            _po = F.scaled_dot_product_attention(_pq, _pk, _pk)
+            torch.cuda.synchronize(self.device)
+            del _pa, _pb, _pc, _pq, _pk, _po
+            torch.cuda.empty_cache()
 
         # 3. Build Exact Official `Qwen/Qwen3-30B-A3B` Policy Actor directly on GPU (0 GB CPU RAM spike!)
         self.tp_size = dist.get_world_size(group=self.tp_group) if self.tp_group is not None else 1

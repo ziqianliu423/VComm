@@ -49,6 +49,7 @@ def main() -> None:
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
     ap.add_argument("--ep-mb", type=int, default=4096)
     ap.add_argument("--amem-timeout", type=float, default=45.0)
+    ap.add_argument("--include-upstream", action="store_true", help="Also evaluate Upstream_NCCL_232 alongside Ant_AMem and VComm")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     args = ap.parse_args()
 
@@ -92,6 +93,13 @@ def main() -> None:
             e["VCOMM_ENABLE_OFFLOAD"] = "0"
             e["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
             e["VCOMM_AUTOLOAD"] = "0"
+        elif sys_name == "Upstream_NCCL_232":
+            up_nccl = f"{bundle}/upstream_nccl/libnccl.so.2.32.7"
+            e["LD_PRELOAD"] = f"{hook_so}:{up_nccl}"
+            e["LD_LIBRARY_PATH"] = f"{bundle}/upstream_nccl:{os.environ.get('LD_LIBRARY_PATH', '')}"
+            e["VCOMM_ENABLE_OFFLOAD"] = "0"
+            e["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+            e["VCOMM_AUTOLOAD"] = "0"
         else:
             e["LD_PRELOAD"] = f"{hook_so}:{vcomm_nccl}"
             e["VCOMM_ENABLE_OFFLOAD"] = "1"
@@ -103,11 +111,13 @@ def main() -> None:
             e["VCOMM_POOL_STATEFUL_RESIDENT_MB"] = "0"
         return e
 
+    tot_g = args.num_nodes * args.gpus_per_node
+    tag_ng = f"{args.num_nodes}N{tot_g}G"
     plan = [
-        ("G1_1N8G_P2P",       "IntraNode_NVLink_P2P",            [0],                          list(range(args.gpus_per_node))),
-        ("G2_4N32G_NCCL_RDMA","CrossNode_NCCL_RDMA+P2P",         list(range(args.num_nodes)),  list(range(args.gpus_per_node))),
-        ("G3_4N32G_SymmEP_4GB","CrossNode_SymmEP_RDMA",          list(range(args.num_nodes)),  list(range(args.gpus_per_node))),
-        ("G4_4N32G_Full_MoE", "Orthogonal_P2P+NCCL_RDMA+SymmEP", list(range(args.num_nodes)),  list(range(args.gpus_per_node))),
+        ("G1_1N8G_P2P",        f"G1_1N{args.gpus_per_node}G_P2P",               "IntraNode_NVLink_P2P",            [0],                         list(range(args.gpus_per_node))),
+        ("G2_4N32G_NCCL_RDMA", f"G2_{tag_ng}_NCCL_RDMA",                        "CrossNode_NCCL_RDMA+P2P",         list(range(args.num_nodes)), list(range(args.gpus_per_node))),
+        ("G3_4N32G_SymmEP_4GB",f"G3_{tag_ng}_SymmEP_{args.ep_mb // 1024}GB",    "CrossNode_SymmEP_RDMA",           list(range(args.num_nodes)), list(range(args.gpus_per_node))),
+        ("G4_4N32G_Full_MoE",  f"G4_{tag_ng}_Full_MoE",                         "Orthogonal_P2P+NCCL_RDMA+SymmEP", list(range(args.num_nodes)), list(range(args.gpus_per_node))),
     ]
 
     py_bench = str(REPO_ROOT / "benchmarks/h20_32gpu/eval_amem_vs_vcomm.py")
@@ -117,31 +127,35 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
 
+    systems = ["Ant_AMem", "VComm"]
+    if args.include_upstream and os.path.isfile(f"{bundle}/upstream_nccl/libnccl.so.2.32.7"):
+        systems = ["Ant_AMem", "Upstream_NCCL_232", "VComm"]
+
     header = "group_id,transports,num_gpus,system,active_hbm_mb,reclaimed_mb,reclaim_pct,leaked_mb,suspend_ms,resume_ms,total_ms,status"
     rows: List[str] = []
     port = args.dist_port
 
-    for gid, tr_desc, n_list, g_list in plan:
+    for gid, disp_id, tr_desc, n_list, g_list in plan:
         ws = len(n_list) * len(g_list)
-        for sys_name in ("Ant_AMem", "VComm"):
+        for sys_name in systems:
             ctrl.run_single_per_node(n_list, ["bash", "-lc", "rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true"], label="clean_shm")
             port += 1
             t_lim = args.amem_timeout if sys_name == "Ant_AMem" else 600.0
-            print(f"\n>>> Running [{gid} | {sys_name} | {ws} GPUs] (timeout={t_lim:.0f}s) ...", flush=True)
+            print(f"\n>>> Running [{disp_id} | {sys_name} | {ws} GPUs] (timeout={t_lim:.0f}s) ...", flush=True)
             res = ctrl.run_distributed_ranks(
                 node_ranks=n_list,
                 gpus_per_node_list=g_list,
-                argv=["python3", py_bench, "--group-id", gid, "--system", sys_name, "--ep-mb", str(args.ep_mb)],
+                argv=["python3", py_bench, "--group-id", gid, "--display-id", disp_id, "--system", sys_name, "--ep-mb", str(args.ep_mb)],
                 master_port=port,
                 env=make_env(sys_name, port),
                 timeout_sec=t_lim,
-                label=f"{gid}_{sys_name}",
+                label=f"{disp_id}_{sys_name}",
             )
             log_txt = "\n".join(
                 f"=== NODE {nr} rc={r.get('rc')} timed_out={r.get('timed_out')} ===\n{r.get('stdout','')}\n{r.get('stderr','')}"
                 for nr, r in sorted(res.items())
             )
-            (log_dir / f"{gid}_{sys_name}.log").write_text(log_txt)
+            (log_dir / f"{disp_id}_{sys_name}.log").write_text(log_txt)
 
             out0 = res.get(0, {}).get("stdout", "")
             matched = [ln.split("CSV_CMP,", 1)[1].strip() for ln in out0.splitlines() if "CSV_CMP," in ln]
@@ -150,18 +164,20 @@ def main() -> None:
                     print(f"  [RESULT] {m}", flush=True)
                     rows.append(m)
             elif any(r.get("timed_out") for r in res.values()):
-                dl = f"{gid},{tr_desc},{ws},{sys_name},-1,-1,0.00,-1,-1,-1,-1,DEADLOCK_TIMEOUT"
+                dl = f"{disp_id},{tr_desc},{ws},{sys_name},-1,-1,0.00,-1,-1,-1,-1,DEADLOCK_TIMEOUT"
                 print(f"  [RESULT] {dl}", flush=True)
                 rows.append(dl)
             else:
                 err_tail = (res.get(0, {}).get("stderr", "") or log_txt)[-300:].replace("\n", " | ")
-                fl = f"{gid},{tr_desc},{ws},{sys_name},-1,-1,0.00,-1,-1,-1,-1,ERROR"
+                fl = f"{disp_id},{tr_desc},{ws},{sys_name},-1,-1,0.00,-1,-1,-1,-1,ERROR"
                 print(f"  [RESULT] {fl} ({err_tail})", flush=True)
                 rows.append(fl)
 
-    csv_path = out_dir / "amem_vs_vcomm_4groups.csv"
-    csv_path.write_text("\n".join([header] + rows) + "\n")
-    print(f"\n=== [COMPLETE] Saved 4-Group Comparison CSV -> {csv_path} ===", flush=True)
+    csv_text = "\n".join([header] + rows) + "\n"
+    csv_path = out_dir / f"amem_vs_vcomm_{args.num_nodes}n{tot_g}g.csv"
+    csv_path.write_text(csv_text)
+    (out_dir / "amem_vs_vcomm_4groups.csv").write_text(csv_text)
+    print(f"\n=== [COMPLETE] Saved Comparison CSV -> {csv_path} ===", flush=True)
     print("\n" + header)
     for r in rows:
         print(r)

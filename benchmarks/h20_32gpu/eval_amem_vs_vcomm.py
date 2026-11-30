@@ -48,12 +48,13 @@ def build_groups(group_id: str, rank: int, world_size: int) -> List[Tuple[str, A
 
     if group_id == "G4_4N32G_Full_MoE":
         tp = min(4, world_size)
+        ep_sz = min(8, world_size)
         specs = [
             ("world", [list(range(world_size))]),
             ("tp", _partition_ranks(world_size, tp, 1)),
             ("pp", _partition_ranks(world_size, min(2, world_size), tp)),
             ("dp", _partition_ranks(world_size, max(2, world_size // max(1, tp * 2)), min(world_size, tp * 2))),
-            ("ep", _partition_ranks(world_size, min(8, world_size), max(1, tp))),
+            ("ep", _partition_ranks(world_size, ep_sz, max(1, world_size // max(1, ep_sz)))),
         ]
         for name, parts in specs:
             my_pg = None
@@ -84,9 +85,11 @@ def warmup_nccl_channels(groups: List[Tuple[str, Any, List[int]]], device: torch
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--group-id", required=True, choices=["G1_1N8G_P2P", "G2_4N32G_NCCL_RDMA", "G3_4N32G_SymmEP_4GB", "G4_4N32G_Full_MoE"])
-    ap.add_argument("--system", required=True, choices=["Ant_AMem", "VComm"])
+    ap.add_argument("--display-id", default="")
+    ap.add_argument("--system", required=True, choices=["Ant_AMem", "Upstream_NCCL_232", "VComm"])
     ap.add_argument("--ep-mb", type=int, default=4096)
     args = ap.parse_args()
+    disp_id = args.display_id or args.group_id
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
@@ -177,7 +180,7 @@ def main() -> None:
         else:
             if has_nccl:
                 hook.suspend_batch(groups=pg_objs, world_group=world_pg, use_world_barrier=True)
-            if has_ep:
+            if has_ep and args.system == "VComm":
                 pool_lib.vcommPoolSuspend(ep_pool)
 
         torch.cuda.synchronize()
@@ -192,7 +195,7 @@ def main() -> None:
             if has_nccl:
                 fn_resume(ctypes.c_void_p(None))
         else:
-            if has_ep:
+            if has_ep and args.system == "VComm":
                 pool_lib.vcommPoolResume(ep_pool)
                 if int(ep_mr.contents.pub.rkey) != init_rkey:
                     comm_ok = False
@@ -224,7 +227,7 @@ def main() -> None:
 
     if rank == 0:
         print(
-            f"CSV_CMP,{args.group_id},{transports},{world_size},{args.system},"
+            f"CSV_CMP,{disp_id},{transports},{world_size},{args.system},"
             f"{active_mb:.1f},{reclaimed_mb:.1f},{pct:.2f},{leaked_mb:.1f},"
             f"{statistics.median(susp_ms):.2f},{statistics.median(res_ms):.2f},{statistics.median(tot_ms):.2f},"
             f"{'PASS' if comm_ok else 'FAIL'}",

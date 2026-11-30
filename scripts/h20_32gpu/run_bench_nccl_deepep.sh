@@ -84,7 +84,11 @@ fi
 # Automatically release any leftover GPU compute & Ray/Torch processes before benchmarking
 echo ">>> [CLEAN] 清理残留 GPU / Ray / Torch 进程 ..."
 ray stop --force >/dev/null 2>&1 || true
-pkill -9 -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true
+for kp in $(pgrep -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep_vcomm\.py|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true); do
+  [ "${kp}" = "$$" ] && continue
+  [ "${kp}" = "${PPID:-0}" ] && continue
+  kill -9 "${kp}" 2>/dev/null || true
+done
 GPU_PIDS="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
 if [ -n "${GPU_PIDS}" ]; then
   echo "  [CLEAN] 释放残留 GPU 进程: $(echo "${GPU_PIDS}" | tr '\n' ' ')"

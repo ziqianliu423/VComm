@@ -17,12 +17,32 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from zero_ssh_coordinator import ClusterController
+from zero_ssh_coordinator import ClusterController, collect_node_hardware_profile
+
+
+def _default_master_ip() -> str:
+    env_ip = os.environ.get("MASTER_IP", "").strip()
+    if env_ip:
+        return env_ip
+    hw = collect_node_hardware_profile()
+    lip = hw.get("local_ip", "")
+    if lip and lip != "127.0.0.1":
+        return lip
+    try:
+        import subprocess
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "bond1"], text=True, stderr=subprocess.DEVNULL)
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) >= 4:
+                return parts[3].split("/")[0]
+    except Exception:
+        pass
+    return "127.0.0.1"
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--master-ip", default=os.environ.get("MASTER_IP", "28.58.243.48"))
+    ap.add_argument("--master-ip", default=_default_master_ip())
     ap.add_argument("--ctrl-port", type=int, default=int(os.environ.get("MASTER_CTRL_PORT", "29600")))
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29520")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "4")))

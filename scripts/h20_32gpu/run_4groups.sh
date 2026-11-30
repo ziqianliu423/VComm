@@ -8,7 +8,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-export MASTER_IP="${MASTER_IP:-28.58.243.48}"
+DEFAULT_MASTER_IP="$(ip -4 -o addr show bond1 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+export MASTER_IP="${MASTER_IP:-${DEFAULT_MASTER_IP:-28.58.243.48}}"
 export PYTHONDONTWRITEBYTECODE=1
 export VCOMM_OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 mkdir -p "${VCOMM_OUT_DIR}/results" "${VCOMM_OUT_DIR}/logs"

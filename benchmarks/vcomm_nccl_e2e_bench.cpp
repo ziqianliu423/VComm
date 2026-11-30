@@ -119,7 +119,7 @@ static CtrlGroup establishTcpGroup(int rank, int nRanks, const char* masterIp, i
       perror("bind");
       exit(1);
     }
-    listen(listenFd, 16);
+    listen(listenFd, std::max(64, nRanks * 2));
     for (int i = 1; i < nRanks; i++) {
       int connFd = accept(listenFd, nullptr, nullptr);
       if (connFd < 0) {
@@ -325,6 +325,7 @@ static void warmupAllComms(
 
 int main(int argc, char** argv) {
   int rank = 0;
+  int localRank = -1;
   int nRanks = 2;
   const char* masterIp = "192.168.2.5";
   int port = 29610;
@@ -336,6 +337,7 @@ int main(int argc, char** argv) {
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--rank") && i + 1 < argc) rank = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--local-rank") && i + 1 < argc) localRank = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--nranks") && i + 1 < argc) nRanks = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--master-ip") && i + 1 < argc) masterIp = argv[++i];
     else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
@@ -345,9 +347,13 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
     else if (!strcmp(argv[i], "--label") && i + 1 < argc) label = argv[++i];
   }
+  if (localRank < 0) {
+    const char* lrEnv = getenv("LOCAL_RANK");
+    localRank = (lrEnv && *lrEnv) ? atoi(lrEnv) : 0;
+  }
   g_rank = rank;
 
-  CHECK_CUDA(cudaSetDevice(0));
+  CHECK_CUDA(cudaSetDevice(localRank));
   CHECK_CUDA(cudaFree(0));
 
   ncclCommSuspendFn_t fnSuspend = (ncclCommSuspendFn_t)dlsym(RTLD_DEFAULT, "ncclCommSuspend");

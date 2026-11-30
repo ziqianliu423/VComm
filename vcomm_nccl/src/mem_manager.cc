@@ -25,6 +25,8 @@
 #include <cuda_runtime.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <chrono>
 #include <mutex>
 #include <algorithm>
 #include <thread>
@@ -1567,7 +1569,40 @@ static ncclResult_t ncclVCommGatherDomainSlabs(
   return ncclSuccess;
 }
 
-static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclComm_t worldComm) {
+struct VCommResumeProfSample {
+  double r1PoolMs = 0.0;
+  double r1NvlsMs = 0.0;
+  double rDevrMs = 0.0;
+  double r23Ms = 0.0;
+  double r4aMs = 0.0;
+  int r4aCnt = 0;
+  double r4aAvgMs = 0.0;
+  double r4aMaxMs = 0.0;
+  double r4bMs = 0.0;
+  int r4bCnt = 0;
+  double r4bAvgMs = 0.0;
+  double r4bMaxMs = 0.0;
+  double r5Ms = 0.0;
+  double rTotMs = 0.0;
+};
+
+static inline bool vcommResumeProfEnabled() {
+  static int enabled = -1;
+  if (enabled < 0) {
+    const char* env = getenv("VCOMM_RESUME_PROF");
+    enabled = (env && *env && atoi(env) != 0) ? 1 : 0;
+  }
+  return enabled != 0;
+}
+
+static inline double vcommElapsedMs(
+    const std::chrono::steady_clock::time_point& t0,
+    const std::chrono::steady_clock::time_point& t1) {
+  return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclComm_t worldComm,
+                                            VCommResumeProfSample* prof = nullptr) {
   std::vector<ncclComm_t> localComms;
   for (int k = 0; k < nComms; k++) {
     if (comms[k] && comms[k]->localRanks > 1 && comms[k]->memManager && comms[k]->memManager->vcommPool) {
@@ -1575,6 +1610,8 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
     }
   }
   if (localComms.empty()) return ncclSuccess;
+
+  auto tR23Start = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
 
   std::unordered_map<VCommSlabKey, VCommResolvedSlab, VCommSlabKeyHash> slabMap;
   if (worldComm != nullptr && worldComm->localRanks > 1) {
@@ -1656,9 +1693,14 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
       }
     }
   }
+  if (prof) prof->r23Ms = vcommElapsedMs(tR23Start, std::chrono::steady_clock::now());
   if (remaps.empty()) return ncclSuccess;
 
   // Ensure proxy UDS connectors are initialized on main thread, then fetch POSIX FDs concurrently per peer PID!
+  auto tR4aStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+  std::vector<double> r4aOpMs;
+  if (prof) r4aOpMs.assign(remaps.size(), -1.0);
+
   std::unordered_map<uint64_t, std::vector<size_t>> udsByPeerPid;
   for (size_t i = 0; i < remaps.size(); i++) {
     PendingRemap& r = remaps[i];
@@ -1683,7 +1725,9 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
         for (size_t idx : peerLists[p]) {
           PendingRemap& r = remaps[idx];
           uint64_t rawH = r.chunk.raw_handle;
+          auto tOp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
           ncclResult_t rc = ncclProxyClientGetFdBlocking(r.comm, r.peerRank, &rawH, &r.fd);
+          if (prof) r4aOpMs[idx] = vcommElapsedMs(tOp0, std::chrono::steady_clock::now());
           if (rc != ncclSuccess && errs[p] == ncclSuccess) errs[p] = rc;
         }
       });
@@ -1695,13 +1739,34 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
       for (size_t idx : kv.second) {
         PendingRemap& r = remaps[idx];
         uint64_t rawH = r.chunk.raw_handle;
+        auto tOp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         NCCLCHECK(ncclProxyClientGetFdBlocking(r.comm, r.peerRank, &rawH, &r.fd));
+        if (prof) r4aOpMs[idx] = vcommElapsedMs(tOp0, std::chrono::steady_clock::now());
       }
     }
   }
+  if (prof) {
+    prof->r4aMs = vcommElapsedMs(tR4aStart, std::chrono::steady_clock::now());
+    double sumOp = 0.0, maxOp = 0.0;
+    int cntOp = 0;
+    for (double d : r4aOpMs) {
+      if (d >= 0.0) {
+        sumOp += d;
+        if (d > maxOp) maxOp = d;
+        cntOp++;
+      }
+    }
+    prof->r4aCnt = cntOp;
+    prof->r4aAvgMs = (cntOp > 0) ? (sumOp / cntOp) : 0.0;
+    prof->r4aMaxMs = maxOp;
+  }
 
   // Import handles & map at mirror peer_va_base (serialized on local GPU to avoid RM-lock contention!)
+  auto tR4bStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+  double r4bSumOp = 0.0, r4bMaxOp = 0.0;
+  int r4bCnt = 0;
   for (PendingRemap& r : remaps) {
+    auto tOp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
     CUmemGenericAllocationHandle impH = 0;
     if (r.samePid) {
       const void* ownerChunkPtr = (const void*)(uintptr_t)(r.ownerSlabBase + r.chunk.offset_bytes);
@@ -1726,6 +1791,18 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
       CUCHECKIGNORE(cuMemRelease(impH));
       return ncclInternalError;
     }
+    if (prof) {
+      double opMs = vcommElapsedMs(tOp0, std::chrono::steady_clock::now());
+      r4bSumOp += opMs;
+      if (opMs > r4bMaxOp) r4bMaxOp = opMs;
+      r4bCnt++;
+    }
+  }
+  if (prof) {
+    prof->r4bMs = vcommElapsedMs(tR4bStart, std::chrono::steady_clock::now());
+    prof->r4bCnt = r4bCnt;
+    prof->r4bAvgMs = (r4bCnt > 0) ? (r4bSumOp / r4bCnt) : 0.0;
+    prof->r4bMaxMs = r4bMaxOp;
   }
   return ncclSuccess;
 }
@@ -1784,6 +1861,10 @@ ncclResult_t ncclCommSuspendBatchWithWorld(ncclComm_t* comms, int nComms, ncclCo
 NCCL_API(ncclResult_t, ncclCommResumeBatchWithWorld, ncclComm_t* comms, int nComms, ncclComm_t worldComm);
 ncclResult_t ncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclComm_t worldComm) {
   if (nComms <= 0 || comms == nullptr) return ncclSuccess;
+  const bool doProf = vcommResumeProfEnabled();
+  VCommResumeProfSample prof;
+  auto tTot0 = doProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+
   std::vector<vcommPool_t> pools;
   pools.reserve(nComms);
   int saveDev = 0;
@@ -1794,15 +1875,70 @@ ncclResult_t ncclCommResumeBatchWithWorld(ncclComm_t* comms, int nComms, ncclCom
       pools.push_back(comms[k]->memManager->vcommPool);
     }
   }
+
+  auto tPool0 = doProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
   if (!pools.empty() && vcommPoolResumeBatch(pools.data(), (int)pools.size()) != VCOMM_SUCCESS) {
     cudaSetDevice(saveDev);
     return ncclInternalError;
   }
+  if (doProf) prof.r1PoolMs = vcommElapsedMs(tPool0, std::chrono::steady_clock::now());
+
+  auto tNvls0 = doProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
   NCCLCHECK(ncclVCommResumeNvlsBatch(comms, nComms));
-  NCCLCHECK(ncclVCommResumeIpcBatch(comms, nComms, worldComm));
+  if (doProf) prof.r1NvlsMs = vcommElapsedMs(tNvls0, std::chrono::steady_clock::now());
+
+  NCCLCHECK(ncclVCommResumeIpcBatch(comms, nComms, worldComm, doProf ? &prof : nullptr));
+
+  auto tDevr0 = doProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
   NCCLCHECK(ncclDevrResumeWindowsBatch(comms, nComms));
+  if (doProf) prof.rDevrMs = vcommElapsedMs(tDevr0, std::chrono::steady_clock::now());
+
   for (int k = 0; k < nComms; k++) if (comms[k] && comms[k]->memManager) comms[k]->memManager->released = 0;
+
+  auto tBar0 = doProf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
   NCCLCHECK(ncclVCommThinBatchBarrier(comms, nComms, worldComm, 0xCAFE));
+  if (doProf) {
+    auto tTot1 = std::chrono::steady_clock::now();
+    prof.r5Ms = vcommElapsedMs(tBar0, tTot1);
+    prof.rTotMs = vcommElapsedMs(tTot0, tTot1);
+    double poolVmmMs = 0.0, poolMrMs = 0.0, poolGpuSyncMs = 0.0, ctrlPayloadKb = 0.0;
+    int ipcExpChunks = 0, ipcImpSlabs = 0, numSuperSlabs = 0, numLeafMrs = 0;
+    for (vcommPool_t p : pools) {
+      vcommPoolStats_t st = {};
+      if (vcommPoolGetStats(p, &st) == VCOMM_SUCCESS) {
+        poolVmmMs += st.last_res_vmm_map_us / 1000.0;
+        poolMrMs += st.last_res_mr_rebind_us / 1000.0;
+        poolGpuSyncMs += st.last_res_gpu_sync_us / 1000.0;
+        ctrlPayloadKb +=
+            (double)(st.total_ctrl_compacted_payload + st.total_live_payload + st.ipc_exported_header_payload) / 1024.0;
+        ipcExpChunks += st.num_ipc_exported_chunks;
+        ipcImpSlabs += st.num_ipc_imported_slabs;
+        numSuperSlabs += st.num_superslabs;
+        numLeafMrs += st.num_backing_leaf_mrs;
+      }
+    }
+    ncclComm_t c0 = worldComm ? worldComm : comms[0];
+    const int rk = c0 ? c0->rank : -1;
+    const int nr = c0 ? c0->nRanks : -1;
+    const int lr = c0 ? c0->localRanks : -1;
+    const double r1Ms = prof.r1PoolMs + prof.r1NvlsMs + prof.rDevrMs;
+    fprintf(stderr,
+            "[VCOMM_RESUME_PROF] rank=%d nRanks=%d localRanks=%d nComms=%d "
+            "R1_ms=%.3f R1_pool_ms=%.3f R1_nvls_ms=%.3f R_devr_ms=%.3f "
+            "R2_3_ms=%.3f R4a_ms=%.3f R4a_cnt=%d R4a_avg_ms=%.3f R4a_max_ms=%.3f "
+            "R4b_ms=%.3f R4b_cnt=%d R4b_avg_ms=%.3f R4b_max_ms=%.3f "
+            "R5_ms=%.3f R_TOT_ms=%.3f "
+            "pool_vmm_ms=%.3f pool_mr_ms=%.3f pool_sync_ms=%.3f "
+            "ipc_exp_chunks=%d ipc_imp_slabs=%d superslabs=%d leaf_mrs=%d ctrl_payload_kb=%.2f\n",
+            rk, nr, lr, nComms,
+            r1Ms, prof.r1PoolMs, prof.r1NvlsMs, prof.rDevrMs,
+            prof.r23Ms, prof.r4aMs, prof.r4aCnt, prof.r4aAvgMs, prof.r4aMaxMs,
+            prof.r4bMs, prof.r4bCnt, prof.r4bAvgMs, prof.r4bMaxMs,
+            prof.r5Ms, prof.rTotMs,
+            poolVmmMs, poolMrMs, poolGpuSyncMs,
+            ipcExpChunks, ipcImpSlabs, numSuperSlabs, numLeafMrs, ctrlPayloadKb);
+    fflush(stderr);
+  }
   CUDACHECK(cudaSetDevice(saveDev));
   return ncclSuccess;
 }

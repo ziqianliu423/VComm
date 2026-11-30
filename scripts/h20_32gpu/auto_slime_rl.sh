@@ -79,7 +79,7 @@ mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
 if [ "${ROLE}" = "master" ]; then
   NUM_NODES="${2:-2}"
-  DEEPEP_BACKEND="${3:-auto}"   # auto | elastic | v1_hybrid | v1_ll
+  DEEPEP_BACKEND="${3:-v1_hybrid}"   # v1_hybrid | v1_ll | auto | elastic
   STEPS="${4:-3}"
   NODE_TAG="0"
 elif [ "${ROLE}" = "worker" ]; then
@@ -180,6 +180,7 @@ export NCCL_IB_QPS_PER_CONNECTION=4
 export NVSHMEM_IB_GID_INDEX=3
 export NVSHMEM_IB_ENABLE_IBGDA=1
 export NVSHMEM_IB_TRAFFIC_CLASS=160
+export NVSHMEM_ENABLE_NIC_PE_MAPPING=1
 export NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME="${SOCK_IF}"
 if [ -n "${ROCE_HCAS}" ]; then
   export NCCL_IB_HCA="${ROCE_HCAS}"

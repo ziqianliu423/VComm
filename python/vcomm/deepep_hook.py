@@ -421,12 +421,30 @@ def _patch_v1_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
                     (int(ebuf[i].owner_pid), int(ebuf[i].alloc_uid), int(ebuf[i].init_inode))
                 )
         try:
+            import socket
             import torch.distributed as dist
+
+            my_node_id = ""
+            for _id_path in ("/proc/sys/kernel/random/boot_id", "/etc/machine-id"):
+                try:
+                    _val = Path(_id_path).read_text().strip()
+                    if _val:
+                        my_node_id = _val
+                        break
+                except Exception:
+                    pass
+            if not my_node_id:
+                my_node_id = socket.gethostname()
 
             if group is not None and dist.is_available() and dist.is_initialized() and hasattr(group, "size"):
                 gathered: List[Any] = [None] * int(group.size())
-                dist.all_gather_object(gathered, local_inodes, group=group)
-                flat = [item for sub in gathered if sub for item in sub]
+                dist.all_gather_object(gathered, (my_node_id, local_inodes), group=group)
+                flat = [
+                    item
+                    for entry in gathered
+                    if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == my_node_id and entry[1]
+                    for item in entry[1]
+                ]
                 if flat:
                     all_arr = (_VCommEpInodeEntry * len(flat))()
                     for idx, (pid_v, uid_v, ino_v) in enumerate(flat):

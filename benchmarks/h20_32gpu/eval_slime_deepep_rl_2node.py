@@ -98,6 +98,21 @@ def _tms_ctx(use_tms: bool) -> Any:
 # Real DeepEP Autograd Functions (V2 ElasticBuffer + V1 Normal + V1 Low-Latency)
 # ==============================================================================
 
+class _DifferentiableAllReduce(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, group: Any) -> torch.Tensor:
+        ctx.group = group
+        out = x.clone()
+        dist.all_reduce(out, op=dist.ReduceOp.AVG, group=group)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
+        grad_in = grad_out.clone()
+        dist.all_reduce(grad_in, op=dist.ReduceOp.AVG, group=ctx.group)
+        return grad_in, None
+
+
 class _ElasticDispatchFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, ep_buf: Any, handle: Any, num_sms: int) -> torch.Tensor:
@@ -500,7 +515,7 @@ class ZeroWeightQwen3MoEActor(nn.Module):
             proj = layer["o_proj"](attn_out)
             # Intra-node NVLink P2P TP all-reduce
             if self.tp_group is not None:
-                dist.all_reduce(proj, op=dist.ReduceOp.AVG, group=self.tp_group)
+                proj = _DifferentiableAllReduce.apply(proj, self.tp_group)
             h = h + proj
 
             moe_in = layer["moe_norm"](h)
@@ -670,10 +685,10 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             "slime.utils.reloadable_process_group was NOT auto-hooked by VComm! Check vcomm.pth & VCOMM_AUTOLOAD=1."
         )
 
-        # Resolve DeepEP backend
+        # Resolve DeepEP backend (prefer V1 Buffer v1_hybrid by default to avoid prebuilt ElasticBuffer NCCL ABI skew)
         req_backend = str(args.deepep_backend)
         if req_backend == "auto":
-            self.backend_mode = "elastic" if hasattr(deep_ep, "ElasticBuffer") else "v1_hybrid"
+            self.backend_mode = "v1_hybrid" if hasattr(deep_ep, "Buffer") else "elastic"
         else:
             self.backend_mode = req_backend
 
@@ -702,15 +717,19 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.dp_group = ortho["dp"]
         self.ep_group = ortho["ep"]
 
-        # Create excluded cross-role `"slime-pp_0"` Weight-Sync group (stays awake during Train sleep!)
-        with exclude_new_comms_scope():
-            self.weight_sync_group = dist.new_group(ranks=list(range(ws)), backend="nccl")
-
-        # Warm up every NCCL communicator so P2P SuperSlabs & RDMA Umbrella MRs allocate
+        # Warm up every Train NCCL communicator so P2P SuperSlabs & RDMA Umbrella MRs allocate
         warm = torch.ones((4 * 1024 * 1024,), dtype=torch.float32, device=self.device)
-        for g in (dist.group.WORLD, self.tp_group, self.pp_group, self.dp_group, self.ep_group, self.weight_sync_group):
+        for g in (dist.group.WORLD, self.tp_group, self.pp_group, self.dp_group, self.ep_group):
             if g is not None:
                 dist.all_reduce(warm, group=g)
+        torch.cuda.synchronize()
+
+        # Create AND materialize excluded cross-role Weight-Sync group inside exclude_new_comms_scope()
+        # (PyTorch initializes ncclComm_t lazily on the first collective!)
+        with exclude_new_comms_scope():
+            self.weight_sync_group = dist.new_group(ranks=list(range(ws)), backend="nccl")
+            dist.all_reduce(warm, group=self.weight_sync_group)
+            torch.cuda.synchronize()
         del warm
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
@@ -1222,6 +1241,7 @@ def main() -> None:
         "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME",
         "NVSHMEM_HCA_LIST",
         "NVSHMEM_IB_TRAFFIC_CLASS",
+        "NVSHMEM_ENABLE_NIC_PE_MAPPING",
         "EP_NCCL_ROOT_DIR",
         "CUDA_HOME",
         "VCOMM_HOME",

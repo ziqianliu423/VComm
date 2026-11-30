@@ -288,7 +288,7 @@ python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_slime_deepep_rl_2node.py" \
   --gpus-per-node="${GPUS_PER_NODE}" \
   --deepep-backend="${DEEPEP_BACKEND}" \
   --steps="${STEPS}" \
-  --rollout-kv-mb=4096 \
+  --rollout-kv-mb="${ROLLOUT_KV_MB:-8192}" \
   --out-csv="${CSV_OUT}"
 
 echo ""

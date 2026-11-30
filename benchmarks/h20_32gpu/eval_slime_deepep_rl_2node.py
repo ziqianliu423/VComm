@@ -98,19 +98,37 @@ def _tms_ctx(use_tms: bool) -> Any:
 # Real DeepEP Autograd Functions (V2 ElasticBuffer + V1 Normal + V1 Low-Latency)
 # ==============================================================================
 
-class _DifferentiableAllReduce(torch.autograd.Function):
+class _CopyToModelParallelRegion(torch.autograd.Function):
+    """Megatron-LM `f` operator: identity in forward, SUM AllReduce across TP in backward."""
+
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor, group: Any) -> torch.Tensor:
         ctx.group = group
+        return x
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
+        if ctx.group is None:
+            return grad_out, None
+        grad_in = grad_out.clone()
+        dist.all_reduce(grad_in, op=dist.ReduceOp.SUM, group=ctx.group)
+        return grad_in, None
+
+
+class _ReduceFromModelParallelRegion(torch.autograd.Function):
+    """Megatron-LM `g` operator: SUM AllReduce across TP in forward, identity in backward."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, group: Any) -> torch.Tensor:
+        if group is None:
+            return x
         out = x.clone()
-        dist.all_reduce(out, op=dist.ReduceOp.AVG, group=group)
+        dist.all_reduce(out, op=dist.ReduceOp.SUM, group=group)
         return out
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
-        grad_in = grad_out.clone()
-        dist.all_reduce(grad_in, op=dist.ReduceOp.AVG, group=ctx.group)
-        return grad_in, None
+        return grad_out, None
 
 
 class _ElasticDispatchFn(torch.autograd.Function):
@@ -237,8 +255,19 @@ class _V1LowLatencyCombineFn(torch.autograd.Function):
 
 
 # ==============================================================================
-# Zero-Weight Qwen3-MoE Policy Actor (Real TP P2P + Real DeepEP MoE)
+# Exact Official `Qwen/Qwen3-30B-A3B` (`qwen3_moe`) Policy Actor (Zero-Weight)
+#   - 48 MoE Decoder Layers (`mlp_only_layers=[]`), hidden_size=2048
+#   - GQA Attention: 32 Q heads, 4 KV heads, head_dim=128 (32*128=4096 != H),
+#     QK-RMSNorm (q_norm/k_norm), RoPE (theta=1_000_000.0), attention_bias=False
+#   - Sparse MoE: 128 SwiGLU experts, Top-8 (`norm_topk_prob=True`),
+#     moe_intermediate_size=768, no shared expert, backed by Real DeepEP (EP)
+#   - Untied VocabParallel Embedding & LM Head: vocab_size=151936, rms_norm_eps=1e-6
+#   - Exact Total Params = 30,532,122,624 (30.53B) | Active = 3,353,032,704 (3.35B)
 # ==============================================================================
+
+QWEN3_30B_A3B_EXACT_TOTAL_PARAMS = 30_532_122_624
+QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS = 3_353_032_704
+
 
 class RMSNorm(nn.Module):
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
@@ -251,23 +280,165 @@ class RMSNorm(nn.Module):
         return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
 
 
-class SwiGLUExpert(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+class Qwen3RotaryEmbedding(nn.Module):
+    """Exact Qwen3 RoPE (head_dim=128, rope_theta=1_000_000.0)."""
+
+    def __init__(self, head_dim: int = 128, rope_theta: float = 1_000_000.0) -> None:
         super().__init__()
-        self.w_gate = nn.Linear(hidden_size, intermediate_size, bias=False, dtype=torch.bfloat16)
-        self.w_up = nn.Linear(hidden_size, intermediate_size, bias=False, dtype=torch.bfloat16)
-        self.w_down = nn.Linear(intermediate_size, hidden_size, bias=False, dtype=torch.bfloat16)
+        self.head_dim = head_dim
+        self.rope_theta = rope_theta
+        inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / float(head_dim)))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(t, self.inv_freq.to(device=device))
+        emb = torch.cat((freqs, freqs), dim=-1)  # (seq_len, head_dim)
+        cos = emb.cos().to(dtype=dtype)[None, None, :, :]
+        sin = emb.sin().to(dtype=dtype)[None, None, :, :]
+        return cos, sin
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
+
+
+class VocabParallelEmbedding(nn.Module):
+    """Exact Megatron VocabParallel Embedding for vocab_size=151936 across TP."""
+
+    def __init__(
+        self, vocab_size: int, hidden_size: int, tp_group: Any, tp_rank: int, tp_size: int
+    ) -> None:
+        super().__init__()
+        assert vocab_size % tp_size == 0, f"vocab_size={vocab_size} not divisible by tp_size={tp_size}"
+        self.vocab_size = vocab_size
+        self.hidden_size = hidden_size
+        self.tp_group = tp_group
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.per_partition_vocab = vocab_size // tp_size
+        self.vocab_start = tp_rank * self.per_partition_vocab
+        self.vocab_end = self.vocab_start + self.per_partition_vocab
+        self.weight = nn.Parameter(torch.empty((self.per_partition_vocab, hidden_size), dtype=torch.bfloat16))
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.tp_size == 1 or self.tp_group is None:
+            return F.embedding(input_ids, self.weight)
+        mask = (input_ids < self.vocab_start) | (input_ids >= self.vocab_end)
+        masked_ids = (input_ids - self.vocab_start).masked_fill(mask, 0)
+        out = F.embedding(masked_ids, self.weight).masked_fill(mask.unsqueeze(-1), 0.0)
+        return _ReduceFromModelParallelRegion.apply(out, self.tp_group)
+
+
+class VocabParallelLMHead(nn.Module):
+    """Exact Megatron Column-Parallel untied LM Head for vocab_size=151936 across TP."""
+
+    def __init__(
+        self, hidden_size: int, vocab_size: int, tp_group: Any, tp_rank: int, tp_size: int
+    ) -> None:
+        super().__init__()
+        assert vocab_size % tp_size == 0, f"vocab_size={vocab_size} not divisible by tp_size={tp_size}"
+        self.hidden_size = hidden_size
+        self.vocab_size = vocab_size
+        self.tp_group = tp_group
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.per_partition_vocab = vocab_size // tp_size
+        self.vocab_start = tp_rank * self.per_partition_vocab
+        self.vocab_end = self.vocab_start + self.per_partition_vocab
+        self.weight = nn.Parameter(torch.empty((self.per_partition_vocab, hidden_size), dtype=torch.bfloat16))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        h_tp = _CopyToModelParallelRegion.apply(hidden_states, self.tp_group) if self.tp_size > 1 else hidden_states
+        return F.linear(h_tp, self.weight)
+
+
+class Qwen3MoeAttention(nn.Module):
+    """Exact Qwen3-30B-A3B GQA Attention (32Q / 4KV, head_dim=128, QK-Norm, RoPE, TP-sharded)."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        rms_norm_eps: float,
+        tp_group: Any,
+        tp_size: int,
+    ) -> None:
+        super().__init__()
+        assert num_attention_heads % tp_size == 0
+        assert num_key_value_heads % tp_size == 0
+        self.hidden_size = hidden_size
+        self.num_heads = num_attention_heads
+        self.num_kv_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.tp_group = tp_group
+        self.tp_size = tp_size
+        self.local_num_heads = num_attention_heads // tp_size
+        self.local_num_kv_heads = num_key_value_heads // tp_size
+        self.num_kv_groups = self.local_num_heads // self.local_num_kv_heads
+
+        self.q_proj = nn.Linear(hidden_size, self.local_num_heads * head_dim, bias=False, dtype=torch.bfloat16)
+        self.k_proj = nn.Linear(hidden_size, self.local_num_kv_heads * head_dim, bias=False, dtype=torch.bfloat16)
+        self.v_proj = nn.Linear(hidden_size, self.local_num_kv_heads * head_dim, bias=False, dtype=torch.bfloat16)
+        self.o_proj = nn.Linear(self.local_num_heads * head_dim, hidden_size, bias=False, dtype=torch.bfloat16)
+        self.q_norm = RMSNorm(head_dim, eps=rms_norm_eps)
+        self.k_norm = RMSNorm(head_dim, eps=rms_norm_eps)
+
+    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        bsz, seqlen, _ = hidden_states.shape
+        x_tp = _CopyToModelParallelRegion.apply(hidden_states, self.tp_group) if self.tp_size > 1 else hidden_states
+
+        q = self.q_norm(self.q_proj(x_tp).view(bsz, seqlen, self.local_num_heads, self.head_dim)).transpose(1, 2)
+        k = self.k_norm(self.k_proj(x_tp).view(bsz, seqlen, self.local_num_kv_heads, self.head_dim)).transpose(1, 2)
+        v = self.v_proj(x_tp).view(bsz, seqlen, self.local_num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+        if self.num_kv_groups > 1:
+            k = k[:, :, None, :, :].expand(bsz, self.local_num_kv_heads, self.num_kv_groups, seqlen, self.head_dim)
+            k = k.reshape(bsz, self.local_num_heads, seqlen, self.head_dim)
+            v = v[:, :, None, :, :].expand(bsz, self.local_num_kv_heads, self.num_kv_groups, seqlen, self.head_dim)
+            v = v.reshape(bsz, self.local_num_heads, seqlen, self.head_dim)
+
+        attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, self.local_num_heads * self.head_dim)
+        proj = self.o_proj(attn_out)
+        if self.tp_size > 1 and self.tp_group is not None:
+            proj = _ReduceFromModelParallelRegion.apply(proj, self.tp_group)
+        return proj
+
+
+class Qwen3MoeMLP(nn.Module):
+    """Exact Qwen3-30B-A3B SwiGLU Expert (`gate_proj`, `up_proj`, `down_proj`, intermediate=768)."""
+
+    def __init__(self, hidden_size: int, moe_intermediate_size: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_size, moe_intermediate_size, bias=False, dtype=torch.bfloat16)
+        self.up_proj = nn.Linear(hidden_size, moe_intermediate_size, bias=False, dtype=torch.bfloat16)
+        self.down_proj = nn.Linear(moe_intermediate_size, hidden_size, bias=False, dtype=torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-class DeepEPMoELayer(nn.Module):
+class Qwen3MoeSparseMoeBlock(nn.Module):
+    """Exact Qwen3-30B-A3B Sparse MoE Block (128 experts, Top-8, norm_topk_prob=True) backed by Real DeepEP."""
+
     def __init__(
         self,
         backend_mode: str,
         hidden_size: int,
-        intermediate_size: int,
+        moe_intermediate_size: int,
         num_experts: int,
         num_topk: int,
         num_max_tokens_per_rank: int,
@@ -279,9 +450,10 @@ class DeepEPMoELayer(nn.Module):
         super().__init__()
         import deep_ep
 
-        assert num_experts % ep_size == 0
+        assert num_experts % ep_size == 0, f"num_experts={num_experts} not divisible by ep_size={ep_size}"
         self.backend_mode = backend_mode
         self.hidden_size = hidden_size
+        self.moe_intermediate_size = moe_intermediate_size
         self.num_experts = num_experts
         self.num_local_experts = num_experts // ep_size
         self.num_topk = num_topk
@@ -292,19 +464,33 @@ class DeepEPMoELayer(nn.Module):
         self.num_sms = num_sms
         self.topk_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
 
-        self.router = nn.Linear(hidden_size, num_experts, bias=False, dtype=torch.bfloat16)
+        self.gate = nn.Linear(hidden_size, num_experts, bias=False, dtype=torch.bfloat16)
         self.experts = nn.ModuleList(
-            [SwiGLUExpert(hidden_size, intermediate_size) for _ in range(self.num_local_experts)]
+            [Qwen3MoeMLP(hidden_size, moe_intermediate_size) for _ in range(self.num_local_experts)]
         )
 
-    def _run_local_experts(
+    def _run_local_experts_static(
         self, recv_x: torch.Tensor, recv_topk_idx: torch.Tensor, override_experts: Any = None
     ) -> torch.Tensor:
+        """Branchless static-shape local expert execution for CUDA Graph capture."""
         exps = override_experts if override_experts is not None else self.experts
         out_tokens = torch.zeros_like(recv_x)
         for le_idx, expert in enumerate(exps):
             gate_mask = (recv_topk_idx == le_idx).any(dim=-1, keepdim=True).to(recv_x.dtype)
             out_tokens = out_tokens + expert(recv_x) * gate_mask
+        return out_tokens
+
+    def _run_local_experts_sparse(self, recv_x: torch.Tensor, recv_topk_idx: torch.Tensor) -> torch.Tensor:
+        """Exact sparse per-expert dispatch for fast 48-layer Qwen3-30B-A3B forward/backward."""
+        out_tokens = torch.zeros_like(recv_x)
+        for le_idx, expert in enumerate(self.experts):
+            tok_idx = (recv_topk_idx == le_idx).any(dim=-1).nonzero(as_tuple=True)[0]
+            if tok_idx.numel() > 0:
+                exp_out = expert(recv_x.index_select(0, tok_idx))
+                out_tokens = out_tokens.index_add(0, tok_idx, exp_out)
+            else:
+                zero_touch = (expert.gate_proj.weight.sum() + expert.up_proj.weight.sum() + expert.down_proj.weight.sum()) * 0.0
+                out_tokens = out_tokens + zero_touch.to(out_tokens.dtype)
         return out_tokens
 
     def prepare_static_graph_plan(
@@ -350,7 +536,7 @@ class DeepEPMoELayer(nn.Module):
                 num_sms=self.num_sms,
                 do_cpu_sync=False,
             )
-            out_tokens = self._run_local_experts(recv_x, plan["recv_idx"], override_experts=exps)
+            out_tokens = self._run_local_experts_static(recv_x, plan["recv_idx"], override_experts=exps)
             combined_x, _, _ = self.ep_buffer.combine(
                 out_tokens, handle=plan["handle"], topk_weights=plan["recv_w"], num_sms=self.num_sms
             )
@@ -358,7 +544,7 @@ class DeepEPMoELayer(nn.Module):
 
         if self.backend_mode == "v1_hybrid":
             recv_x, _, _, _, _, _ = self.ep_buffer.dispatch(static_x, handle=plan["handle"])
-            out_tokens = self._run_local_experts(recv_x, plan["recv_idx"], override_experts=exps)
+            out_tokens = self._run_local_experts_static(recv_x, plan["recv_idx"], override_experts=exps)
             combined_x, _, _ = self.ep_buffer.combine(
                 out_tokens, handle=plan["handle"], topk_weights=plan["recv_w"]
             )
@@ -389,9 +575,10 @@ class DeepEPMoELayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         orig_shape = hidden_states.shape
         x = hidden_states.view(-1, self.hidden_size).contiguous()
-        logits = self.router(x).float()
-        probs = F.softmax(logits, dim=-1)
-        topk_weights, topk_idx = torch.topk(probs, k=self.num_topk, dim=-1)
+        router_logits = self.gate(x).float()
+        routing_weights = F.softmax(router_logits, dim=-1)
+        topk_weights, topk_idx = torch.topk(routing_weights, k=self.num_topk, dim=-1)
+        # Qwen3-30B-A3B `norm_topk_prob=true`
         topk_weights = (topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-9)).contiguous()
 
         if self.backend_mode == "elastic":
@@ -405,7 +592,7 @@ class DeepEPMoELayer(nn.Module):
                     num_sms=self.num_sms,
                 )
             recv_x = _ElasticDispatchFn.apply(x, self.ep_buffer, handle, self.num_sms)
-            out_tokens = self._run_local_experts(recv_x, recv_idx)
+            out_tokens = self._run_local_experts_sparse(recv_x, recv_idx)
             moe_out = _ElasticCombineFn.apply(out_tokens, recv_w, self.ep_buffer, handle, self.num_sms)
         elif self.backend_mode == "v1_hybrid":
             idx = topk_idx.to(self.topk_dtype).contiguous()
@@ -421,7 +608,7 @@ class DeepEPMoELayer(nn.Module):
                     num_tokens_per_expert=n_exp,
                 )
             recv_x = _V1NormalDispatchFn.apply(x, self.ep_buffer, handle)
-            out_tokens = self._run_local_experts(recv_x, recv_idx)
+            out_tokens = self._run_local_experts_sparse(recv_x, recv_idx)
             moe_out = _V1NormalCombineFn.apply(out_tokens, recv_w, self.ep_buffer, handle)
         else:
             # v1_ll
@@ -443,21 +630,79 @@ class DeepEPMoELayer(nn.Module):
 
         router_anchor = topk_weights.to(torch.bfloat16).mean(dim=-1, keepdim=True) * x
         out = (moe_out + 0.05 * (router_anchor - router_anchor.detach())).view(orig_shape)
-        aux_loss = (probs.mean(dim=0) ** 2).sum() * self.num_experts
+        aux_loss = (routing_weights.mean(dim=0) ** 2).sum() * self.num_experts
         return out, aux_loss
 
 
-class ZeroWeightQwen3MoEActor(nn.Module):
-    """Qwen3-MoE style Policy Actor combining Intra-Node TP (NVLink P2P) + Cross-Node DeepEP."""
+class Qwen3MoeDecoderLayer(nn.Module):
+    """Exact Qwen3-30B-A3B Decoder Layer (`input_layernorm`, `self_attn`, `post_attention_layernorm`, `mlp`)."""
+
+    def __init__(
+        self,
+        backend_mode: str,
+        hidden_size: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
+        moe_intermediate_size: int,
+        num_experts: int,
+        num_topk: int,
+        rms_norm_eps: float,
+        max_tokens_per_rank: int,
+        ep_buffer: Any,
+        ep_rank: int,
+        ep_size: int,
+        tp_group: Any,
+        tp_size: int,
+        num_sms: int = 16,
+    ) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.self_attn = Qwen3MoeAttention(
+            hidden_size=hidden_size,
+            num_attention_heads=num_attention_heads,
+            num_key_value_heads=num_key_value_heads,
+            head_dim=head_dim,
+            rms_norm_eps=rms_norm_eps,
+            tp_group=tp_group,
+            tp_size=tp_size,
+        )
+        self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.mlp = Qwen3MoeSparseMoeBlock(
+            backend_mode=backend_mode,
+            hidden_size=hidden_size,
+            moe_intermediate_size=moe_intermediate_size,
+            num_experts=num_experts,
+            num_topk=num_topk,
+            num_max_tokens_per_rank=max_tokens_per_rank,
+            ep_buffer=ep_buffer,
+            ep_rank=ep_rank,
+            ep_size=ep_size,
+            num_sms=num_sms,
+        )
+
+    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        residual = hidden_states
+        hidden_states = residual + self.self_attn(self.input_layernorm(hidden_states), cos, sin)
+        residual = hidden_states
+        moe_out, aux = self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states = residual + moe_out
+        return hidden_states, aux
+
+
+class Qwen3Moe30BA3BActor(nn.Module):
+    """Exact Official `Qwen/Qwen3-30B-A3B` (`qwen3_moe`) Policy Actor (TP=4 NVLink + EP=16 DeepEP)."""
 
     def __init__(
         self,
         backend_mode: str,
         vocab_size: int,
         hidden_size: int,
-        intermediate_size: int,
+        moe_intermediate_size: int,
         num_layers: int,
-        num_heads: int,
+        num_attention_heads: int,
+        num_key_value_heads: int,
+        head_dim: int,
         num_experts: int,
         num_topk: int,
         max_tokens_per_rank: int,
@@ -465,66 +710,111 @@ class ZeroWeightQwen3MoEActor(nn.Module):
         ep_rank: int,
         ep_size: int,
         tp_group: Any,
+        tp_rank: int,
+        tp_size: int,
+        rms_norm_eps: float = 1e-6,
+        rope_theta: float = 1_000_000.0,
         num_sms: int = 16,
     ) -> None:
         super().__init__()
+        self.vocab_size = vocab_size
         self.hidden_size = hidden_size
-        self.num_heads = num_heads
-        self.head_dim = hidden_size // num_heads
+        self.moe_intermediate_size = moe_intermediate_size
+        self.num_layers = num_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.num_experts = num_experts
+        self.num_topk = num_topk
         self.tp_group = tp_group
-        self.embed = nn.Embedding(vocab_size, hidden_size, dtype=torch.bfloat16)
-        self.layers = nn.ModuleList()
-        for _ in range(num_layers):
-            self.layers.append(
-                nn.ModuleDict(
-                    {
-                        "attn_norm": RMSNorm(hidden_size),
-                        "qkv": nn.Linear(hidden_size, 3 * hidden_size, bias=False, dtype=torch.bfloat16),
-                        "o_proj": nn.Linear(hidden_size, hidden_size, bias=False, dtype=torch.bfloat16),
-                        "moe_norm": RMSNorm(hidden_size),
-                        "moe": DeepEPMoELayer(
-                            backend_mode=backend_mode,
-                            hidden_size=hidden_size,
-                            intermediate_size=intermediate_size,
-                            num_experts=num_experts,
-                            num_topk=num_topk,
-                            num_max_tokens_per_rank=max_tokens_per_rank,
-                            ep_buffer=ep_buffer,
-                            ep_rank=ep_rank,
-                            ep_size=ep_size,
-                            num_sms=num_sms,
-                        ),
-                    }
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        self.ep_size = ep_size
+
+        self.embed_tokens = VocabParallelEmbedding(vocab_size, hidden_size, tp_group, tp_rank, tp_size)
+        self.rotary_emb = Qwen3RotaryEmbedding(head_dim=head_dim, rope_theta=rope_theta)
+        self.layers = nn.ModuleList(
+            [
+                Qwen3MoeDecoderLayer(
+                    backend_mode=backend_mode,
+                    hidden_size=hidden_size,
+                    num_attention_heads=num_attention_heads,
+                    num_key_value_heads=num_key_value_heads,
+                    head_dim=head_dim,
+                    moe_intermediate_size=moe_intermediate_size,
+                    num_experts=num_experts,
+                    num_topk=num_topk,
+                    rms_norm_eps=rms_norm_eps,
+                    max_tokens_per_rank=max_tokens_per_rank,
+                    ep_buffer=ep_buffer,
+                    ep_rank=ep_rank,
+                    ep_size=ep_size,
+                    tp_group=tp_group,
+                    tp_size=tp_size,
+                    num_sms=num_sms,
                 )
-            )
-        self.final_norm = RMSNorm(hidden_size)
-        self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False, dtype=torch.bfloat16)
+                for _ in range(num_layers)
+            ]
+        )
+        self.norm = RMSNorm(hidden_size, eps=rms_norm_eps)
+        self.lm_head = VocabParallelLMHead(hidden_size, vocab_size, tp_group, tp_rank, tp_size)
+
+    @torch.no_grad()
+    def init_weights_fast_gpu(self, rank_seed: int) -> None:
+        """Fast direct-on-GPU weight initialization (avoids 35 GB CPU RAM spikes across 8 ranks)."""
+        # Shared deterministic seed for TP-replicated norms & gates so TP ranks stay synchronized
+        g_shared = torch.Generator(device=self.norm.weight.device)
+        g_shared.manual_seed(20260001)
+        g_shard = torch.Generator(device=self.norm.weight.device)
+        g_shard.manual_seed(20260001 + rank_seed * 997)
+
+        self.embed_tokens.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+        self.lm_head.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+        self.norm.weight.fill_(1.0)
+        for layer in self.layers:
+            layer.input_layernorm.weight.fill_(1.0)
+            layer.post_attention_layernorm.weight.fill_(1.0)
+            layer.self_attn.q_norm.weight.fill_(1.0)
+            layer.self_attn.k_norm.weight.fill_(1.0)
+            layer.self_attn.q_proj.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+            layer.self_attn.k_proj.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+            layer.self_attn.v_proj.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+            layer.self_attn.o_proj.weight.normal_(mean=0.0, std=0.02 / math.sqrt(2.0 * self.num_layers), generator=g_shard)
+            layer.mlp.gate.weight.normal_(mean=0.0, std=0.02, generator=g_shared)
+            for exp in layer.mlp.experts:
+                exp.gate_proj.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+                exp.up_proj.weight.normal_(mean=0.0, std=0.02, generator=g_shard)
+                exp.down_proj.weight.normal_(mean=0.0, std=0.02 / math.sqrt(2.0 * self.num_layers), generator=g_shard)
+
+    def count_exact_global_params(self) -> Tuple[int, int, int]:
+        """Return (local_params_per_gpu, exact_global_total_params, exact_global_active_params)."""
+        local_total = sum(p.numel() for p in self.parameters())
+        tp_sharded = 0
+        ep_sharded = 0
+        replicated = 0
+        for name, p in self.named_parameters():
+            n = p.numel()
+            if ".mlp.experts." in name:
+                ep_sharded += n
+            elif any(k in name for k in ("embed_tokens.weight", "lm_head.weight", ".q_proj.", ".k_proj.", ".v_proj.", ".o_proj.")):
+                tp_sharded += n
+            else:
+                replicated += n
+        global_total = replicated + tp_sharded * self.tp_size + ep_sharded * self.ep_size
+        per_expert_global = (ep_sharded * self.ep_size) // self.num_experts
+        global_active = replicated + tp_sharded * self.tp_size + per_expert_global * self.num_topk
+        return local_total, global_total, global_active
 
     def forward(self, input_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        bsz, seqlen = input_ids.shape
-        h = self.embed(input_ids)
+        _, seqlen = input_ids.shape
+        h = self.embed_tokens(input_ids)
+        cos, sin = self.rotary_emb(seqlen, h.device, h.dtype)
         total_aux = torch.zeros((), device=input_ids.device, dtype=torch.float32)
         for layer in self.layers:
-            normed = layer["attn_norm"](h)
-            qkv = layer["qkv"](normed).view(bsz, seqlen, 3, self.num_heads, self.head_dim)
-            q, k, v = qkv.unbind(dim=2)
-            attn_out = F.scaled_dot_product_attention(
-                q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True
-            )
-            attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, self.hidden_size)
-            proj = layer["o_proj"](attn_out)
-            # Intra-node NVLink P2P TP all-reduce
-            if self.tp_group is not None:
-                proj = _DifferentiableAllReduce.apply(proj, self.tp_group)
-            h = h + proj
-
-            moe_in = layer["moe_norm"](h)
-            moe_out, aux = layer["moe"](moe_in)
-            h = h + moe_out
+            h, aux = layer(h, cos, sin)
             total_aux = total_aux + aux
-
-        logits = self.lm_head(self.final_norm(h))
-        return logits, total_aux
+        local_logits = self.lm_head(self.norm(h))
+        return local_logits, total_aux
 
 
 class CPUStateOffloader:
@@ -580,15 +870,49 @@ class CPUStateOffloader:
         torch.cuda.synchronize()
 
 
+def vocab_parallel_action_logprobs(
+    local_logits: torch.Tensor,
+    actions: torch.Tensor,
+    tp_group: Any,
+    vocab_start: int,
+    vocab_end: int,
+) -> torch.Tensor:
+    """Exact full-151936-vocab log_softmax + action gather across TP shards (4x lower logit HBM)."""
+    logits_f32 = local_logits[:, :-1, :].float()
+    targets = actions[:, 1:]
+
+    max_l = logits_f32.max(dim=-1, keepdim=True).values
+    if tp_group is not None:
+        max_l = max_l.clone()
+        dist.all_reduce(max_l, op=dist.ReduceOp.MAX, group=tp_group)
+    shifted = logits_f32 - max_l.detach()
+
+    local_sum_exp = shifted.exp().sum(dim=-1, keepdim=True)
+    global_sum_exp = (
+        _ReduceFromModelParallelRegion.apply(local_sum_exp, tp_group) if tp_group is not None else local_sum_exp
+    )
+    log_denom = global_sum_exp.log().squeeze(-1)
+
+    in_shard = (targets >= vocab_start) & (targets < vocab_end)
+    local_idx = (targets - vocab_start).masked_fill(~in_shard, 0)
+    local_target = shifted.gather(-1, local_idx.unsqueeze(-1)).squeeze(-1) * in_shard.to(shifted.dtype)
+    target_shifted = (
+        _ReduceFromModelParallelRegion.apply(local_target, tp_group) if tp_group is not None else local_target
+    )
+    return target_shifted - log_denom
+
+
 def compute_grpo_loss(
-    logits: torch.Tensor,
+    local_logits: torch.Tensor,
     actions: torch.Tensor,
     old_logprobs: torch.Tensor,
     advantages: torch.Tensor,
+    tp_group: Any,
+    vocab_start: int,
+    vocab_end: int,
     clip_eps: float = 0.2,
 ) -> torch.Tensor:
-    logp_all = F.log_softmax(logits[:, :-1, :].float(), dim=-1)
-    act_logp = logp_all.gather(-1, actions[:, 1:].unsqueeze(-1)).squeeze(-1)
+    act_logp = vocab_parallel_action_logprobs(local_logits, actions, tp_group, vocab_start, vocab_end)
     ratio = torch.exp(act_logp - old_logprobs)
     adv = advantages.unsqueeze(-1)
     surr1 = ratio * adv
@@ -801,34 +1125,76 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         torch.cuda.synchronize()
         self.after_deepep_hbm_mb = gpu_used_mb()
 
-        # 3. Build Zero-Weight Qwen3-MoE Policy Actor + AdamW & materialize optimizer states via 1 warmup step
-        self.vocab_size = 4096
-        self.model = ZeroWeightQwen3MoEActor(
-            backend_mode=self.backend_mode,
-            vocab_size=self.vocab_size,
-            hidden_size=int(args.hidden_size),
-            intermediate_size=int(args.intermediate_size),
-            num_layers=int(args.num_moe_layers),
-            num_heads=16,
-            num_experts=self.num_experts,
-            num_topk=int(args.num_topk),
-            max_tokens_per_rank=self.max_tokens,
-            ep_buffer=self.ep_buf,
-            ep_rank=rk,
-            ep_size=ws,
-            tp_group=self.tp_group,
-            num_sms=int(args.num_sms),
-        ).to(self.device)
+        # 3. Build Exact Official `Qwen/Qwen3-30B-A3B` Policy Actor directly on GPU (0 GB CPU RAM spike!)
+        self.tp_size = dist.get_world_size(group=self.tp_group) if self.tp_group is not None else 1
+        self.tp_rank = dist.get_rank(group=self.tp_group) if self.tp_group is not None else 0
+        self.dp_rank = rk // max(1, self.tp_size)
+        self.vocab_size = int(args.vocab_size)
+
+        with torch.device(self.device):
+            self.model = Qwen3Moe30BA3BActor(
+                backend_mode=self.backend_mode,
+                vocab_size=self.vocab_size,
+                hidden_size=int(args.hidden_size),
+                moe_intermediate_size=int(args.intermediate_size),
+                num_layers=int(args.num_moe_layers),
+                num_attention_heads=int(args.num_attention_heads),
+                num_key_value_heads=int(args.num_key_value_heads),
+                head_dim=int(args.head_dim),
+                num_experts=self.num_experts,
+                num_topk=int(args.num_topk),
+                max_tokens_per_rank=self.max_tokens,
+                ep_buffer=self.ep_buf,
+                ep_rank=rk,
+                ep_size=ws,
+                tp_group=self.tp_group,
+                tp_rank=self.tp_rank,
+                tp_size=self.tp_size,
+                rms_norm_eps=1e-6,
+                rope_theta=1_000_000.0,
+                num_sms=int(args.num_sms),
+            )
+            self.model.init_weights_fast_gpu(rk)
+
+        self.local_params, self.global_total_params, self.global_active_params = self.model.count_exact_global_params()
+        is_exact_30b_a3b = (
+            int(args.num_moe_layers) == 48
+            and int(args.hidden_size) == 2048
+            and int(args.intermediate_size) == 768
+            and self.num_experts == 128
+            and int(args.num_topk) == 8
+            and int(args.num_attention_heads) == 32
+            and int(args.num_key_value_heads) == 4
+            and int(args.head_dim) == 128
+            and self.vocab_size == 151936
+        )
+        if is_exact_30b_a3b:
+            assert self.global_total_params == QWEN3_30B_A3B_EXACT_TOTAL_PARAMS, (
+                f"Qwen3-30B-A3B total param mismatch: got {self.global_total_params}, "
+                f"expected {QWEN3_30B_A3B_EXACT_TOTAL_PARAMS}"
+            )
+            assert self.global_active_params == QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS, (
+                f"Qwen3-30B-A3B active param mismatch: got {self.global_active_params}, "
+                f"expected {QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS}"
+            )
+
         self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01)
 
-        init_tokens = torch.randint(0, self.vocab_size, (int(args.batch_size), int(args.seq_len)), device=self.device)
+        # Synchronized seed per DP group so all TP ranks process identical input sequences!
+        g_tok = torch.Generator(device=self.device)
+        g_tok.manual_seed(12345 + self.dp_rank)
+        init_tokens = torch.randint(
+            0, self.vocab_size, (int(args.batch_size), int(args.seq_len)), generator=g_tok, device=self.device
+        )
         logits0, aux0 = self.model(init_tokens)
         loss0 = logits0.float().pow(2).mean() + 0.01 * aux0
         loss0.backward()
         expert_grad_norm = 0.0
         for name, p in self.model.named_parameters():
             if p.grad is not None:
-                if "experts" not in name:
+                if ".mlp.experts." not in name:
+                    if self.tp_group is not None and (".q_norm." in name or ".k_norm." in name):
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
                     dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
                 else:
                     expert_grad_norm += float(p.grad.float().norm().item())
@@ -845,16 +1211,20 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         with _tms_ctx(self.use_tms):
             self.static_x = torch.randn((self.max_tokens, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
             static_topk_idx = torch.randint(0, self.num_experts, (self.max_tokens, int(args.num_topk)), dtype=torch.int64, device=self.device)
+            stride_e = max(1, self.num_experts // int(args.num_topk))
             for k in range(1, int(args.num_topk)):
-                static_topk_idx[:, k] = (static_topk_idx[:, 0] + k) % self.num_experts
+                static_topk_idx[:, k] = (static_topk_idx[:, 0] + k * stride_e) % self.num_experts
             static_topk_w = torch.softmax(
                 torch.randn((self.max_tokens, int(args.num_topk)), dtype=torch.float32, device=self.device), dim=-1
             ).contiguous()
             self.static_out = torch.empty_like(self.static_x)
 
-            self.moe_layer0: DeepEPMoELayer = self.model.layers[0]["moe"]  # type: ignore
+            self.moe_layer0: Qwen3MoeSparseMoeBlock = self.model.layers[0].mlp  # type: ignore
             self.graph_experts = nn.ModuleList(
-                [SwiGLUExpert(int(args.hidden_size), 512).to(self.device) for _ in range(self.moe_layer0.num_local_experts)]
+                [
+                    Qwen3MoeMLP(int(args.hidden_size), int(args.intermediate_size)).to(self.device)
+                    for _ in range(self.moe_layer0.num_local_experts)
+                ]
             ).eval()
             self.graph_plan = self.moe_layer0.prepare_static_graph_plan(self.static_x, static_topk_idx, static_topk_w)
 
@@ -923,9 +1293,14 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 f"\n================================================================================\n"
                 f"=== [Real THUDM/slime + Real DeepEP ({self.backend_mode}) + VComm Full-Stack RL] ===\n"
                 f"  World Size       : {ws} GPUs ({ws // gpn} nodes x {gpn} GPUs/node)\n"
-                f"  Model Mode       : Zero-Weight Qwen3-MoE ({args.num_moe_layers}L, {self.num_experts}E, Top-{args.num_topk}, H={args.hidden_size})\n"
+                f"  Model Arch       : Exact Qwen3-30B-A3B ({args.num_moe_layers}L, H={args.hidden_size}, "
+                f"{args.num_attention_heads}Q/{args.num_key_value_heads}KV hd={args.head_dim} QK-Norm+RoPE(1e6), "
+                f"{self.num_experts}E Top-{args.num_topk} moe_inter={args.intermediate_size}, V={self.vocab_size} untied)\n"
+                f"  Exact Param Count: Total={self.global_total_params / 1e9:.2f}B ({self.global_total_params:,}) | "
+                f"Active={self.global_active_params / 1e9:.2f}B/tok ({self.global_active_params:,}) | "
+                f"Local/GPU={self.local_params / 1e9:.2f}B\n"
                 f"  Weight Offloader : {'torch_memory_saver (TMS)' if self.use_tms else 'Pinned-CPU Offloader'}\n"
-                f"  NCCL Groups      : WORLD(16) + TP(4, NVLink P2P) + PP(2, RDMA) + DP + EP + WeightSync(excluded)\n"
+                f"  NCCL Groups      : WORLD({ws}) + TP({self.tp_size}, NVLink P2P) + PP(2, RDMA) + DP({ws // self.tp_size}) + EP({ws}) + WeightSync(excluded)\n"
                 f"  CUDA Graph Mode  : {self.graph_mode}\n"
                 f"  HBM Breakdown    : Base={self.baseline_hbm_mb:.1f} MB -> +NCCL={self.after_nccl_hbm_mb:.1f} MB"
                 f" -> +DeepEP={self.after_deepep_hbm_mb:.1f} MB -> +Actor+AdamW+Graph={self.active_full_hbm_mb:.1f} MB\n"
@@ -1070,28 +1445,30 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             del fresh_x, got, ref
         assert graph_err == 0.0, f"Slime Step {rollout_id}: CUDA Graph replay mismatch={graph_err}!"
 
-        # 4. Run 2 inner GRPO policy optimization steps through REAL DeepEP + TP(P2P) + DP(RDMA) + AdamW!
-        torch.manual_seed(2026 + rollout_id * 100 + dist.get_rank())
-        tokens = torch.randint(0, self.vocab_size, (int(self.args.batch_size), int(self.args.seq_len)), device=self.device)
+        # 4. Run 2 inner GRPO policy optimization steps through EXACT Qwen3-30B-A3B (DeepEP + TP + DP + AdamW)!
+        g_tok = torch.Generator(device=self.device)
+        g_tok.manual_seed(2026 + rollout_id * 100 + self.dp_rank)
+        tokens = torch.randint(
+            0, self.vocab_size, (int(self.args.batch_size), int(self.args.seq_len)), generator=g_tok, device=self.device
+        )
+        v_start = self.model.lm_head.vocab_start
+        v_end = self.model.lm_head.vocab_end
         with torch.no_grad():
             ref_logits, _ = self.model(tokens)
-            old_logp = (
-                F.log_softmax(ref_logits[:, :-1, :].float(), dim=-1)
-                .gather(-1, tokens[:, 1:].unsqueeze(-1))
-                .squeeze(-1)
-                .detach()
-            )
+            old_logp = vocab_parallel_action_logprobs(ref_logits, tokens, self.tp_group, v_start, v_end).detach()
             advantages = torch.ones((int(self.args.batch_size),), dtype=torch.float32, device=self.device)
 
         step_losses: List[float] = []
         for _ in range(2):
             self.optimizer.zero_grad(set_to_none=True)
             logits, aux_loss = self.model(tokens)
-            pg_loss = compute_grpo_loss(logits, tokens, old_logp, advantages)
+            pg_loss = compute_grpo_loss(logits, tokens, old_logp, advantages, self.tp_group, v_start, v_end)
             total_loss = pg_loss + 0.002 * aux_loss
             total_loss.backward()
             for name, p in self.model.named_parameters():
-                if p.grad is not None and "experts" not in name:
+                if p.grad is not None and ".mlp.experts." not in name:
+                    if self.tp_group is not None and (".q_norm." in name or ".k_norm." in name):
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
                     dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
             self.optimizer.step()
@@ -1198,13 +1575,18 @@ def main() -> None:
     parser.add_argument("--num-nodes", type=int, default=2)
     parser.add_argument("--gpus-per-node", type=int, default=8)
     parser.add_argument("--deepep-backend", choices=["auto", "elastic", "v1_hybrid", "v1_ll"], default="auto")
-    parser.add_argument("--num-moe-layers", type=int, default=4)
+    # Exact Official Qwen/Qwen3-30B-A3B Architecture Defaults (30.53B total / 3.35B active)
+    parser.add_argument("--vocab-size", type=int, default=151936)
+    parser.add_argument("--num-moe-layers", type=int, default=48)
     parser.add_argument("--hidden-size", type=int, default=2048)
-    parser.add_argument("--intermediate-size", type=int, default=1536)
-    parser.add_argument("--num-experts", type=int, default=64)
-    parser.add_argument("--num-topk", type=int, default=4)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--seq-len", type=int, default=32)
+    parser.add_argument("--num-attention-heads", type=int, default=32)
+    parser.add_argument("--num-key-value-heads", type=int, default=4)
+    parser.add_argument("--head-dim", type=int, default=128)
+    parser.add_argument("--intermediate-size", type=int, default=768)
+    parser.add_argument("--num-experts", type=int, default=128)
+    parser.add_argument("--num-topk", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--num-sms", type=int, default=16)
     parser.add_argument("--nvl-mb", type=int, default=256)
     parser.add_argument("--rdma-mb", type=int, default=512)
@@ -1280,8 +1662,12 @@ def main() -> None:
         distributed_timeout_minutes=10,
         num_gpus_per_node=args_cli.gpus_per_node,
         deepep_backend=args_cli.deepep_backend,
+        vocab_size=args_cli.vocab_size,
         num_moe_layers=args_cli.num_moe_layers,
         hidden_size=args_cli.hidden_size,
+        num_attention_heads=args_cli.num_attention_heads,
+        num_key_value_heads=args_cli.num_key_value_heads,
+        head_dim=args_cli.head_dim,
         intermediate_size=args_cli.intermediate_size,
         num_experts=args_cli.num_experts,
         num_topk=args_cli.num_topk,

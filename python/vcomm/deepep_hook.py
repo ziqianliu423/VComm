@@ -63,6 +63,14 @@ def _bind_deepep_hook_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.vcomm_deepep_resolve_import_inodes.restype = ctypes.c_int
 
+    if hasattr(lib, "vcomm_deepep_tag_local_chunks"):
+        lib.vcomm_deepep_tag_local_chunks.argtypes = [ctypes.c_int]
+        lib.vcomm_deepep_tag_local_chunks.restype = ctypes.c_int
+        lib.vcomm_deepep_resolve_peers_by_tag.argtypes = [ctypes.c_int]
+        lib.vcomm_deepep_resolve_peers_by_tag.restype = ctypes.c_int
+        lib.vcomm_deepep_untag_local_chunks.argtypes = [ctypes.c_int]
+        lib.vcomm_deepep_untag_local_chunks.restype = ctypes.c_int
+
     lib.vcomm_deepep_pause_unmap_peers.argtypes = [ctypes.c_int]
     lib.vcomm_deepep_pause_unmap_peers.restype = ctypes.c_int
 
@@ -409,8 +417,20 @@ def _patch_v1_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
             except Exception:
                 pass
 
-        # Resolve any NVSHMEM intra-node POSIX_FD P2P mappings by matching kernel fstat inodes ONCE at init
+        # Resolve any NVSHMEM intra-node POSIX_FD P2P mappings ONCE at init:
+        # 1) Driver-agnostic exact 24B NVLink tag probe (works even when /dev/nvidiactl shares st_ino on driver 535.x)
         group = getattr(self, "group", None)
+        if hasattr(lib, "vcomm_deepep_tag_local_chunks"):
+            try:
+                lib.vcomm_deepep_tag_local_chunks(buf_id)
+                _host_group_barrier(group, buf_id)
+                lib.vcomm_deepep_resolve_peers_by_tag(buf_id)
+                _host_group_barrier(group, buf_id)
+            finally:
+                lib.vcomm_deepep_untag_local_chunks(buf_id)
+                _host_group_barrier(group, buf_id)
+
+        # 2) Fallback: match unique dmabuf kernel fstat inodes for any unresolved imports
         n_exp = int(lib.vcomm_deepep_get_export_inodes(buf_id, None, 0))
         local_inodes: List[Tuple[int, int, int]] = []
         if n_exp > 0:

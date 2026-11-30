@@ -97,7 +97,28 @@ if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || [ ! -f /etc/profile.d/vcomm.sh ]
   echo "=== [1/4] VComm 未安装，自动编译安装 (Node-${NODE_TAG}: ${MY_IP}) ==="
   bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${NODE_TAG}"
 else
-  echo "=== [1/4] VComm 已就绪 (Node-${NODE_TAG}: ${MY_IP})，同步最新 Python/评测脚本到 /opt/vcomm ==="
+  echo "=== [1/4] VComm 已就绪 (Node-${NODE_TAG}: ${MY_IP})，同步最新 Python/Hook/评测脚本到 /opt/vcomm ==="
+  if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+     [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
+    echo "  [REBUILD] 检测到 vcomm_pg_hook.cpp 有更新，快速增量编译 libvcomm_pg_hook.so ..."
+    CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
+    if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
+      for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
+        if [ -d "${cand}/include" ]; then CUDA_HOME_CUR="${cand}"; break; fi
+      done
+    fi
+    mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
+    g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
+      "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
+      -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${CUDA_HOME_CUR}/include" \
+      -L/opt/vcomm/lib -L"${CUDA_HOME_CUR}/lib64" -L"${CUDA_HOME_CUR}/lib64/stubs" \
+      -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
+      -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
+      -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+  fi
   cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${REPO_ROOT}/scripts/h20_32gpu/"*.sh /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
   cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py "${REPO_ROOT}/benchmarks/h20_32gpu/"*.cu /opt/vcomm/benchmarks/h20_32gpu/ 2>/dev/null || true

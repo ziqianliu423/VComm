@@ -97,17 +97,30 @@ if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || [ ! -f /etc/profile.d/vcomm.sh ]
   echo "=== [1/4] VComm 未安装，自动编译安装 (Node-${NODE_TAG}: ${MY_IP}) ==="
   bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${NODE_TAG}"
 else
-  echo "=== [1/4] VComm 已就绪 (Node-${NODE_TAG}: ${MY_IP})，同步最新 Python/Hook/评测脚本到 /opt/vcomm ==="
+  echo "=== [1/4] VComm 已就绪 (Node-${NODE_TAG}: ${MY_IP})，同步最新 Python/Pool/Hook/评测脚本到 /opt/vcomm ==="
+  CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
+  if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
+    for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
+      if [ -d "${cand}/include" ]; then CUDA_HOME_CUR="${cand}"; break; fi
+    done
+  fi
+  if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
+     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+     ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
+    echo "  [REBUILD] 检测到 vcomm_pool.cpp 有更新，快速增量编译 libvcomm_pool.so ..."
+    make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${CUDA_HOME_CUR}"
+    mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
+    cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/lib/libvcomm_pool.so
+    cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+    PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
+    if [ -n "${PY_NCCL_DIR}" ] && [ -d "${PY_NCCL_DIR}" ]; then
+      cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${PY_NCCL_DIR}/libvcomm_pool.so"
+    fi
+  fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
     echo "  [REBUILD] 检测到 vcomm_pg_hook.cpp 有更新，快速增量编译 libvcomm_pg_hook.so ..."
-    CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
-    if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
-      for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
-        if [ -d "${cand}/include" ]; then CUDA_HOME_CUR="${cand}"; break; fi
-      done
-    fi
     mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
     g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
       "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \

@@ -242,12 +242,18 @@ static NicPdUmrCtx* getOrInitNicPdCtx(struct ibv_pd* pd, bool require_umr) {
 
   struct mlx5dv_qp_init_attr mqa = {};
   mqa.comp_mask = MLX5DV_QP_INIT_ATTR_MASK_SEND_OPS_FLAGS;
-  mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE | MLX5DV_QP_EX_WITH_RAW_WQE;
 
-  ctx->umr_qp = mlx5dv_create_qp(pd->context, &qa, &mqa);
-  if (ctx->umr_qp) {
-    ctx->raw_wqe_supported = true;
-  } else {
+  // Try MKEY_CONFIGURE | RAW_WQE across descending max_inline_data (ConnectX-7 bonded HCAs reject 896 with EINVAL but accept 512!)
+  const uint32_t raw_inl_cands[3] = {896, 512, 256};
+  for (int ci = 0; ci < 3 && !ctx->umr_qp; ci++) {
+    qa.cap.max_inline_data = raw_inl_cands[ci];
+    mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE | MLX5DV_QP_EX_WITH_RAW_WQE;
+    ctx->umr_qp = mlx5dv_create_qp(pd->context, &qa, &mqa);
+    if (ctx->umr_qp) {
+      ctx->raw_wqe_supported = true;
+    }
+  }
+  if (!ctx->umr_qp) {
     qa.cap.max_inline_data = 512;
     mqa.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE;
     ctx->umr_qp = mlx5dv_create_qp(pd->context, &qa, &mqa);
@@ -349,7 +355,15 @@ static vcommResult_t pollUmrCqOne(NicPdUmrCtx* nic) {
   while (true) {
     int n = ibv_poll_cq(nic->umr_cq, 1, &wc);
     if (n < 0) return VCOMM_ERR_RDMA;
-    if (n > 0) return (wc.status == IBV_WC_SUCCESS) ? VCOMM_SUCCESS : VCOMM_ERR_RDMA;
+    if (n > 0) {
+      if (wc.status != IBV_WC_SUCCESS) {
+        fprintf(stderr, "[VCommPool] UMR CQE error: status=%d (%s) vendor_err=0x%x wr_id=%llu\n",
+                (int)wc.status, ibv_wc_status_str(wc.status), (unsigned)wc.vendor_err,
+                (unsigned long long)wc.wr_id);
+        return VCOMM_ERR_RDMA;
+      }
+      return VCOMM_SUCCESS;
+    }
   }
 }
 
@@ -426,6 +440,11 @@ static vcommResult_t umrBindRegionWithIova(NicPdUmrCtx* nic, struct mlx5dv_mkey*
     klm[i].byte_count = htobe32(sges[i].length);
     klm[i].mkey = htobe32(sges[i].lkey);
     klm[i].address = htobe64(sges[i].addr);
+  }
+  for (size_t i = n_klms; i < klm_oct; i++) {
+    klm[i].byte_count = 0;
+    klm[i].mkey = htobe32(0x100U); // MLX5_INVALID_LKEY padding sentinel
+    klm[i].address = 0;
   }
 
   ibv_wr_start(qpx);

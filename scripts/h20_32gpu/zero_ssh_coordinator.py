@@ -374,7 +374,7 @@ def execute_worker_task(task: Dict[str, Any], hw_profile: Dict[str, Any], node_r
             env_r["MASTER_ADDR"] = master_addr
             env_r["MASTER_PORT"] = str(master_port)
             if env_r.get("AMEM_ENABLE") == "1":
-                env_r["AMEM_GROUPID"] = str(200 + (global_rank % 200))
+                env_r["AMEM_GROUPID"] = str(200 + node_rank)
             if task.get("isolate_cuda_visible_devices", False):
                 env_r["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
                 env_r["LOCAL_RANK"] = "0"

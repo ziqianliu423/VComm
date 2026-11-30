@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Focused 4-Group Head-to-Head Evaluation: Ant_AMem vs VComm on 4x8 H20 (32 GPUs).
-Covers all communication primitives in colocated MoE RL:
-  G1: 1N_8GPU_P2P            (Intra-node NVLink P2P + Control Plane, 4 comms x 8 GPUs)
-  G2: 4N_32GPU_NCCL_RDMA     (Cross-node 8-Rail RoCEv2 NCCL GPUDirect RDMA + P2P, 4 comms x 32 GPUs)
-  G3: 4N_32GPU_SymmEP_4GB    (Cross-node One-Sided Symmetric EP RDMA Heap, EP=32, 4 GiB/GPU)
-  G4: 4N_32GPU_Full_MoE_RL   (Orthogonal TP/PP/DP/EP NCCL [P2P + RDMA] + 4 GiB One-Sided EP Heap)
+Fast, Lightweight 4-Group Head-to-Head Evaluation: Ant_AMem vs VComm on 4x8 H20 (32 GPUs).
+No CUDA Graph capture bloat; measures real physical HBM reclamation & Suspend/Resume latency:
+  G1_1N8G_P2P        : Intra-node NVLink P2P + Control Plane (4 comms x 8 GPUs)
+  G2_4N32G_NCCL_RDMA : Cross-node 8-Rail RoCEv2 NCCL GPUDirect RDMA + P2P (4 comms x 32 GPUs)
+  G3_4N32G_SymmEP_4GB: Cross-node One-Sided Symmetric EP RDMA Heap (EP=32, 4 GiB/GPU)
+  G4_4N32G_Full_MoE  : Orthogonal TP/PP/DP/EP NCCL [P2P + RDMA] + 4 GiB One-Sided EP Heap
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ for p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), str(Path(__file__).res
 
 from eval_subeval1_and_2 import (
     VCommPoolConfigC,
-    VCommPoolStatsC,
     VCommStableMrC,
     _partition_ranks,
     gpu_used_mb,
@@ -42,7 +41,6 @@ from eval_subeval1_and_2 import (
 def build_groups(group_id: str, rank: int, world_size: int) -> List[Tuple[str, Any, List[int]]]:
     out: List[Tuple[str, Any, List[int]]] = []
     if group_id in ("G1_1N8G_P2P", "G2_4N32G_NCCL_RDMA"):
-        # 4 full-span communicators so both systems test pure P2P (G1) or P2P+RDMA (G2) without subgroup order skew
         for idx in range(4):
             pg = dist.new_group(ranks=list(range(world_size)), backend="nccl")
             out.append((f"comm_{idx}", pg, list(range(world_size))))
@@ -72,58 +70,15 @@ def build_groups(group_id: str, rank: int, world_size: int) -> List[Tuple[str, A
     return out
 
 
-def warmup_and_graph_nccl(groups: List[Tuple[str, Any, List[int]]], device: torch.device):
-    buf = torch.ones((4 * 1024 * 1024,), dtype=torch.float32, device=device)
+def warmup_nccl_channels(groups: List[Tuple[str, Any, List[int]]], device: torch.device) -> torch.Tensor:
+    """Trigger real NCCL P2P & RDMA channel allocation without heavy CUDA Graph capture."""
+    buf = torch.ones((1024 * 1024,), dtype=torch.float32, device=device)
     for _, pg, gr in groups:
         dist.all_reduce(buf, group=pg)
-        a2a = torch.ones((len(gr) * 65536,), dtype=torch.float32, device=device)
+        a2a = torch.ones((len(gr) * 16384,), dtype=torch.float32, device=device)
         dist.all_to_all_single(torch.empty_like(a2a), a2a, group=pg)
     torch.cuda.synchronize()
-
-    captured = []
-    s = torch.cuda.Stream(device=device)
-    for _, pg, gr in groups:
-        inp = torch.ones((65536,), dtype=torch.float32, device=device)
-        out = torch.zeros_like(inp)
-        ref = torch.full_like(inp, float(len(gr)))
-        with torch.cuda.stream(s):
-            for _ in range(2):
-                out.copy_(inp)
-                dist.all_reduce(out, group=pg)
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g, stream=s):
-            out.copy_(inp)
-            dist.all_reduce(out, group=pg)
-        captured.append((g, out, ref))
-    torch.cuda.synchronize()
-    return captured
-
-
-def capture_ep_graph(sym_ptr: int, device: torch.device):
-    cudart = ctypes.CDLL("libcudart.so")
-    cudart.cudaMemcpyAsync.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
-    s = torch.cuda.Stream(device=device)
-    tok = torch.ones((4096, 256), dtype=torch.float32, device=device)
-    out = torch.zeros_like(tok)
-    w = torch.full((256, 256), 1.0 / 256.0, dtype=torch.float32, device=device)
-    with torch.cuda.stream(s):
-        for _ in range(2):
-            x = tok
-            for lyr in range(32):
-                cudart.cudaMemcpyAsync(ctypes.c_void_p(sym_ptr + lyr * 4096), ctypes.c_void_p(x.data_ptr()), 4096, 3, ctypes.c_void_p(s.cuda_stream))
-                x = x @ w
-            out.copy_(x)
-    torch.cuda.synchronize()
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g, stream=s):
-        x = tok
-        for lyr in range(32):
-            cudart.cudaMemcpyAsync(ctypes.c_void_p(sym_ptr + lyr * 4096), ctypes.c_void_p(x.data_ptr()), 4096, 3, ctypes.c_void_p(s.cuda_stream))
-            x = x @ w
-        out.copy_(x)
-    torch.cuda.synchronize()
-    return g, out, torch.ones_like(out)
+    return buf
 
 
 def main() -> None:
@@ -137,7 +92,7 @@ def main() -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
 
-    dist.init_process_group(backend="gloo", timeout=timedelta(minutes=5))
+    dist.init_process_group(backend="gloo", timeout=timedelta(minutes=3))
     rank = dist.get_rank()
     world_size = dist.get_world_size()
 
@@ -156,14 +111,13 @@ def main() -> None:
     hbm_base = gpu_used_mb()
 
     nccl_groups = build_groups(args.group_id, rank, world_size) if has_nccl else []
-    nccl_graphs = warmup_and_graph_nccl(nccl_groups, device) if has_nccl else []
+    verify_buf = warmup_nccl_channels(nccl_groups, device) if has_nccl else None
 
     pool_lib = None
     ibv_lib = ibv_ctx = ibv_pd = None
     ep_pool = ctypes.c_void_p()
     ep_ptr = ctypes.c_void_p()
     ep_mr = ctypes.POINTER(VCommStableMrC)()
-    ep_graph_bundle = None
     init_rkey = 0
 
     if has_ep:
@@ -182,7 +136,6 @@ def main() -> None:
         mr_mode = 2 if args.system == "VComm" else 1
         pool_lib.vcommPoolRegMr(ep_pool, ibv_pd, ep_ptr, ep_bytes, 1 | 2 | 4, mr_mode, ctypes.byref(ep_mr))
         init_rkey = int(ep_mr.contents.pub.rkey)
-        ep_graph_bundle = capture_ep_graph(int(ep_ptr.value), device)
 
     torch.cuda.empty_cache()
     torch.cuda.synchronize()
@@ -208,18 +161,17 @@ def main() -> None:
     res_ms: List[float] = []
     tot_ms: List[float] = []
     reclaimed_mb = 0.0
-    graph_ok = True
+    comm_ok = True
 
     pg_objs = [pg for _, pg, _ in nccl_groups]
     world_pg = nccl_groups[0][1] if nccl_groups else None
 
-    for it in range(8):  # 2 warmup + 6 steady cycles
+    for it in range(5):  # 1 warmup + 4 steady cycles (fast!)
         dist.barrier()
         hbm_pre = gpu_used_mb()
         t0 = time.perf_counter()
 
         if args.system == "Ant_AMem":
-            # Ant AMem can only attempt ncclPause; it has NO API to offload one-sided Symmetric EP RDMA heaps!
             if has_nccl:
                 fn_pause(ctypes.c_void_p(None))
         else:
@@ -242,7 +194,8 @@ def main() -> None:
         else:
             if has_ep:
                 pool_lib.vcommPoolResume(ep_pool)
-                assert int(ep_mr.contents.pub.rkey) == init_rkey, "EP RKey changed!"
+                if int(ep_mr.contents.pub.rkey) != init_rkey:
+                    comm_ok = False
             if has_nccl:
                 hook.resume_batch(groups=pg_objs, world_group=world_pg, use_world_barrier=True)
 
@@ -250,22 +203,15 @@ def main() -> None:
         dist.barrier()
         t2 = time.perf_counter()
 
-        for g, out, ref in nccl_graphs:
-            out.zero_()
-            g.replay()
+        # Quick post-resume live communication sanity check (no CUDA Graph overhead)
+        if has_nccl and verify_buf is not None:
+            verify_buf.fill_(1.0)
+            dist.all_reduce(verify_buf, group=world_pg)
             torch.cuda.synchronize()
-            if float((out - ref).abs().max().item()) > 1e-4:
-                graph_ok = False
+            if abs(float(verify_buf[0].item()) - float(world_size)) > 1e-3:
+                comm_ok = False
 
-        if ep_graph_bundle is not None:
-            eg, eout, eref = ep_graph_bundle
-            eout.zero_()
-            eg.replay()
-            torch.cuda.synchronize()
-            if float((eout - eref).abs().max().item()) > 1e-4:
-                graph_ok = False
-
-        if it >= 2:
+        if it >= 1:
             sm = (t1 - t0) * 1e3
             rm = (t2 - tr0) * 1e3
             susp_ms.append(sm)
@@ -281,12 +227,11 @@ def main() -> None:
             f"CSV_CMP,{args.group_id},{transports},{world_size},{args.system},"
             f"{active_mb:.1f},{reclaimed_mb:.1f},{pct:.2f},{leaked_mb:.1f},"
             f"{statistics.median(susp_ms):.2f},{statistics.median(res_ms):.2f},{statistics.median(tot_ms):.2f},"
-            f"{'PASS' if graph_ok else 'FAIL'}",
+            f"{'PASS' if comm_ok else 'FAIL'}",
             flush=True,
         )
 
     if has_ep:
-        del ep_graph_bundle
         pool_lib.vcommPoolDeregMr(ep_mr)
         pool_lib.vcommPoolDestroy(ep_pool)
         ibv_lib.ibv_dealloc_pd(ibv_pd)

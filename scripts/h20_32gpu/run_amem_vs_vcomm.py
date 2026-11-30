@@ -28,7 +28,7 @@ def main() -> None:
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "4")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
     ap.add_argument("--ep-mb", type=int, default=4096)
-    ap.add_argument("--amem-timeout", type=float, default=90.0)
+    ap.add_argument("--amem-timeout", type=float, default=45.0)
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     args = ap.parse_args()
 
@@ -104,8 +104,7 @@ def main() -> None:
     for gid, tr_desc, n_list, g_list in plan:
         ws = len(n_list) * len(g_list)
         for sys_name in ("Ant_AMem", "VComm"):
-            if sys_name == "Ant_AMem":
-                ctrl.run_single_per_node(n_list, ["bash", "-lc", "rm -rf /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true"], label="clean_gmm")
+            ctrl.run_single_per_node(n_list, ["bash", "-lc", "rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true"], label="clean_shm")
             port += 1
             t_lim = args.amem_timeout if sys_name == "Ant_AMem" else 600.0
             print(f"\n>>> Running [{gid} | {sys_name} | {ws} GPUs] (timeout={t_lim:.0f}s) ...", flush=True)

@@ -153,6 +153,36 @@ def collect_node_hardware_profile(master_ip: str = "") -> Dict[str, Any]:
         except Exception:
             pass
 
+    # Filter `active_nics` by explicit `NCCL_IB_HCA` allowlist (or bonded RoCEv2 data-plane rails)
+    hca_env = os.environ.get("NCCL_IB_HCA", "").strip()
+    if hca_env and not hca_env.startswith("^"):
+        allow = [tok.split(":")[0].strip() for tok in hca_env.lstrip("=").split(",") if tok.strip()]
+        filtered = [n for n in allow if n in active_nics]
+        if not filtered:
+            filtered = [n for n in active_nics if any(n.startswith(p) for p in allow)]
+        if filtered:
+            active_nics = filtered
+    elif link_type == "RoCEv2" and any(n.startswith("mlx5_bond_") for n in active_nics):
+        bond_rails: List[str] = []
+        for n in active_nics:
+            if not n.startswith("mlx5_bond_"):
+                continue
+            ndir = f"/sys/class/infiniband/{n}/ports/1/gids"
+            has_v4 = False
+            if os.path.isdir(ndir):
+                for idx in range(16):
+                    try:
+                        gv = Path(os.path.join(ndir, str(idx))).read_text().strip()
+                        if gv.startswith("0000:0000:0000:0000:0000:ffff:"):
+                            has_v4 = True
+                            break
+                    except Exception:
+                        continue
+            if has_v4 and n != "mlx5_bond_0":
+                bond_rails.append(n)
+        if bond_rails:
+            active_nics = bond_rails
+
     gid_index_env = os.environ.get("NCCL_IB_GID_INDEX", "").strip()
     if gid_index_env:
         gid_index = int(gid_index_env)
@@ -343,6 +373,8 @@ def execute_worker_task(task: Dict[str, Any], hw_profile: Dict[str, Any], node_r
             env_r["NODE_RANK"] = str(node_rank)
             env_r["MASTER_ADDR"] = master_addr
             env_r["MASTER_PORT"] = str(master_port)
+            if env_r.get("AMEM_ENABLE") == "1":
+                env_r["AMEM_GROUPID"] = str(200 + (global_rank % 200))
             if task.get("isolate_cuda_visible_devices", False):
                 env_r["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
                 env_r["LOCAL_RANK"] = "0"

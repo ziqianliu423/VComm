@@ -425,25 +425,37 @@ def run_matrix_1a(args: argparse.Namespace, rank: int, world_size: int, device: 
                 res_times.append(rm)
                 tot_times.append(sm + rm)
     else:
-        from vcomm.nccl_hook import VCommProcessGroupHook
-
-        hook = VCommProcessGroupHook()
+        hook = None
+        fn_pause = fn_resume = None
         pg_objs = [pg for _, pg, _ in my_groups]
         world_pg = my_groups[0][1]
         use_wb = system.startswith("VCommPool")
 
-        # Measure true communication pool size from VComm / CUDA mem_get_info
-        st0 = hook.mem_stats()
-        if st0.get("total_bytes", 0) > 0:
-            active_comm_mb = st0["total_bytes"] / (1024.0 * 1024.0)
+        if system == "Ant_AMem":
+            proc_syms = ctypes.CDLL(None)
+            if not hasattr(proc_syms, "ncclPause"):
+                proc_syms = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"), mode=ctypes.RTLD_GLOBAL)
+            fn_pause = proc_syms.ncclPause
+            fn_pause.argtypes = [ctypes.c_void_p]
+            fn_resume = proc_syms.ncclResume
+            fn_resume.argtypes = [ctypes.c_void_p]
+        else:
+            from vcomm.nccl_hook import VCommProcessGroupHook
 
-        for it in range(12):  # 2 warmup + 10 steady cycles
+            hook = VCommProcessGroupHook()
+            st0 = hook.get_mem_stats()
+            if st0.get("total_bytes", 0) > 0:
+                active_comm_mb = st0["total_bytes"] / (1024.0 * 1024.0)
+
+        n_iters = 4 if (system == "Upstream_NCCL_232" and world_size >= 16) else 12
+        warmup = 1 if n_iters <= 4 else 2
+
+        for it in range(n_iters):
             cpu_barrier()
             hbm_pre = gpu_used_mb()
             t0 = time.perf_counter()
             if system == "Ant_AMem":
-                amem_lib = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"))
-                amem_lib.ncclPause()
+                fn_pause(ctypes.c_void_p(None))
             else:
                 hook.suspend_batch(groups=pg_objs, world_group=world_pg if use_wb else None, use_world_barrier=use_wb)
             torch.cuda.synchronize()
@@ -454,7 +466,7 @@ def run_matrix_1a(args: argparse.Namespace, rank: int, world_size: int, device: 
             reclaimed_mb = max(reclaimed_mb, max(0.0, hbm_pre - hbm_slp))
 
             if system == "Ant_AMem":
-                amem_lib.ncclResume()
+                fn_resume(ctypes.c_void_p(None))
             else:
                 hook.resume_batch(groups=pg_objs, world_group=world_pg if use_wb else None, use_world_barrier=use_wb)
             torch.cuda.synchronize()
@@ -463,7 +475,7 @@ def run_matrix_1a(args: argparse.Namespace, rank: int, world_size: int, device: 
 
             gp, gt, me = verify_captured_graphs(captured)
             graph_pass, graph_total, max_err = gp, gt, max(max_err, me)
-            if it >= 2:
+            if it >= warmup:
                 sm = (t1 - t0) * 1e3
                 rm = (t2 - t1) * 1e3
                 susp_times.append(sm)
@@ -544,8 +556,9 @@ def run_matrix_1b(args: argparse.Namespace, rank: int, world_size: int, device: 
         torch.cuda.synchronize()
         return g, out, torch.ones_like(out)
 
+    dev_idx = int(device.index) if device.index is not None else 0
     cfg = VCommPoolConfigC()
-    pool_lib.vcommPoolDefaultConfig(ctypes.byref(cfg), 0)
+    pool_lib.vcommPoolDefaultConfig(ctypes.byref(cfg), dev_idx)
     cfg.va_slab_cap_bytes = max(heap_bytes + (64 << 20), 2 << 30)
     cfg.max_superslab_bytes = max(heap_bytes, 2 << 30)
 
@@ -705,7 +718,8 @@ def run_mixed_batch_and_ablation(args: argparse.Namespace, rank: int, world_size
     pool_lib.vcommPoolConfigureNicPd(ibv_pd, ib_port, gid_idx)
     mr_access = 1 | 2 | 4
 
-    ep_heap_mb = int(args.heap_mb)  # default 8192 MB (8 GiB)
+    dev_idx = int(device.index) if device.index is not None else 0
+    ep_heap_mb = int(str(args.heap_mb).split(",")[0])  # default 8192 MB (8 GiB)
     ep_bytes = ep_heap_mb * 1024 * 1024
 
     ablation_configs = [
@@ -731,7 +745,7 @@ def run_mixed_batch_and_ablation(args: argparse.Namespace, rank: int, world_size
         # Create 8 bilateral communicator pools (each: 24 small stateful control blocks + 16 channel scratch buffers = 512 MiB)
         for p_idx in range(8):
             pcfg = VCommPoolConfigC()
-            pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg), 0)
+            pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg), dev_idx)
             pcfg.enable_offload = 1
             pcfg.enable_opt_ctrl_compaction = opt1
             pcfg.enable_opt_superslab_vmm = opt2
@@ -760,7 +774,7 @@ def run_mixed_batch_and_ablation(args: argparse.Namespace, rank: int, world_size
 
         # Create 1x 8 GiB One-Sided Symmetric EP Pool (`INVARIANT_MKEY`)
         ep_cfg = VCommPoolConfigC()
-        pool_lib.vcommPoolDefaultConfig(ctypes.byref(ep_cfg), 0)
+        pool_lib.vcommPoolDefaultConfig(ctypes.byref(ep_cfg), dev_idx)
         ep_cfg.va_slab_cap_bytes = max(ep_bytes + (64 << 20), 2 << 30)
         ep_cfg.max_superslab_bytes = max(ep_bytes, 2 << 30)
         ep_cfg.enable_offload = 1
@@ -991,7 +1005,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=["1a", "1b", "1c", "subeval2"], required=True)
     parser.add_argument("--topology", type=str, default="4N_32GPU_Train4D5D")
     parser.add_argument("--system", type=str, default="VCommPool")
-    parser.add_argument("--heap-mb", type=int, default=8192)
+    parser.add_argument("--heap-mb", type=str, default="8192")
     args = parser.parse_args()
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1006,7 +1020,10 @@ def main() -> None:
     if args.mode == "1a":
         run_matrix_1a(args, rank, world_size, device)
     elif args.mode == "1b":
-        run_matrix_1b(args, rank, world_size, device)
+        for h_mb in [int(x) for x in str(args.heap_mb).split(",") if x.strip()]:
+            args.heap_mb = h_mb
+            run_matrix_1b(args, rank, world_size, device)
+            torch.cuda.empty_cache()
     else:
         run_mixed_batch_and_ablation(args, rank, world_size, device)
 

@@ -318,9 +318,11 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
     ep_bytes = int(args.heap_mb) * 1024 * 1024
     num_cycles = int(args.cycles)  # default 500!
 
+    dev_idx = int(device.index) if device.index is not None else 0
+
     # First measure `RESIDENT_MB=2` host_arena_bytes quickly for Table 2 comparison
     pcfg2 = VCommPoolConfigC()
-    pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg2), 0)
+    pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg2), dev_idx)
     pcfg2.stateful_resident_threshold_bytes = 2 * 1024 * 1024
     ptmp = ctypes.c_void_p()
     pool_lib.vcommPoolCreate(ctypes.byref(pcfg2), ctypes.byref(ptmp))
@@ -344,7 +346,7 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
 
     for _ in range(8):
         pcfg = VCommPoolConfigC()
-        pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg), 0)
+        pool_lib.vcommPoolDefaultConfig(ctypes.byref(pcfg), dev_idx)
         pcfg.stateful_resident_threshold_bytes = 0
         p = ctypes.c_void_p()
         pool_lib.vcommPoolCreate(ctypes.byref(pcfg), ctypes.byref(p))
@@ -362,7 +364,7 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
             mrs.append(mr_p)
 
     ep_cfg = VCommPoolConfigC()
-    pool_lib.vcommPoolDefaultConfig(ctypes.byref(ep_cfg), 0)
+    pool_lib.vcommPoolDefaultConfig(ctypes.byref(ep_cfg), dev_idx)
     ep_cfg.va_slab_cap_bytes = max(ep_bytes + (64 << 20), 2 << 30)
     ep_cfg.max_superslab_bytes = max(ep_bytes, 2 << 30)
     ep_pool = ctypes.c_void_p()

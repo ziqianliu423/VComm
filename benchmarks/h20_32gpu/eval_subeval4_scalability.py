@@ -170,21 +170,33 @@ def run_4a_k_scaling(args: argparse.Namespace, rank: int, world_size: int, devic
                 res_times.append((t2 - t1) * 1e3)
                 tot_times.append((t2 - t0) * 1e3)
     else:
-        from vcomm.nccl_hook import VCommProcessGroupHook
+        hook = None
+        fn_pause = fn_resume = None
+        if system == "Ant_AMem":
+            proc_syms = ctypes.CDLL(None)
+            if not hasattr(proc_syms, "ncclPause"):
+                proc_syms = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"), mode=ctypes.RTLD_GLOBAL)
+            fn_pause = proc_syms.ncclPause
+            fn_pause.argtypes = [ctypes.c_void_p]
+            fn_resume = proc_syms.ncclResume
+            fn_resume.argtypes = [ctypes.c_void_p]
+        else:
+            from vcomm.nccl_hook import VCommProcessGroupHook
 
-        hook = VCommProcessGroupHook()
-        st0 = hook.mem_stats()
-        if st0.get("total_bytes", 0) > 0:
-            dyn_mb = st0["total_bytes"] / (1024.0 * 1024.0)
+            hook = VCommProcessGroupHook()
+            st0 = hook.get_mem_stats()
+            if st0.get("total_bytes", 0) > 0:
+                dyn_mb = st0["total_bytes"] / (1024.0 * 1024.0)
         use_wb = (system == "VCommPool_WithWorld")
+        n_iters = 4 if (system == "Upstream_NCCL_232" and world_size >= 16) else 12
+        warmup = 1 if n_iters <= 4 else 2
 
-        for it in range(12):
+        for it in range(n_iters):
             dist.barrier()
             hbm_pre = gpu_used_mb()
             t0 = time.perf_counter()
             if system == "Ant_AMem":
-                amem_lib = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"))
-                amem_lib.ncclPause()
+                fn_pause(ctypes.c_void_p(None))
             else:
                 hook.suspend_batch(
                     groups=cyclic_pgs,
@@ -197,7 +209,7 @@ def run_4a_k_scaling(args: argparse.Namespace, rank: int, world_size: int, devic
             reclaimed_mb = max(reclaimed_mb, max(0.0, hbm_pre - gpu_used_mb()))
 
             if system == "Ant_AMem":
-                amem_lib.ncclResume()
+                fn_resume(ctypes.c_void_p(None))
             else:
                 hook.resume_batch(
                     groups=cyclic_pgs,
@@ -211,7 +223,7 @@ def run_4a_k_scaling(args: argparse.Namespace, rank: int, world_size: int, devic
             gp, gt, _ = verify_captured_graphs(captured)
             if gp != gt:
                 graph_ok = 0
-            if it >= 2:
+            if it >= warmup:
                 susp_times.append((t1 - t0) * 1e3)
                 res_times.append((t2 - t1) * 1e3)
                 tot_times.append((t2 - t0) * 1e3)
@@ -258,9 +270,20 @@ def run_4b_paired_density(args: argparse.Namespace, rank: int, world_size: int, 
     torch.cuda.synchronize()
     dyn_mb = max(1.0, gpu_used_mb() - hbm0)
 
-    from vcomm.nccl_hook import VCommProcessGroupHook
+    hook = None
+    fn_pause = fn_resume = None
+    if system == "Ant_AMem":
+        proc_syms = ctypes.CDLL(None)
+        if not hasattr(proc_syms, "ncclPause"):
+            proc_syms = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"), mode=ctypes.RTLD_GLOBAL)
+        fn_pause = proc_syms.ncclPause
+        fn_pause.argtypes = [ctypes.c_void_p]
+        fn_resume = proc_syms.ncclResume
+        fn_resume.argtypes = [ctypes.c_void_p]
+    else:
+        from vcomm.nccl_hook import VCommProcessGroupHook
 
-    hook = VCommProcessGroupHook()
+        hook = VCommProcessGroupHook()
     use_wb = system.startswith("VCommPool") and system != "Config_0_Base"
     pair_world = my_pair_pgs[0]
 
@@ -278,8 +301,7 @@ def run_4b_paired_density(args: argparse.Namespace, rank: int, world_size: int, 
         hbm_pre = gpu_used_mb()
         t0 = time.perf_counter()
         if system == "Ant_AMem":
-            amem_lib = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"))
-            amem_lib.ncclPause()
+            fn_pause(ctypes.c_void_p(None))
         else:
             hook.suspend_batch(
                 groups=my_pair_pgs,
@@ -293,7 +315,7 @@ def run_4b_paired_density(args: argparse.Namespace, rank: int, world_size: int, 
         dist.barrier()
         tr0 = time.perf_counter()
         if system == "Ant_AMem":
-            amem_lib.ncclResume()
+            fn_resume(ctypes.c_void_p(None))
         else:
             hook.resume_batch(
                 groups=my_pair_pgs,

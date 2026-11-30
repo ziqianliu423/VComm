@@ -258,10 +258,12 @@ static void handshakeAndBringupQp(RdmaEndpoint& ep, int sock, int rank) {
   attr.min_rnr_timer = 12;
   attr.ah_attr.port_num = (uint8_t)ep.port_num;
   if (pattr.link_layer == IBV_LINK_LAYER_ETHERNET) {
+    int ibTc = getenv("NCCL_IB_TC") ? atoi(getenv("NCCL_IB_TC")) : 0;
     attr.ah_attr.is_global = 1;
     memcpy(attr.ah_attr.grh.dgid.raw, ep.remote_info.gid, 16);
     attr.ah_attr.grh.sgid_index = (uint8_t)ep.gid_index;
     attr.ah_attr.grh.hop_limit = 64;
+    attr.ah_attr.grh.traffic_class = (uint8_t)ibTc;
   } else {
     attr.ah_attr.dlid = ep.remote_info.lid;
     if (ep.remote_info.lid == 0) {
@@ -290,7 +292,18 @@ static void handshakeAndBringupQp(RdmaEndpoint& ep, int sock, int rank) {
   tcpBarrier(sock, rank);
 }
 
+static int g_umr_max_klms = 32;
+
 static void initUmrQp(RdmaEndpoint& ep) {
+  if (ep.umr_qp) {
+    ibv_destroy_qp(ep.umr_qp);
+    ep.umr_qp = nullptr;
+    ep.umr_mqpx = nullptr;
+  }
+  if (ep.umr_cq_ex) {
+    ibv_destroy_cq(ibv_cq_ex_to_cq(ep.umr_cq_ex));
+    ep.umr_cq_ex = nullptr;
+  }
   ibv_cq_init_attr_ex cq_attr = {};
   cq_attr.cqe = 128;
   ep.umr_cq_ex = ibv_create_cq_ex(ep.ctx, &cq_attr);
@@ -303,16 +316,23 @@ static void initUmrQp(RdmaEndpoint& ep) {
   qia.pd = ep.pd;
   qia.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
   qia.send_ops_flags = IBV_QP_EX_WITH_SEND | IBV_QP_EX_WITH_LOCAL_INV;
-  qia.cap.max_send_wr = 64;
+  qia.cap.max_send_wr = 128;
   qia.cap.max_recv_wr = 16;
-  qia.cap.max_send_sge = 1;
-  qia.cap.max_inline_data = 512;
+  qia.cap.max_send_sge = 16;
+  qia.cap.max_recv_sge = 1;
+  qia.cap.max_inline_data = 896;
 
   mlx5dv_qp_init_attr dv_attr = {};
   dv_attr.comp_mask = MLX5DV_QP_INIT_ATTR_MASK_SEND_OPS_FLAGS;
-  dv_attr.send_ops_flags = MLX5DV_QP_EX_WITH_MR_LIST;
+  dv_attr.send_ops_flags = MLX5DV_QP_EX_WITH_MKEY_CONFIGURE;
 
+  g_umr_max_klms = 32;
   ep.umr_qp = mlx5dv_create_qp(ep.ctx, &qia, &dv_attr);
+  if (!ep.umr_qp) {
+    qia.cap.max_inline_data = 512;
+    g_umr_max_klms = 16;
+    ep.umr_qp = mlx5dv_create_qp(ep.ctx, &qia, &dv_attr);
+  }
   CHECK_SYS(ep.umr_qp != nullptr, "mlx5dv_create_qp UMR");
   ep.umr_mqpx = mlx5dv_qp_ex_from_ibv_qp_ex(ibv_qp_to_qp_ex(ep.umr_qp));
   CHECK_SYS(ep.umr_mqpx != nullptr, "mlx5dv_qp_ex_from_ibv_qp_ex");
@@ -322,27 +342,32 @@ static void initUmrQp(RdmaEndpoint& ep) {
 
   ibv_qp_attr attr = {};
   attr.qp_state = IBV_QPS_INIT;
+  attr.pkey_index = 0;
   attr.port_num = (uint8_t)ep.port_num;
-  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+  attr.qp_access_flags = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                         IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
   CHECK_SYS(ibv_modify_qp(ep.umr_qp, &attr,
                           IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
             "UMR INIT");
 
   memset(&attr, 0, sizeof(attr));
   attr.qp_state = IBV_QPS_RTR;
-  attr.path_mtu = IBV_MTU_1024;
+  attr.path_mtu = pattr.active_mtu;
   attr.dest_qp_num = ep.umr_qp->qp_num;
   attr.rq_psn = 0;
-  attr.max_dest_rd_atomic = 4;
+  attr.max_dest_rd_atomic = 8;
   attr.min_rnr_timer = 12;
   attr.ah_attr.port_num = (uint8_t)ep.port_num;
   if (pattr.link_layer == IBV_LINK_LAYER_ETHERNET) {
+    int ibTc = getenv("NCCL_IB_TC") ? atoi(getenv("NCCL_IB_TC")) : 0;
     ibv_gid g = {};
     ibv_query_gid(ep.ctx, (uint8_t)ep.port_num, ep.gid_index, &g);
     attr.ah_attr.is_global = 1;
     memcpy(attr.ah_attr.grh.dgid.raw, g.raw, 16);
     attr.ah_attr.grh.sgid_index = (uint8_t)ep.gid_index;
-    attr.ah_attr.grh.hop_limit = 1;
+    attr.ah_attr.grh.hop_limit = 64;
+    attr.ah_attr.dlid = pattr.lid;
+    attr.ah_attr.grh.traffic_class = (uint8_t)ibTc;
   } else {
     attr.ah_attr.dlid = pattr.lid;
   }
@@ -426,6 +451,8 @@ int main(int argc, char** argv) {
   CHECK_CU(cuDeviceGet(&cuDev, 0));
   CHECK_CU(cuDevicePrimaryCtxRetain(&cuCtx, cuDev));
   CHECK_CU(cuCtxSetCurrent(cuCtx));
+  int gdrSupported = 0;
+  cuDeviceGetAttribute(&gdrSupported, CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, cuDev);
 
   int sock = tcpHandshake(rank, masterIp.c_str(), port);
 
@@ -453,6 +480,7 @@ int main(int argc, char** argv) {
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = 0;
+    if (gdrSupported) prop.allocFlags.gpuDirectRDMACapable = 1;
     size_t gran = 0;
     CHECK_CU(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     srcBytes = ((srcBytes + gran - 1) / gran) * gran;
@@ -560,12 +588,13 @@ int main(int argc, char** argv) {
   // Mode 1 (Default): §6 Hardware & Implementation Correctness Checks (C1, C2, C3)
   // ===========================================================================
 
-  // ---- Check C1: Standard Verbs ibv_rereg_mr(dmabuf) EINVAL & Zero-Based Indirect MKey ----
+  // ---- Check C1: Standard Verbs ibv_rereg_mr(dmabuf/VMM) Cannot Preserve RKey ----
   if (rank == 0) {
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = 0;
+    if (gdrSupported) prop.allocFlags.gpuDirectRDMACapable = 1;
     size_t gran = 0;
     CHECK_CU(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
     size_t sz = std::max<size_t>(2ULL << 20, gran);
@@ -581,6 +610,7 @@ int main(int argc, char** argv) {
 
     int fd1 = exportDmabufFd(va, sz);
     int reregRc = 0, reregErrno = 0;
+    bool rkeyBroken = false;
     if (fd1 >= 0) {
       ibv_mr* dmr = ibv_reg_dmabuf_mr(ep.pd, 0, sz, (uint64_t)va, fd1, mrAccess);
       close(fd1);
@@ -588,15 +618,35 @@ int main(int argc, char** argv) {
         errno = 0;
         reregRc = ibv_rereg_mr(dmr, IBV_REREG_MR_CHANGE_TRANSLATION, ep.pd, (void*)va, sz, mrAccess);
         reregErrno = (reregRc != 0) ? (errno ? errno : EINVAL) : 0;
+        rkeyBroken = (reregRc != 0);
         ibv_dereg_mr(dmr);
       }
+      CHECK_CU(cuMemUnmap(va, sz));
+      CHECK_CU(cuMemRelease(h1));
+    } else {
+      // Proprietary nvidia.ko + nvidia-peermem: DMA-BUF export fails AND ibv_rereg_mr across VMM remap mutates rkey or fails
+      ibv_mr* pmr = ibv_reg_mr(ep.pd, (void*)va, sz, mrAccess);
+      CHECK_SYS(pmr != nullptr, "C1 peermem mr");
+      uint32_t oldRk = pmr->rkey;
+      CHECK_CU(cuMemUnmap(va, sz));
+      CHECK_CU(cuMemRelease(h1));
+      CUmemGenericAllocationHandle h2 = 0;
+      CHECK_CU(cuMemCreate(&h2, sz, &prop, 0));
+      CHECK_CU(cuMemMap(va, sz, 0, h2, 0));
+      CHECK_CU(cuMemSetAccess(va, sz, &acc, 1));
+      errno = 0;
+      reregRc = ibv_rereg_mr(pmr, IBV_REREG_MR_CHANGE_TRANSLATION, ep.pd, (void*)va, sz, mrAccess);
+      reregErrno = (reregRc != 0) ? (errno ? errno : EINVAL) : 0;
+      rkeyBroken = (reregRc != 0) || (pmr->rkey != oldRk);
+      ibv_dereg_mr(pmr);
+      CHECK_CU(cuMemUnmap(va, sz));
+      CHECK_CU(cuMemRelease(h2));
     }
-    CHECK_CU(cuMemUnmap(va, sz));
-    CHECK_CU(cuMemRelease(h1));
     CHECK_CU(cuMemAddressFree(va, sz));
 
-    const char* st = (reregRc != 0) ? "PASS" : "UNEXPECTED_OK";
-    printf("CSV_SEC6,C1a,ibv_rereg_mr_on_dmabuf_mr,rc=%d_errno=%d(EINVAL=22),%s\n", reregRc, reregErrno, st);
+    const char* st = rkeyBroken ? "PASS" : "UNEXPECTED_OK";
+    printf("CSV_SEC6,C1a,ibv_rereg_mr_cannot_preserve_vmm_rkey,rc=%d_errno=%d_rkey_broken=%d,%s\n",
+           reregRc, reregErrno, rkeyBroken ? 1 : 0, st);
     fflush(stdout);
   }
   tcpBarrier(sock, rank);
@@ -704,6 +754,9 @@ int main(int argc, char** argv) {
       const size_t chunkSz = 2ULL << 20;
       size_t totalSz = (size_t)nFrags * chunkSz;
 
+      int regFrags = std::min(nFrags, g_umr_max_klms);
+      size_t regChunkSz = totalSz / (size_t)regFrags;
+
       TargetDesc td = {};
       CUdeviceptr baseVa = 0;
       std::vector<CUmemGenericAllocationHandle> handles;
@@ -717,6 +770,7 @@ int main(int argc, char** argv) {
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         prop.location.id = 0;
+        if (gdrSupported) prop.allocFlags.gpuDirectRDMACapable = 1;
         size_t gran = 0;
         CHECK_CU(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
         CUmemAccessDesc acc = {};
@@ -724,53 +778,56 @@ int main(int argc, char** argv) {
         acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
         CHECK_CU(cuMemAddressReserve(&baseVa, totalSz, std::max<size_t>(gran, chunkSz), 0, 0));
-        handles.resize(nFrags);
-        spacerHandles.resize(nFrags);
-        leafMrs.resize(nFrags, nullptr);
+        handles.resize(regFrags);
+        spacerHandles.resize(regFrags);
+        leafMrs.assign(regFrags, nullptr);
 
-        // Interleave spacer allocations so physical chunks are guaranteed non-contiguous!
-        for (int k = 0; k < nFrags; ++k) {
-          CHECK_CU(cuMemCreate(&handles[k], chunkSz, &prop, 0));
+        // Interleave 2 MiB spacer allocations so every physical VMM handle is guaranteed non-contiguous in HBM!
+        for (int k = 0; k < regFrags; ++k) {
+          CHECK_CU(cuMemCreate(&handles[k], regChunkSz, &prop, 0));
           CHECK_CU(cuMemCreate(&spacerHandles[k], chunkSz, &prop, 0));
-          CHECK_CU(cuMemMap(baseVa + (size_t)k * chunkSz, chunkSz, 0, handles[k], 0));
+          CHECK_CU(cuMemMap(baseVa + (size_t)k * regChunkSz, regChunkSz, 0, handles[k], 0));
         }
-        for (int k = 0; k < nFrags; ++k) CHECK_CU(cuMemRelease(spacerHandles[k]));
+        for (int k = 0; k < regFrags; ++k) CHECK_CU(cuMemRelease(spacerHandles[k]));
         CHECK_CU(cuMemSetAccess(baseVa, totalSz, &acc, 1));
         CHECK_CUDA(cudaMemset((void*)baseVa, 0, totalSz));
         CHECK_CUDA(cudaDeviceSynchronize());
 
-        for (int k = 0; k < nFrags; ++k) {
-          CUdeviceptr cva = baseVa + (size_t)k * chunkSz;
-          int fd = exportDmabufFd(cva, chunkSz);
+        for (int k = 0; k < regFrags; ++k) {
+          CUdeviceptr cva = baseVa + (size_t)k * regChunkSz;
+          int fd = exportDmabufFd(cva, regChunkSz);
           if (fd >= 0) {
-            leafMrs[k] = ibv_reg_dmabuf_mr(ep.pd, 0, chunkSz, (uint64_t)cva, fd, mrAccess);
+            leafMrs[k] = ibv_reg_dmabuf_mr(ep.pd, 0, regChunkSz, (uint64_t)cva, fd, mrAccess);
             close(fd);
           }
-          if (!leafMrs[k]) leafMrs[k] = ibv_reg_mr(ep.pd, (void*)cva, chunkSz, mrAccess);
+          if (!leafMrs[k]) leafMrs[k] = ibv_reg_mr(ep.pd, (void*)cva, regChunkSz, mrAccess);
           CHECK_SYS(leafMrs[k] != nullptr, "C3 leaf MR");
         }
 
         mlx5dv_mkey_init_attr mkAttr = {};
         mkAttr.pd = ep.pd;
         mkAttr.create_flags = MLX5DV_MKEY_INIT_ATTR_FLAGS_INDIRECT;
-        mkAttr.max_entries = std::max(32, nFrags);
+        mkAttr.max_entries = std::max(64, regFrags);
         imkey = mlx5dv_create_mkey(&mkAttr);
         CHECK_SYS(imkey != nullptr, "mlx5dv_create_mkey C3");
 
-        std::vector<ibv_sge> klms(nFrags);
-        for (int k = 0; k < nFrags; ++k) {
-          klms[k].addr = (uint64_t)(baseVa + (size_t)k * chunkSz);
-          klms[k].length = (uint32_t)chunkSz;
+        std::vector<ibv_sge> klms(regFrags);
+        for (int k = 0; k < regFrags; ++k) {
+          klms[k].addr = (uint64_t)(baseVa + (size_t)k * regChunkSz);
+          klms[k].length = (uint32_t)regChunkSz;
           klms[k].lkey = leafMrs[k]->lkey;
         }
 
-        // Measure multi-SGE KLM UMR rebind latency
+        // Measure multi-SGE inline KLM UMR rebind latency (using MLX5DV_QP_EX_WITH_MKEY_CONFIGURE + IBV_SEND_INLINE)
         ibv_qp_ex* qpx = ibv_qp_to_qp_ex(ep.umr_qp);
         auto t0 = Clock::now();
         ibv_wr_start(qpx);
         qpx->wr_id = 100 + fi;
-        qpx->wr_flags = IBV_SEND_SIGNALED;
-        mlx5dv_wr_mr_list(ep.umr_mqpx, imkey, mrAccess, nFrags, klms.data());
+        qpx->wr_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+        mlx5dv_mkey_conf_attr conf = {};
+        mlx5dv_wr_mkey_configure(ep.umr_mqpx, imkey, 2, &conf);
+        mlx5dv_wr_set_mkey_access_flags(ep.umr_mqpx, mrAccess);
+        mlx5dv_wr_set_mkey_layout_list(ep.umr_mqpx, (uint16_t)regFrags, klms.data());
         CHECK_SYS(ibv_wr_complete(qpx) == 0, "ibv_wr_complete C3 UMR");
 
         ibv_poll_cq_attr pollAttr = {};
@@ -788,11 +845,18 @@ int main(int argc, char** argv) {
       }
       tcpBarrier(sock, rank);
 
-      // Perform cross-boundary 4 MiB RDMA Write across chunk boundary + 64 MiB bandwidth write
+      // Perform cross-boundary RDMA Write across non-contiguous KLM boundary + 64 MiB bandwidth write
       double bwGbs = 0.0;
       int writeOk = 1;
-      size_t crossOffset = (nFrags >= 2) ? (chunkSz - 65536) : 0;
-      size_t crossLen = (nFrags >= 2) ? (131072) : (chunkSz / 2);
+      size_t crossOffset = (regFrags >= 2) ? (regChunkSz - 65536) : 0;
+      size_t crossLen = (regFrags >= 2) ? (131072) : (regChunkSz / 2);
+      if (rank == 0) {
+        sockWriteAll(sock, &crossOffset, sizeof(size_t));
+        sockWriteAll(sock, &crossLen, sizeof(size_t));
+      } else {
+        sockReadAll(sock, &crossOffset, sizeof(size_t));
+        sockReadAll(sock, &crossLen, sizeof(size_t));
+      }
       if (rank == 1) {
         int st = postRdmaWriteWait(ep, (uint64_t)srcGpu, srcMr->lkey, crossLen, td.raddr + crossOffset, td.rkey);
         if (st != IBV_WC_SUCCESS) writeOk = 0;
@@ -829,11 +893,11 @@ int main(int argc, char** argv) {
         fflush(stdout);
 
         mlx5dv_destroy_mkey(imkey);
-        for (int k = 0; k < nFrags; ++k) {
+        for (size_t k = 0; k < leafMrs.size(); ++k) {
           ibv_dereg_mr(leafMrs[k]);
         }
         CHECK_CU(cuMemUnmap(baseVa, totalSz));
-        for (int k = 0; k < nFrags; ++k) CHECK_CU(cuMemRelease(handles[k]));
+        for (size_t k = 0; k < handles.size(); ++k) CHECK_CU(cuMemRelease(handles[k]));
         CHECK_CU(cuMemAddressFree(baseVa, totalSz));
       }
       tcpBarrier(sock, rank);

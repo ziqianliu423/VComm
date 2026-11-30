@@ -230,6 +230,8 @@ class VCommProcessGroupHook:
             "suspended_comms": int(n_susp.value),
         }
 
+    mem_stats = get_mem_stats
+
     def suspend_batch(
         self,
         groups: Optional[Sequence[Any]] = None,
@@ -279,6 +281,19 @@ class VCommProcessGroupHook:
             }
 
         dev = self._effective_device()
+        proc = ctypes.CDLL(None)
+        if not hasattr(proc, "ncclCommSuspendBatch") and hasattr(proc, "ncclCommSuspend"):
+            fn_s = proc.ncclCommSuspend
+            fn_s.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            fn_s.restype = ctypes.c_int
+            targets = [c for c in self.list_comms() if c.handle not in excl and c.handle not in getattr(self, "_py_susp", set())]
+            for c in targets:
+                rc = int(fn_s(ctypes.c_void_p(c.handle), int(flags)))
+                if rc != 0:
+                    raise RuntimeError(f"ncclCommSuspend failed with ncclResult_t={rc}")
+            self._py_susp = getattr(self, "_py_susp", set()) | {c.handle for c in targets}
+            return {"elapsed_ms": (time.perf_counter() - t0) * 1e3, "mode": "upstream_serial", "stats": self.get_mem_stats()}
+
         rc = int(self._lib.vcomm_pg_suspend_all(dev, 1 if use_world_barrier else 0, int(flags)))
         dt_ms = (time.perf_counter() - t0) * 1e3
         if rc != 0:
@@ -336,6 +351,20 @@ class VCommProcessGroupHook:
             }
 
         dev = self._effective_device()
+        proc = ctypes.CDLL(None)
+        if not hasattr(proc, "ncclCommResumeBatch") and hasattr(proc, "ncclCommResume"):
+            fn_r = proc.ncclCommResume
+            fn_r.argtypes = [ctypes.c_void_p]
+            fn_r.restype = ctypes.c_int
+            py_s = getattr(self, "_py_susp", set())
+            targets = [c for c in self.list_comms() if c.handle not in excl and (c.suspended or c.handle in py_s)]
+            for c in targets:
+                rc = int(fn_r(ctypes.c_void_p(c.handle)))
+                if rc != 0:
+                    raise RuntimeError(f"ncclCommResume failed with ncclResult_t={rc}")
+            self._py_susp = set()
+            return {"elapsed_ms": (time.perf_counter() - t0) * 1e3, "mode": "upstream_serial", "stats": self.get_mem_stats()}
+
         rc = int(self._lib.vcomm_pg_resume_all(dev, 1 if use_world_barrier else 0))
         dt_ms = (time.perf_counter() - t0) * 1e3
         if rc != 0:

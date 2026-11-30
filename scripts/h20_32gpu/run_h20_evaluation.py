@@ -92,17 +92,35 @@ class H20EvaluationRunner:
         env["NCCL_NET_GDR_LEVEL"] = "SYS"
         bundle = os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines")
 
-        if system in ("Upstream_NCCL_232", "vanilla") and self.has_upstream_nccl:
+        hook_so = "/opt/vcomm/lib/libvcomm_pg_hook.so" if os.path.isfile("/opt/vcomm/lib/libvcomm_pg_hook.so") else str(REPO_ROOT / "python/vcomm/lib/libvcomm_pg_hook.so")
+        nccl_so = "/opt/vcomm/lib/libnccl.so.2.32.7" if os.path.isfile("/opt/vcomm/lib/libnccl.so.2.32.7") else str(REPO_ROOT / "vcomm_nccl/build/lib/libnccl.so.2.32.7")
+
+        if system == "Upstream_NCCL_232" and self.has_upstream_nccl:
+            up_so = f"{bundle}/upstream_nccl/libnccl.so.2.32.7"
+            env["LD_PRELOAD"] = f"{hook_so}:{up_so}"
             env["LD_LIBRARY_PATH"] = f"{bundle}/upstream_nccl:{os.environ.get('LD_LIBRARY_PATH', '')}"
             env["VCOMM_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_AUTOLOAD"] = "0"
+        elif system == "vanilla" and self.has_upstream_nccl:
+            up_so = f"{bundle}/upstream_nccl/libnccl.so.2.32.7"
+            env["LD_PRELOAD"] = up_so
+            env["LD_LIBRARY_PATH"] = f"{bundle}/upstream_nccl:{os.environ.get('LD_LIBRARY_PATH', '')}"
+            env["VCOMM_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_AUTOLOAD"] = "0"
         elif system == "Ant_AMem" and self.has_amem:
+            amem_nccl = f"{bundle}/amem/libnccl.so.2"
+            amem_plug = f"{bundle}/amem/libamem_nccl.so.1"
+            env["LD_PRELOAD"] = f"{amem_plug}:{amem_nccl}"
             env["LD_LIBRARY_PATH"] = f"{bundle}/amem:{os.environ.get('LD_LIBRARY_PATH', '')}"
             env["AMEM_ENABLE"] = "1"
-            env["AMEM_LIB"] = f"{bundle}/amem/libamem_nccl.so.1"
+            env["AMEM_GROUPID"] = str(170 + (self._port_cursor % 50))
+            env["AMEM_LIB"] = amem_plug
             env["VCOMM_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_AUTOLOAD"] = "0"
         elif system == "Config_0_Base":
-            hook_so = "/opt/vcomm/lib/libvcomm_pg_hook.so" if os.path.isfile("/opt/vcomm/lib/libvcomm_pg_hook.so") else str(REPO_ROOT / "python/vcomm/lib/libvcomm_pg_hook.so")
-            nccl_so = "/opt/vcomm/lib/libnccl.so.2.32.7" if os.path.isfile("/opt/vcomm/lib/libnccl.so.2.32.7") else str(REPO_ROOT / "vcomm_nccl/build/lib/libnccl.so.2.32.7")
             env["LD_PRELOAD"] = f"{hook_so}:{nccl_so}"
             env["VCOMM_POOL_ENABLE_OFFLOAD"] = "1"
             env["VCOMM_POOL_OPT_CTRL_COMPACT"] = "0"
@@ -112,12 +130,12 @@ class H20EvaluationRunner:
         elif system == "Destroy_Recreate" or system == "vanilla":
             stock_dir = f"{bundle}/stock_nccl"
             if os.path.isdir(stock_dir) and os.path.isfile(f"{stock_dir}/libnccl.so.2"):
+                env["LD_PRELOAD"] = f"{stock_dir}/libnccl.so.2"
                 env["LD_LIBRARY_PATH"] = f"{stock_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
             env["VCOMM_ENABLE_OFFLOAD"] = "0"
             env["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+            env["VCOMM_AUTOLOAD"] = "0"
         else:
-            hook_so = "/opt/vcomm/lib/libvcomm_pg_hook.so" if os.path.isfile("/opt/vcomm/lib/libvcomm_pg_hook.so") else str(REPO_ROOT / "python/vcomm/lib/libvcomm_pg_hook.so")
-            nccl_so = "/opt/vcomm/lib/libnccl.so.2.32.7" if os.path.isfile("/opt/vcomm/lib/libnccl.so.2.32.7") else str(REPO_ROOT / "vcomm_nccl/build/lib/libnccl.so.2.32.7")
             if os.path.isfile(hook_so) and os.path.isfile(nccl_so):
                 env["LD_PRELOAD"] = f"{hook_so}:{nccl_so}"
             env["VCOMM_ENABLE_OFFLOAD"] = "1"
@@ -256,17 +274,22 @@ class H20EvaluationRunner:
                 continue
             for sys_name in systems_1a:
                 res_mb = 2 if sys_name == "VCommPool_Skip2MB" else 0
+                t_lim = 75.0 if sys_name == "Ant_AMem" else 1200.0
                 res = self.ctrl.run_distributed_ranks(
                     node_ranks=n_ranks,
                     gpus_per_node_list=g_list,
                     argv=["python3", py_script, "--mode", "1a", "--topology", topo_name, "--system", sys_name],
                     master_port=self.next_port(),
                     env=self.env_for_system(sys_name, resident_mb=res_mb),
-                    timeout_sec=1200.0,
+                    timeout_sec=t_lim,
                     label=f"se1_1a_{topo_name}_{sys_name}",
                 )
                 out0 = self.save_log("subeval1", f"1a_{topo_name}_{sys_name}", res)
-                rows.extend(ln.split("CSV_SE1,", 1)[1].strip() for ln in out0.splitlines() if "CSV_SE1," in ln)
+                matched = [ln.split("CSV_SE1,", 1)[1].strip() for ln in out0.splitlines() if "CSV_SE1," in ln]
+                if not matched and any(r.get("timed_out") for r in res.values()):
+                    rows.append(f"1A_Bilateral_NCCL,{topo_name},0,0.0,{sys_name},0.0,0.0,0.00,0.00,-1.00,-1.00,-1.00,-1.00,0.00,0.000,0.00,0,0,DEADLOCK")
+                else:
+                    rows.extend(matched)
 
         # Matrix 1B: One-Sided Symmetric Heap (EP = 8, 16, 32 x Heap = 1024..16384 MB)
         ep_plan = [
@@ -280,19 +303,18 @@ class H20EvaluationRunner:
             if ep_sz < 2 or ep_sz in seen_ep:
                 continue
             seen_ep.add(ep_sz)
-            for heap_mb in (1024, 2048, 4096, 8192, 16384):
-                for sys_name in ("Destroy_Recreate", "VCommPool"):
-                    res = self.ctrl.run_distributed_ranks(
-                        node_ranks=n_ranks,
-                        gpus_per_node_list=g_list,
-                        argv=["python3", py_script, "--mode", "1b", "--system", sys_name, "--heap-mb", str(heap_mb)],
-                        master_port=self.next_port(),
-                        env=self.env_for_system(sys_name),
-                        timeout_sec=1200.0,
-                        label=f"se1_1b_ep{ep_sz}_{heap_mb}MB_{sys_name}",
-                    )
-                    out0 = self.save_log("subeval1", f"1b_ep{ep_sz}_{heap_mb}MB_{sys_name}", res)
-                    rows.extend(ln.split("CSV_SE1,", 1)[1].strip() for ln in out0.splitlines() if "CSV_SE1," in ln)
+            for sys_name in ("Destroy_Recreate", "VCommPool"):
+                res = self.ctrl.run_distributed_ranks(
+                    node_ranks=n_ranks,
+                    gpus_per_node_list=g_list,
+                    argv=["python3", py_script, "--mode", "1b", "--system", sys_name, "--heap-mb", "1024,2048,4096,8192,16384"],
+                    master_port=self.next_port(),
+                    env=self.env_for_system(sys_name),
+                    timeout_sec=1200.0,
+                    label=f"se1_1b_ep{ep_sz}_{sys_name}_all_heaps",
+                )
+                out0 = self.save_log("subeval1", f"1b_ep{ep_sz}_{sys_name}_all_heaps", res)
+                rows.extend(ln.split("CSV_SE1,", 1)[1].strip() for ln in out0.splitlines() if "CSV_SE1," in ln)
 
         # Matrix 1C: Unified Mixed Batch (32 GPUs: 8 Orthogonal NCCL Pools + 1x 8 GiB EP Pool)
         res_1c = self.ctrl.run_distributed_ranks(

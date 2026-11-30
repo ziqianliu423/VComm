@@ -327,7 +327,11 @@ static void run_server(const char* bind_ip, int port) {
   CUdevice dev;
   CUcontext cuCtx;
   CHECK_CU(cuDeviceGet(&dev, 0));
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
+  CHECK_CU(cuCtxCreate(&cuCtx, nullptr, 0, dev));
+#else
   CHECK_CU(cuCtxCreate(&cuCtx, 0, dev));
+#endif
 
   int sock = tcp_listen_accept(bind_ip, port);
   RdmaCtx r;
@@ -982,7 +986,11 @@ static void run_client(const char* peer_ip, int port) {
   CUdevice dev;
   CUcontext cuCtx;
   CHECK_CU(cuDeviceGet(&dev, 0));
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
+  CHECK_CU(cuCtxCreate(&cuCtx, nullptr, 0, dev));
+#else
   CHECK_CU(cuCtxCreate(&cuCtx, 0, dev));
+#endif
 
   int sock = tcp_connect_retry(peer_ip, port);
   RdmaCtx r;

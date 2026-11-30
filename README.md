@@ -189,6 +189,20 @@ vcomm-doctor
 bash /root/slime/scripts/run-qwen3-30B-A3B.sh
 ```
 
+### 4×8 H20 (32 GPUs) Zero-SSH Evaluation Suite (`docs/VComm_32GPU_Experiment_Plan_zh.md`)
+
+No SSH between containers is required. Fill in `MASTER_IP` in `scripts/h20_32gpu/cluster_config.env` (or pass `MASTER_IP=<Node0_IP>` via env), manually start the worker daemon on Nodes 1–3, and launch the master evaluation script on Node 0:
+
+```bash
+# On Worker Nodes 1, 2, 3 (inside container):
+MASTER_IP=<Node0_IP> NODE_RANK=1 bash scripts/h20_32gpu/start_worker.sh   # Machine 1
+MASTER_IP=<Node0_IP> NODE_RANK=2 bash scripts/h20_32gpu/start_worker.sh   # Machine 2
+MASTER_IP=<Node0_IP> NODE_RANK=3 bash scripts/h20_32gpu/start_worker.sh   # Machine 3
+
+# On Master Node 0 (starts local NODE_RANK=0 automatically & runs §6 + §7 Evaluation -> results/h20_32gpu/*.csv):
+MASTER_IP=<Node0_IP> bash scripts/h20_32gpu/run_evaluation_master.sh --suite eval_all
+```
+
 ### Prerequisites (Bare-Metal Source Build)
 - **Hardware**: NVIDIA Ampere / Hopper / Blackwell GPUs (`NCCL_CUMEM_ENABLE=1` VMM + `GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED=1`) and Mellanox / NVIDIA ConnectX-6 DX / ConnectX-7 NICs (`mlx5dv` + `ibv_reg_dmabuf_mr`).
 - **Software**: Linux kernel with `dma-buf` RDMA support, `rdma-core` (`libibverbs-dev`, `libmlx5-1`), CUDA Toolkit `>= 12.4` (`12.8+` for Blackwell `sm_120`), and `ulimit -l unlimited`.

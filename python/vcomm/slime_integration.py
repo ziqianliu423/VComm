@@ -41,6 +41,24 @@ def is_vcomm_enabled() -> bool:
     return os.environ.get("VCOMM_ENABLE_OFFLOAD", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def is_train_vcomm_enabled() -> bool:
+    return is_vcomm_enabled() and os.environ.get("VCOMM_ENABLE_TRAIN_OFFLOAD", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def is_rollout_vcomm_enabled() -> bool:
+    return is_vcomm_enabled() and os.environ.get("VCOMM_ENABLE_ROLLOUT_OFFLOAD", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 def get_process_vcomm_manager() -> VCommColocatedManager:
     global _PROCESS_VCOMM_MGR
     if _PROCESS_VCOMM_MGR is None:
@@ -152,10 +170,12 @@ def _patch_slime_reloadable_pg(mod: Any) -> None:
         enable_deepep_hook()
 
     def _vcomm_destroy_pgs() -> None:
-        vcomm_slime_comm_suspend(role_label="megatron-actor")
+        if is_train_vcomm_enabled():
+            vcomm_slime_comm_suspend(role_label="megatron-actor")
 
     def _vcomm_reload_pgs() -> None:
-        vcomm_slime_comm_resume(role_label="megatron-actor")
+        if is_train_vcomm_enabled():
+            vcomm_slime_comm_resume(role_label="megatron-actor")
 
     mod.monkey_patch_torch_dist = _vcomm_monkey_patch_torch_dist
     mod.register_default_process_group = _vcomm_register_default_pg
@@ -269,6 +289,8 @@ def _patch_slime_weight_sync(mod: Any) -> None:
 
 
 def _should_toggle_sglang_vcomm(recv_req: Any) -> bool:
+    if not is_rollout_vcomm_enabled():
+        return False
     tags = getattr(recv_req, "tags", None)
     if tags is None or len(tags) == 0:
         return True

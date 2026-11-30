@@ -78,6 +78,15 @@ cp -f "${PREFIX_DIR}/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/python/vcomm/lib/"
 cp -rf "${ROOT_DIR}/vcomm_nccl/build/include/nccl_device"* "${PREFIX_DIR}/include/" 2>/dev/null || true
 
 cp -f "${ROOT_DIR}/benchmarks/"*.py "${PREFIX_DIR}/benchmarks/" 2>/dev/null || true
+if [ -d "${ROOT_DIR}/benchmarks/h20_32gpu" ]; then
+  mkdir -p "${PREFIX_DIR}/benchmarks/h20_32gpu"
+  cp -rf "${ROOT_DIR}/benchmarks/h20_32gpu/"* "${PREFIX_DIR}/benchmarks/h20_32gpu/"
+fi
+if [ -d "${ROOT_DIR}/scripts/h20_32gpu" ]; then
+  mkdir -p "${PREFIX_DIR}/scripts/h20_32gpu"
+  cp -rf "${ROOT_DIR}/scripts/h20_32gpu/"* "${PREFIX_DIR}/scripts/h20_32gpu/"
+  chmod +x "${PREFIX_DIR}/scripts/h20_32gpu/"*.sh 2>/dev/null || true
+fi
 for b in vcomm_invariant_rkey_bench vcomm_symm_ep_bench vcomm_nccl_e2e_bench \
          vcomm_colocated_rl_e2e vcomm_hetero_ortho_bench vcomm_p2p_ipc_bench \
          "${ROOT_DIR}/vcomm_pool/build/test_unified_pool_e2e"; do

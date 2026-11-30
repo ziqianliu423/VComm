@@ -204,7 +204,11 @@ int main(int argc, char** argv) {
   CUdevice dev;
   CUcontext cuCtx;
   CHECK_CU(cuDeviceGet(&dev, 0));
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
+  CHECK_CU(cuCtxCreate(&cuCtx, nullptr, 0, dev));
+#else
   CHECK_CU(cuCtxCreate(&cuCtx, 0, dev));
+#endif
 
   // TCP handshake
   int sock = -1;

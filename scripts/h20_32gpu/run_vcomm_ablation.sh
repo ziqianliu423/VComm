@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# One-Command VComm Ablation Study Launcher (`vcomm-base` -> `vcomm-fast`)
+#
+# Runs ONE fixed mixed multi-buffer MoE RL communication setting containing:
+#   - Intra-node NVLink P2P buffers (TP + intra-node WORLD/DP/EP + NVLS + Control)
+#   - Cross-node GPUDirect RDMA buffers (PP + cross-node WORLD/DP/EP, 8-Rail RoCEv2/IB)
+#   - DeepEP Hybrid NVLink IPC + NVSHMEM IBGDA RDMA buffer (auto fallback to SymmEP)
+#
+# Progressive 4-Optimization Ablation Ladder:
+#   0. vcomm-base (0,0,0,0) : Layer-1 offload mechanism only (~100% HBM reclaim, serial per-comm)
+#   1. vcomm-opt1 (1,0,0,0) : + Opt 1 (Whole-Pool Packed STATEFUL Slab + P2P 4KB Header-Only)
+#   2. vcomm-opt2 (1,1,0,0) : + Opt 2 (Contiguous VA SuperSlab VMM + IPC SuperSlab Coalescing)
+#   3. vcomm-opt3 (1,1,1,0) : + Opt 3 (Single Umbrella DMA-BUF MR + GPU/CPU Stream Overlap)
+#   4. vcomm-fast (1,1,1,1) : + Opt 4 (Unified Multi-Pool Batch + WithWorld Barrier + Parallel UDS)
+#
+# Usage Mode 1 — Zero-SSH Master (recommended when workers run `start_worker.sh`):
+#   # 2x8 H20 (16 GPUs, default):
+#   bash scripts/h20_32gpu/run_vcomm_ablation.sh --num-nodes 2
+#   # 4x8 H20 (32 GPUs):
+#   bash scripts/h20_32gpu/run_vcomm_ablation.sh --num-nodes 4
+#
+# Usage Mode 2 — Direct `torchrun` (no `start_worker.sh` needed):
+#   # Node 0 (Master, e.g. 28.49.193.42):
+#   bash scripts/h20_32gpu/run_vcomm_ablation.sh --torchrun 2 0 28.49.193.42
+#   # Node 1 (Worker):
+#   bash scripts/h20_32gpu/run_vcomm_ablation.sh --torchrun 2 1 28.49.193.42
+#
+# Optional env overrides:
+#   NCCL_CHANNELS=8  DEEPEP_NVL_MB=256  DEEPEP_RDMA_MB=1024  ITERS=5  BASE_ITERS=4
+# ==============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "${REPO_ROOT}"
+
+detect_local_ip() {
+  local ip=""
+  for ifc in bond1 bond0 eth0 eth1 eno1; do
+    ip="$(ip -4 -o addr show dev "${ifc}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+    if [ -n "${ip}" ] && [[ "${ip}" != 127.* ]] && [[ "${ip}" != 172.17.* ]]; then
+      echo "${ip}"
+      return 0
+    fi
+  done
+  ip="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2 !~ /^(docker|lo|virbr|veth|br-)/ {print $4}' | cut -d/ -f1 | head -n 1 || true)"
+  echo "${ip:-127.0.0.1}"
+}
+
+detect_sock_if() {
+  local target_ip="$1"
+  local ifc=""
+  ifc="$(ip -4 -o addr show 2>/dev/null | awk -v ip="${target_ip}" '$4 ~ ip {print $2; exit}' || true)"
+  echo "${ifc:-bond1}"
+}
+
+detect_roce_bond_list() {
+  for d in /sys/class/infiniband/mlx5_bond_*; do
+    [ -d "$d" ] || continue
+    b="$(basename "$d")"
+    [ "$b" = "mlx5_bond_0" ] && continue
+    if grep -q '^0000:0000:0000:0000:0000:ffff:' "$d/ports/1/gids/"* 2>/dev/null; then
+      echo "$b"
+    fi
+  done | sort -V
+}
+
+rebuild_pg_hook_if_needed() {
+  if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
+    if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+       [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+       ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
+      echo ">>> [REBUILD] Updating libvcomm_pg_hook.so ..."
+      CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
+      if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
+        for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
+          if [ -d "${cand}/include" ]; then CUDA_HOME_CUR="${cand}"; break; fi
+        done
+      fi
+      mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
+      g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
+        "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
+        -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${CUDA_HOME_CUR}/include" \
+        -L/opt/vcomm/lib -L"${CUDA_HOME_CUR}/lib64" -L"${CUDA_HOME_CUR}/lib64/stubs" \
+        -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
+        -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
+        -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+    fi
+    cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
+  fi
+}
+
+if [ -f /etc/profile.d/vcomm.sh ]; then
+  # shellcheck source=/dev/null
+  source /etc/profile.d/vcomm.sh
+fi
+ulimit -l unlimited 2>/dev/null || true
+ulimit -n 65536 2>/dev/null || true
+
+MY_IP="$(detect_local_ip)"
+SOCK_IF="$(detect_sock_if "${MY_IP}")"
+BOND_LIST="$(detect_roce_bond_list || true)"
+ROCE_HCAS=""
+NVSHMEM_HCAS=""
+if [ -n "${BOND_LIST}" ]; then
+  ROCE_HCAS="=$(echo "${BOND_LIST}" | paste -sd, -)"
+  NVSHMEM_HCAS="$(echo "${BOND_LIST}" | awk '{printf "%s%s:1", (NR>1?",":""), $1}')"
+fi
+
+export VCOMM_OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
+mkdir -p "${VCOMM_OUT_DIR}/results" "${VCOMM_OUT_DIR}/logs/vcomm_ablation"
+
+# ==============================================================================
+# MODE 2: Direct `torchrun` execution (`--torchrun NUM_NODES NODE_RANK MASTER_ADDR`)
+# ==============================================================================
+if [ "${1:-}" = "--torchrun" ]; then
+  shift
+  NUM_NODES="${1:-2}"
+  NODE_RANK="${2:-0}"
+  MASTER_ADDR="${3:-${MY_IP}}"
+  shift $(( $# >= 3 ? 3 : $# )) || true
+  EXTRA_WORKER_ARGS=("$@")
+
+  GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
+  [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
+  WORLD_SIZE=$(( NUM_NODES * GPUS_PER_NODE ))
+
+  NCCL_CHANNELS="${NCCL_CHANNELS:-8}"
+  DEEPEP_NVL_MB="${DEEPEP_NVL_MB:-256}"
+  DEEPEP_RDMA_MB="${DEEPEP_RDMA_MB:-1024}"
+  ITERS="${ITERS:-5}"
+  BASE_ITERS="${BASE_ITERS:-4}"
+  NVLS_ENABLE="${NVLS_ENABLE:-1}"
+  DEEPEP_BACKEND="${DEEPEP_BACKEND:-auto}"
+  BASE_PORT="${BASE_PORT:-29641}"
+
+  rebuild_pg_hook_if_needed
+
+  RUN_DIR="${VCOMM_OUT_DIR}/logs/vcomm_ablation/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
+  mkdir -p "${RUN_DIR}"
+
+  COMMON_ENV=(
+    "OMP_NUM_THREADS=1"
+    "PYTHONUNBUFFERED=1"
+    "PYTHONDONTWRITEBYTECODE=1"
+    "LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_HOME:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}"
+    "LD_PRELOAD=/opt/vcomm/lib/libvcomm_pg_hook.so:/opt/vcomm/lib/libnccl.so.2.32.7"
+    "NCCL_CUMEM_ENABLE=1"
+    "NCCL_NET_GDR_LEVEL=SYS"
+    "NCCL_NET_PLUGIN=none"
+    "NCCL_MNNVL_ENABLE=0"
+    "NCCL_NVLS_ENABLE=${NVLS_ENABLE}"
+    "NCCL_BUFFSIZE=4194304"
+    "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
+    "NCCL_MAX_NCHANNELS=${NCCL_CHANNELS}"
+    "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-${SOCK_IF}}"
+    "GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-${SOCK_IF}}"
+    "NCCL_IB_GID_INDEX=${NCCL_IB_GID_INDEX:-3}"
+    "NCCL_IB_TC=${NCCL_IB_TC:-160}"
+    "NCCL_IB_QPS_PER_CONNECTION=${NCCL_IB_QPS_PER_CONNECTION:-4}"
+    "NVSHMEM_IB_GID_INDEX=${NVSHMEM_IB_GID_INDEX:-3}"
+    "NVSHMEM_IB_ENABLE_IBGDA=1"
+    "NVSHMEM_IB_TRAFFIC_CLASS=${NVSHMEM_IB_TRAFFIC_CLASS:-160}"
+    "NVSHMEM_ENABLE_NIC_PE_MAPPING=1"
+    "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}"
+    "VCOMM_AUTOLOAD=1"
+    "VCOMM_ENABLE_OFFLOAD=1"
+    "VCOMM_POOL_ENABLE_OFFLOAD=1"
+    "VCOMM_POOL_STATEFUL_RESIDENT_MB=0"
+    "VCOMM_RESUME_PROF=1"
+  )
+  if [ -n "${ROCE_HCAS}" ]; then
+    COMMON_ENV+=("NCCL_IB_HCA=${NCCL_IB_HCA:-${ROCE_HCAS}}")
+  fi
+  if [ -n "${NVSHMEM_HCAS}" ]; then
+    COMMON_ENV+=("NVSHMEM_HCA_LIST=${NVSHMEM_HCA_LIST:-${NVSHMEM_HCAS}}" "NVSHMEM_IB_HCA=${NVSHMEM_IB_HCA:-${NVSHMEM_HCAS}}")
+  fi
+
+  CONFIG_SPECS=(
+    "vcomm-base:0:0:0:0:${BASE_ITERS}"
+    "vcomm-opt1:1:0:0:0:${BASE_ITERS}"
+    "vcomm-opt2:1:1:0:0:${ITERS}"
+    "vcomm-opt3:1:1:1:0:${ITERS}"
+    "vcomm-fast:1:1:1:1:${ITERS}"
+  )
+
+  echo "================================================================================"
+  echo "  VComm Ablation Study (torchrun): vcomm-base -> vcomm-fast (4 Optimizations)"
+  echo "  Cluster : ${NUM_NODES} node(s) x ${GPUS_PER_NODE} GPUs = ${WORLD_SIZE} GPUs | NodeRank=${NODE_RANK} | Master=${MASTER_ADDR}"
+  echo "  Setting : Orthogonal NCCL (P2P + RDMA, ${NCCL_CHANNELS}ch) + DeepEP (NVL=${DEEPEP_NVL_MB}MB, RDMA=${DEEPEP_RDMA_MB}MB)"
+  echo "================================================================================"
+
+  PORT="${BASE_PORT}"
+  for spec in "${CONFIG_SPECS[@]}"; do
+    IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 N_IT <<< "${spec}"
+    rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true
+    echo ""
+    echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) iters=${N_IT} port=${PORT} ..."
+    CFG_ENV=(
+      "${COMMON_ENV[@]}"
+      "VCOMM_POOL_OPT_CTRL_COMPACT=${OPT1}"
+      "VCOMM_POOL_OPT_SUPERSLAB=${OPT2}"
+      "VCOMM_POOL_OPT_UMBRELLA=${OPT3}"
+      "VCOMM_POOL_OPT_BATCH=${OPT4}"
+    )
+    W_ARGS=(
+      "--config=${CFG}"
+      "--iters=${N_IT}"
+      "--nvl-mb=${DEEPEP_NVL_MB}"
+      "--rdma-mb=${DEEPEP_RDMA_MB}"
+      "--deepep-backend=${DEEPEP_BACKEND}"
+      "--out-json=${RUN_DIR}/${CFG}.json"
+    )
+    if [ "${#EXTRA_WORKER_ARGS[@]}" -gt 0 ]; then
+      W_ARGS+=("${EXTRA_WORKER_ARGS[@]}")
+    fi
+    env "${CFG_ENV[@]}" torchrun \
+      --nnodes="${NUM_NODES}" \
+      --nproc_per_node="${GPUS_PER_NODE}" \
+      --node_rank="${NODE_RANK}" \
+      --master_addr="${MASTER_ADDR}" \
+      --master_port="${PORT}" \
+      "${REPO_ROOT}/benchmarks/h20_32gpu/eval_vcomm_ablation.py" \
+      "${W_ARGS[@]}" 2>&1 | tee "${RUN_DIR}/${CFG}.log"
+    PORT=$(( PORT + 1 ))
+    sleep 2
+  done
+
+  if [ "${NODE_RANK}" = "0" ]; then
+    VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_vcomm_ablation.py" \
+      --num-nodes "${NUM_NODES}" \
+      --gpus-per-node "${GPUS_PER_NODE}" \
+      --iters "${ITERS}" \
+      --base-iters "${BASE_ITERS}" \
+      --nccl-channels "${NCCL_CHANNELS}" \
+      --nvls-enable "${NVLS_ENABLE}" \
+      --nvl-mb "${DEEPEP_NVL_MB}" \
+      --rdma-mb "${DEEPEP_RDMA_MB}" \
+      --deepep-backend "${DEEPEP_BACKEND}" \
+      --out-dir "${VCOMM_OUT_DIR}" \
+      --summarize-json-dir "${RUN_DIR}"
+  fi
+  exit 0
+fi
+
+# ==============================================================================
+# MODE 1: Zero-SSH Master Orchestrator (default)
+# ==============================================================================
+NUM_NODES_ARG=""
+EXTRA_ARGS=()
+if [ $# -ge 1 ] && [[ "$1" =~ ^[0-9]+$ ]]; then
+  NUM_NODES_ARG="$1"
+  shift
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --num-nodes)
+      NUM_NODES_ARG="${2:?--num-nodes requires an integer}"
+      shift 2
+      ;;
+    --num-nodes=*)
+      NUM_NODES_ARG="${1#*=}"
+      shift
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+export NUM_NODES="${NUM_NODES_ARG:-${NUM_NODES:-2}}"
+export MASTER_IP="${MASTER_IP:-${MY_IP}}"
+export PYTHONDONTWRITEBYTECODE=1
+export NCCL_CUMEM_ENABLE=1
+export NCCL_NET_GDR_LEVEL=SYS
+export NCCL_NET_PLUGIN=none
+export NCCL_MNNVL_ENABLE=0
+export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${SOCK_IF}}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${SOCK_IF}}"
+export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-3}"
+export NCCL_IB_TC="${NCCL_IB_TC:-160}"
+export NCCL_IB_QPS_PER_CONNECTION="${NCCL_IB_QPS_PER_CONNECTION:-4}"
+if [ -n "${ROCE_HCAS}" ] && [ -z "${NCCL_IB_HCA:-}" ]; then
+  export NCCL_IB_HCA="${ROCE_HCAS}"
+fi
+if [ -n "${NVSHMEM_HCAS}" ] && [ -z "${NVSHMEM_HCA_LIST:-}" ]; then
+  export NVSHMEM_HCA_LIST="${NVSHMEM_HCAS}"
+fi
+
+pkill -f '[z]ero_ssh_coordinator.py' 2>/dev/null || true
+sleep 1
+
+echo "========================================================================"
+echo ">>> VComm Ablation Study: vcomm-base -> vcomm-fast (4 Optimizations)"
+echo ">>> Cluster: NUM_NODES=${NUM_NODES}, MASTER_IP=${MASTER_IP}"
+echo ">>> Setting: Single Mixed MoE Setting (NCCL P2P + RDMA + DeepEP)"
+if [ "${NUM_NODES}" -gt 1 ]; then
+  echo ">>> 若从节点尚未运行 worker，请在其余 $((NUM_NODES - 1)) 台节点分别执行："
+  for ((r = 1; r < NUM_NODES; r++)); do
+    echo "【从节点 ${r}】:"
+    echo "  git config --global url.\"https://mirrors.tencent.com/github.com/\".insteadOf \"https://github.com/\" && mkdir -p /root/workspace && cd /root/workspace && ([ -d VComm ] || git clone https://github.com/ziqianliu423/VComm.git) && cd VComm && git fetch origin main && git reset --hard origin/main && bash scripts/h20_32gpu/auto_cluster.sh worker ${MASTER_IP} ${r}"
+  done
+  echo ">>> (如果从节点已连着 start_worker.sh，本脚本会自动 Zero-SSH 拉取最新代码)"
+fi
+echo "========================================================================"
+
+if [ "${NUM_NODES}" -gt 1 ]; then
+  echo "=== [1/2] Syncing latest git main to Worker Nodes 1..$((NUM_NODES - 1)) via Zero-SSH ==="
+  python3 - <<'PY'
+import os, sys
+sys.path.insert(0, "scripts/h20_32gpu")
+from zero_ssh_coordinator import ClusterController
+
+n_nodes = int(os.environ.get("NUM_NODES", "2"))
+ctrl = ClusterController(
+    master_ip=os.environ["MASTER_IP"],
+    ctrl_port=int(os.environ.get("MASTER_CTRL_PORT", "29600")),
+    num_nodes=n_nodes,
+)
+ctrl.start_and_wait_for_workers(start_local_rank0=True)
+sync_cmd = (
+    "pkill -9 -f '[e]val_vcomm_ablation' 2>/dev/null || true; "
+    "git config --global url.'https://mirrors.tencent.com/github.com/'.insteadOf 'https://github.com/'; "
+    "git fetch origin main && git reset --hard origin/main"
+)
+res = ctrl.run_single_per_node(range(1, n_nodes), ["bash", "-lc", sync_cmd], cwd=os.getcwd(), label="git_sync_workers")
+for nr, r in sorted(res.items()):
+    print(f"  [Node {nr} git sync] rc={r['rc']} {r['stderr'].strip()}")
+    if r["rc"] != 0:
+        ctrl.shutdown_all()
+        sys.exit(r["rc"])
+ctrl.shutdown_all()
+PY
+  sleep 2
+fi
+
+echo "=== [2/2] Running 5-Config Ablation (vcomm-base -> +Opt1 -> +Opt2 -> +Opt3 -> vcomm-fast) ==="
+exec python3 "${SCRIPT_DIR}/run_vcomm_ablation.py" \
+  --master-ip "${MASTER_IP}" \
+  --num-nodes "${NUM_NODES}" \
+  --out-dir "${VCOMM_OUT_DIR}" \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

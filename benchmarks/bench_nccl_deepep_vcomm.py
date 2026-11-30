@@ -576,10 +576,37 @@ def main() -> None:
 
     sys.stdout.flush()
     sys.stderr.flush()
-    dist.barrier()
+    torch.cuda.synchronize(device)
+    dist.barrier(device_ids=[local_rank])
+    torch.cuda.synchronize(device)
 
-    # Avoid NVSHMEM IBGDA destructor hang on multi-node DeepEP teardown
+    # Avoid NVSHMEM IBGDA destructor hang on multi-node DeepEP teardown, while ensuring
+    # all ranks finish GPU barrier and worker ranks exit before rank 0 closes TCPStore.
     if ep_buf is not None and num_nodes > 1 and os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") != "1":
+        try:
+            store = getattr(dist.distributed_c10d, "_get_default_store", lambda: None)()
+            if store is not None and world_size > 1:
+                cnt = store.add("vcomm_bench_exit_ready", 1)
+                if cnt == world_size:
+                    store.set("vcomm_bench_exit_go", "1")
+                else:
+                    store.wait(["vcomm_bench_exit_go"])
+                if rank != 0:
+                    store.add("vcomm_bench_exit_ack", 1)
+                else:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if store.add("vcomm_bench_exit_ack", 0) >= world_size - 1:
+                            break
+                        time.sleep(0.02)
+                    time.sleep(0.1)
+            elif rank == 0 and world_size > 1:
+                time.sleep(0.5)
+        except Exception:
+            if rank == 0:
+                time.sleep(0.5)
+        sys.stdout.flush()
+        sys.stderr.flush()
         os._exit(0)
 
     if ep_buf is not None:

@@ -108,18 +108,37 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
 fi
 
 # Locate stock/upstream libnccl.so.2 for a 100% clean Native baseline
-ORIG_NCCL_SO=""
-PY_ORIG_NCCL="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib", "libnccl.so.2.orig_stock"))' 2>/dev/null || true)"
-for cand in \
-  "${PY_ORIG_NCCL}" \
-  /opt/vcomm_baselines/nccl_upstream/lib/libnccl.so.2 \
-  /opt/vcomm_baselines/nccl/lib/libnccl.so.2 \
-  $(find /opt /usr/lib /usr/local -maxdepth 12 -name "libnccl.so.2.orig_stock" 2>/dev/null || true); do
-  if [ -n "${cand}" ] && [ -f "${cand}" ]; then
-    ORIG_NCCL_SO="${cand}"
-    break
+# Prefer same-version Upstream NCCL 2.32.7 (apples-to-apples vs VComm-NCCL 2.32.7) if built,
+# otherwise fall back to backed-up stock PyTorch NCCL (`stock_nccl` / `libnccl.so.2.orig_stock`).
+ORIG_NCCL_SO="${VCOMM_NATIVE_NCCL_SO:-}"
+if [ -z "${ORIG_NCCL_SO}" ] || [ ! -f "${ORIG_NCCL_SO}" ]; then
+  ORIG_NCCL_SO=""
+  PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
+  PY_ORIG_NCCL="${PY_NCCL_DIR:+${PY_NCCL_DIR}/libnccl.so.2.orig_stock}"
+  PY_VER_NCCL=""
+  if [ -n "${PY_NCCL_DIR}" ] && [ -d "${PY_NCCL_DIR}" ]; then
+    for f in "${PY_NCCL_DIR}"/libnccl.so.2.[0-9]*; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then
+        PY_VER_NCCL="$f"
+        break
+      fi
+    done
   fi
-done
+  for cand in \
+    /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 \
+    /opt/vcomm_baselines/upstream_nccl/libnccl.so.2 \
+    /opt/vcomm_baselines/nccl_upstream/lib/libnccl.so.2 \
+    /opt/vcomm_baselines/stock_nccl/libnccl.so.2 \
+    "${PY_ORIG_NCCL}" \
+    "${PY_VER_NCCL}" \
+    /opt/vcomm_baselines/nccl/lib/libnccl.so.2 \
+    $(find /opt /usr/lib /usr/local -maxdepth 12 -name "libnccl.so.2.orig_stock" 2>/dev/null || true); do
+    if [ -n "${cand}" ] && [ -f "${cand}" ]; then
+      ORIG_NCCL_SO="${cand}"
+      break
+    fi
+  done
+fi
 
 OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}/results"
 mkdir -p "${OUT_DIR}"
@@ -151,6 +170,7 @@ COMMON_NET_ENV=(
   "NCCL_IB_TC=160"
   "NCCL_IB_QPS_PER_CONNECTION=4"
   "NVSHMEM_IB_GID_INDEX=3"
+  "NVSHMEM_IB_ENABLE_IBGDA=1"
   "NVSHMEM_IB_TRAFFIC_CLASS=160"
   "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}"
   "NVSHMEM_ENABLE_NIC_PE_MAPPING=1"
@@ -190,13 +210,18 @@ echo "==========================================================================
 echo ""
 echo ">>> [Phase 1/2] Running NATIVE NCCL + NATIVE DeepEP ..."
 CLEAN_LD_PATH="$(echo "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | grep -v '^/opt/vcomm/lib$' | paste -sd: - || true)"
+NATIVE_LD_PATH="${CLEAN_LD_PATH}"
+if [ -n "${ORIG_NCCL_SO}" ]; then
+  ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
+  NATIVE_LD_PATH="${ORIG_NCCL_DIR}${CLEAN_LD_PATH:+:${CLEAN_LD_PATH}}"
+fi
 NATIVE_ENV=(
   "${COMMON_NET_ENV[@]}"
   "VCOMM_AUTOLOAD=0"
   "VCOMM_ENABLE_OFFLOAD=0"
   "VCOMM_POOL_ENABLE_OFFLOAD=0"
   "VLLM_NCCL_SO_PATH="
-  "LD_LIBRARY_PATH=${CLEAN_LD_PATH}"
+  "LD_LIBRARY_PATH=${NATIVE_LD_PATH}"
 )
 if [ -n "${ORIG_NCCL_SO}" ]; then
   NATIVE_ENV+=("LD_PRELOAD=${ORIG_NCCL_SO}")

@@ -515,7 +515,11 @@ export_cluster_env() {
   export NVSHMEM_IB_GID_INDEX="${NVSHMEM_IB_GID_INDEX:-${det_gid}}"
   export NVSHMEM_IB_ENABLE_IBGDA=1
   export NVSHMEM_IB_TRAFFIC_CLASS=160
-  export NVSHMEM_ENABLE_NIC_PE_MAPPING=1
+  # DeepEP V1 normal mode runs one NVSHMEM job per local GPU index with ONE PE per
+  # node, so every PE has local index 0: NIC_PE_MAPPING=1 (round-robin by local PE)
+  # pins all 8 GPUs to the first HCA (cross-socket GDR for GPUs 4-7). 0 = NVSHMEM
+  # picks the topologically closest NIC per GPU (same as NCCL's GPU7->NET/IB/7).
+  export NVSHMEM_ENABLE_NIC_PE_MAPPING="${VCOMM_NVSHMEM_NIC_PE_MAPPING:-0}"
   export NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME="${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-${sock_if}}"
   if [ -z "${NCCL_IB_HCA:-}" ] && [ -n "${nccl_hcas}" ]; then
     export NCCL_IB_HCA="${nccl_hcas}"

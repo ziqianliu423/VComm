@@ -736,7 +736,7 @@ PY
         --profile="${RL_PROFILE:-h20_high_gain}" \
         --nvl-mb="${NVL_MB:-2040}" \
         --rdma-mb="${RDMA_MB:-2040}" \
-        --rollout-gpu-util="${ROLLOUT_GPU_UTIL:-0.90}" \
+        --rollout-gpu-util="${ROLLOUT_GPU_UTIL:-0.70}" \
         --rollout-runtime-mb="${ROLLOUT_RUNTIME_MB:-15872}" \
         --rollout-ctx-len="${ROLLOUT_CTX_LEN}" \
         --trajectories-per-gpu="${TRAJECTORIES_PER_GPU}" \

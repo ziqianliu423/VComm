@@ -873,10 +873,12 @@ def run_tp1_rollout_kv_benchmark(
     rollout_runtime_mb: int,
     ctx_len: int,
     vcomm_reclaimed_mb: float,
-    trajectories_per_gpu: int = 16,
+    trajectories_per_gpu: int = 32,
     mem_accounting: str = "sglang",
-) -> Dict[str, float]:
-    """Allocate REAL Qwen3-30B-A3B TP=1 weights (56.9 GiB) + runtime + 16K KV-Cache & measure live decode + wave time."""
+    oom_swap_penalty: float = 1.80,
+    capacity_waves: int = 4,
+) -> Dict[str, Any]:
+    """Allocate REAL Qwen3-30B-A3B TP=1 weights (56.9 GiB) + runtime + 32K KV-Cache & measure live decode + c_wave + OOM sweep."""
     _, total_b = torch.cuda.mem_get_info(device)
     total_mb = total_b / (1024.0 * 1024.0)
     gpu_cap_mb = total_mb * rollout_gpu_util
@@ -906,8 +908,6 @@ def run_tp1_rollout_kv_benchmark(
     legacy_rt_mb = float(eff_runtime_mb)
     sglang_rt_mb = float(max(512.0, min(float(rollout_runtime_mb), total_mb * (1.0 - rollout_gpu_util) - 1024.0)))
     acct = "legacy" if str(mem_accounting).lower() == "legacy" else "sglang"
-    # Physically reserve the SMALLER workspace so the KV of BOTH accountings can be really allocated
-    # and benchmarked; the other one is charged analytically against the same measured baseline.
     phys_rt_mb = min(legacy_rt_mb, sglang_rt_mb)
     rt_elems = max(1, int(phys_rt_mb * 1024 * 1024) // 2)
     rollout_rt_buf = torch.empty((rt_elems,), dtype=torch.bfloat16, device=device)
@@ -917,12 +917,15 @@ def run_tp1_rollout_kv_benchmark(
     free_after_base_b, _ = torch.cuda.mem_get_info(device)
     free_after_base_mb = free_after_base_b / (1024.0 * 1024.0)
 
-    def _kv_with_mb(rt_mb: float, rt_inside_cap: bool) -> float:
-        cap_term = gpu_cap_mb - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
+    def _kv_with_mb_for(u_val: float, rt_mb: float, rt_inside_cap: bool) -> float:
+        cap_term = (total_mb * u_val) - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
         phys_term = free_after_base_mb - (rt_mb - phys_rt_mb) - 2048.0
         return max(0.0, min(cap_term, phys_term))
 
-    kv_with_by = {"legacy": _kv_with_mb(legacy_rt_mb, True), "sglang": _kv_with_mb(sglang_rt_mb, False)}
+    kv_with_by = {
+        "legacy": _kv_with_mb_for(rollout_gpu_util, legacy_rt_mb, True),
+        "sglang": _kv_with_mb_for(rollout_gpu_util, sglang_rt_mb, False),
+    }
     kv_no_by = {k: max(0.0, v - vcomm_reclaimed_mb) for k, v in kv_with_by.items()}
     rt_by = {"legacy": legacy_rt_mb, "sglang": sglang_rt_mb}
     eff_runtime_mb = int(rt_by[acct])
@@ -953,24 +956,165 @@ def run_tp1_rollout_kv_benchmark(
     seqs_no_vcomm = int(st_by[acct]["seqs_no"])
     kv_gain_pct = st_by[acct]["kv_gain_pct"]
 
-    # 2. Actually allocate live PagedAttention KV-Cache for the largest concurrency of either accounting.
-    max_phys_seqs = max(1, int(max(0.0, free_after_base_mb - 1024.0) // seq_kv_mb))
-    alloc_seqs = min(max_phys_seqs, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
+    # Pre-compute the 5-point colocated utilization sweep (0.70..0.90) so we know the max KV slots needed
+    sweep_utils = (0.70, 0.75, 0.80, 0.85, 0.90)
+    sweep_meta: List[Tuple[float, float, float, float, Dict[str, float]]] = []
+    max_sweep_seqs = 1
+    for u_sw in sweep_utils:
+        rt_sw = float(max(512.0, min(float(rollout_runtime_mb), total_mb * (1.0 - u_sw) - 1024.0)))
+        kvw_sw = _kv_with_mb_for(u_sw, rt_sw, False)
+        kvn_sw = max(0.0, kvw_sw - vcomm_reclaimed_mb)
+        st_sw = _seq_stats(kvw_sw, kvn_sw)
+        max_sweep_seqs = max(max_sweep_seqs, int(st_sw["seqs_with"]))
+        sweep_meta.append((u_sw, rt_sw, kvw_sw, kvn_sw, st_sw))
+
+    # 2. Physically allocate headline PagedAttention KV-Cache to record exact headline `rollout_peak_mb` & `kv_alloc_mb`
+    max_phys_seqs_head = max(1, int(max(0.0, free_after_base_mb - 1536.0) // seq_kv_mb))
+    alloc_seqs_head = min(max_phys_seqs_head, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
     kv_cache = torch.empty(
-        (num_layers, 2, alloc_seqs, num_kv_heads, eff_ctx_len, head_dim),
+        (num_layers, 2, alloc_seqs_head, num_kv_heads, eff_ctx_len, head_dim),
         dtype=torch.bfloat16,
         device=device,
     )
     kv_cache.fill_(0.01)
     torch.cuda.synchronize(device)
     rollout_peak_mb = gpu_used_mb()
+    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
+    alloc_seqs = alloc_seqs_head
 
-    # 3. Live H20 Decode Throughput Benchmark: `seqs_no_vcomm` (TMS-only) vs `seqs_with_vcomm` (TMS+VComm)
-    #    Executes real 48-layer GQA SDPA over live 16K KV-Cache + real active Qwen3-30B-A3B weight GEMMs!
+    # Expand benchmark KV pool if needed (using util=0.90 runtime headroom) so 2/4/6-wave c_wave (bs<=6)
+    # and all 0.70..0.90 sweep concurrencies run against 100% live GPU KV-Cache without clamping.
+    target_bench_seqs = max(alloc_seqs_head, max_sweep_seqs, 6)
+    if target_bench_seqs > alloc_seqs_head:
+        min_sw_rt_mb = float(max(512.0, min(phys_rt_mb, total_mb * (1.0 - max(sweep_utils)) - 1024.0)))
+        del kv_cache, rollout_rt_buf
+        torch.cuda.empty_cache()
+        rt_sw_elems = max(1, int(min_sw_rt_mb * 1024 * 1024) // 2)
+        rollout_rt_buf = torch.empty((rt_sw_elems,), dtype=torch.bfloat16, device=device)
+        rollout_rt_buf[::524288].zero_()
+        torch.cuda.synchronize(device)
+        free_sw_b, _ = torch.cuda.mem_get_info(device)
+        free_sw_mb = free_sw_b / (1024.0 * 1024.0)
+        max_bench_phys = max(1, int(max(0.0, free_sw_mb - 2048.0) // seq_kv_mb))
+        alloc_seqs = max(alloc_seqs_head, min(max_bench_phys, target_bench_seqs))
+        kv_cache = torch.empty(
+            (num_layers, 2, alloc_seqs, num_kv_heads, eff_ctx_len, head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        kv_cache.fill_(0.01)
+        torch.cuda.synchronize(device)
+
+    # Measure live PCIe Gen5 KV-swap bandwidth (D2H + H2D on pinned slab) for OOM swap diagnostics
+    swap_bytes = min(64 * 1024 * 1024, kv_cache.numel() * 2)
+    swap_elems = max(1, swap_bytes // 2)
+    cpu_pin_kv = torch.empty((swap_elems,), dtype=torch.bfloat16, pin_memory=True)
+    gpu_kv_flat = kv_cache.reshape(-1)[:swap_elems]
+    cpu_pin_kv.copy_(gpu_kv_flat, non_blocking=True)
+    torch.cuda.synchronize(device)
+    t_sw0 = time.perf_counter()
+    cpu_pin_kv.copy_(gpu_kv_flat, non_blocking=True)
+    gpu_kv_flat.copy_(cpu_pin_kv, non_blocking=True)
+    torch.cuda.synchronize(device)
+    pcie_swap_gbps = (2.0 * swap_bytes / 1e9) / max(1e-6, time.perf_counter() - t_sw0)
+    gpu_kv_flat.fill_(0.01)
+    del cpu_pin_kv, gpu_kv_flat
+
+    # 3. Live H20 Decode + 2/4/6-Wave `c_wave` Calibration
     attn_cols = (num_heads + 2 * num_kv_heads + num_heads) * head_dim  # (32+4+4+32)*128 = 9216
     attn_elems = attn_cols * hidden_size  # 18,874,368
     per_exp_cols = 3 * moe_inter  # 3 * 768 = 2304
     layer_stride = attn_elems + num_experts * per_exp_cols * hidden_size  # 622,854,144
+
+    # 3a. Live 2 / 4 / 6-wave fixed-work calibration to isolate per-wave overhead `c_wave_s`:
+    #     Holds total prompt work N_cal * prompt_len (and total GroupedGEMM routed tokens) strictly constant
+    #     across W waves; OLS slope dT/dW measures pure per-wave overhead (KV page reset + 56.9 GiB prefill
+    #     weight reload + kernel launch + wave drain barrier) with ZERO double-counting of token work.
+    prompt_len = min(512, max(64, eff_ctx_len // 32))
+    if alloc_seqs >= 6:
+        n_cal, w_cal_list = 12, (2, 4, 6)
+    elif alloc_seqs >= 3:
+        n_cal, w_cal_list = 6, (2, 3, 6)
+    elif alloc_seqs >= 2:
+        n_cal, w_cal_list = 4, (2, 4)
+    else:
+        n_cal, w_cal_list = 0, ()
+
+    def _run_prefill_waves(n_waves: int, w_bs: int, p_len: int) -> float:
+        tok_w = w_bs * p_len
+        h_p = torch.randn((tok_w, hidden_size), dtype=torch.bfloat16, device=device)
+        q_p = torch.randn((w_bs, num_heads, p_len, head_dim), dtype=torch.bfloat16, device=device)
+        e_act_p = max(
+            num_topk,
+            min(num_experts, int(round(num_experts * (1.0 - (1.0 - float(num_topk) / num_experts) ** tok_w)))),
+        )
+        m_exp_p = max(1, min(tok_w, int(round(float(tok_w * num_topk) / float(e_act_p)))))
+        h_exp_p = h_p[:m_exp_p]
+        gu_rows_p = e_act_p * (2 * moe_inter)
+        gu_elems_p = gu_rows_p * hidden_size
+        dn_rows_p = e_act_p * moe_inter
+        dn_elems_p = dn_rows_p * hidden_size
+
+        def _exec_all_waves() -> None:
+            for _ in range(n_waves):
+                # Wave KV page reset + RadixCache slot clear
+                kv_cache[:, :, :w_bs, :, :p_len, :].zero_()
+                for l_idx in range(num_layers):
+                    base = l_idx * layer_stride
+                    w_attn = rollout_tp1_wt[base : base + attn_elems].view(attn_cols, hidden_size)
+                    _ = F.linear(h_p, w_attn)
+                    k_p = kv_cache[l_idx, 0, :w_bs, :, :p_len, :]
+                    v_p = kv_cache[l_idx, 1, :w_bs, :, :p_len, :]
+                    try:
+                        _ = F.scaled_dot_product_attention(q_p, k_p, v_p, is_causal=True, enable_gqa=True)
+                    except TypeError:
+                        grp = num_heads // num_kv_heads
+                        k_pe = k_p[:, :, None, :, :].expand(w_bs, num_kv_heads, grp, p_len, head_dim).reshape(
+                            w_bs, num_heads, p_len, head_dim
+                        )
+                        v_pe = v_p[:, :, None, :, :].expand(w_bs, num_kv_heads, grp, p_len, head_dim).reshape(
+                            w_bs, num_heads, p_len, head_dim
+                        )
+                        _ = F.scaled_dot_product_attention(q_p, k_pe, v_pe, is_causal=True)
+                    e_base = base + attn_elems
+                    w_gu = rollout_tp1_wt[e_base : e_base + gu_elems_p].view(gu_rows_p, hidden_size)
+                    _ = F.linear(h_exp_p, w_gu)
+                    w_dn = rollout_tp1_wt[e_base + gu_elems_p : e_base + gu_elems_p + dn_elems_p].view(
+                        dn_rows_p, hidden_size
+                    )
+                    _ = F.linear(h_exp_p, w_dn)
+                # Wave drain barrier before scheduling next wave
+                torch.cuda.synchronize(device)
+
+        torch.cuda.synchronize(device)
+        t0_w = time.perf_counter()
+        _exec_all_waves()
+        elapsed_s = time.perf_counter() - t0_w
+        del h_p, q_p
+        return elapsed_s
+
+    c_wave_times_s: Dict[int, float] = {}
+    if w_cal_list:
+        _ = _run_prefill_waves(1, max(1, n_cal // w_cal_list[0]), prompt_len)
+        for w_cnt in w_cal_list:
+            c_wave_times_s[w_cnt] = _run_prefill_waves(w_cnt, n_cal // w_cnt, prompt_len)
+        kv_cache[:, :, : min(alloc_seqs, n_cal // w_cal_list[0]), :, :prompt_len, :].fill_(0.01)
+        torch.cuda.synchronize(device)
+        w_vals = [float(w) for w in w_cal_list]
+        t_vals = [c_wave_times_s[w] for w in w_cal_list]
+        mean_w = sum(w_vals) / len(w_vals)
+        mean_t = sum(t_vals) / len(t_vals)
+        var_w = sum((w - mean_w) ** 2 for w in w_vals)
+        cov_wt = sum((w - mean_w) * (t - mean_t) for w, t in zip(w_vals, t_vals))
+        c_wave_s = max(0.0, cov_wt / max(1e-9, var_w))
+        prefill_per_seq_s = max(0.0, mean_t - c_wave_s * mean_w) / float(n_cal)
+    else:
+        t_one = _run_prefill_waves(1, 1, prompt_len // 2)
+        t_two = _run_prefill_waves(2, 1, prompt_len // 4)
+        kv_cache[:, :, :1, :, :prompt_len, :].fill_(0.01)
+        torch.cuda.synchronize(device)
+        c_wave_s = max(0.0, t_two - t_one)
+        prefill_per_seq_s = max(0.0, t_one - c_wave_s)
 
     bsz_tps_cache: Dict[int, float] = {}
 
@@ -1033,28 +1177,42 @@ def run_tp1_rollout_kv_benchmark(
     tps_with_vcomm = _bench_decode_bsz(seqs_with_vcomm) if seqs_with_vcomm != seqs_no_vcomm else tps_no_vcomm
     tps_gain_pct = ((tps_with_vcomm - tps_no_vcomm) / tps_no_vcomm * 100.0) if tps_no_vcomm > 0.0 else 0.0
 
-    # 4. Multi-wave Long-CoT Rollout time for generating `trajectories_per_gpu` sequences (mean gen = eff_ctx_len // 2)
+    # 4. Multi-wave Long-CoT Rollout time including hardware-measured `c_wave_s` + prompt prefill + OOM swap penalty
     n_traj = max(1, int(trajectories_per_gpu))
     gen_len = max(512, eff_ctx_len // 2)
+    w_cap = max(1, int(capacity_waves))
+    eff_swap_pen = max(1.0, float(oom_swap_penalty))
 
-    def _compute_wave_time_s(max_conc: int, oom_penalty: bool) -> Tuple[int, float]:
-        waves = int(math.ceil(n_traj / float(max_conc)))
-        rem = n_traj
-        tot_s = 0.0
+    def _compute_wave_time_s(
+        max_conc: int,
+        oom_penalty: bool,
+        n_traj_arg: Optional[int] = None,
+    ) -> Tuple[int, float]:
+        nt = max(1, int(n_traj if n_traj_arg is None else n_traj_arg))
+        mc = max(1, int(max_conc))
+        waves = int(math.ceil(nt / float(mc)))
+        rem = nt
+        tot_s = float(nt) * prefill_per_seq_s
         while rem > 0:
-            cur_bs = min(max_conc, rem)
+            cur_bs = min(mc, rem)
             cur_tps = max(1e-3, _bench_decode_bsz(cur_bs))
-            # Time to generate `gen_len` tokens for `cur_bs` concurrent sequences = (cur_bs * gen_len) / cur_tps
-            tot_s += (cur_bs * gen_len) / cur_tps
+            # Time for wave = decode tokens `(cur_bs * gen_len) / cur_tps` + measured per-wave fixed overhead `c_wave_s`
+            tot_s += (cur_bs * gen_len) / cur_tps + c_wave_s
             rem -= cur_bs
         if oom_penalty:
-            # If <1 full sequence fits in KV-Cache without VComm, SGLang must swap/recompute KV chunks (~1.8x penalty)
-            tot_s *= 1.80
+            # If <1 full sequence fits in KV-Cache without VComm, SGLang must swap/recompute KV chunks
+            tot_s *= eff_swap_pen
         return waves, tot_s
 
-    waves_no_vcomm, roll_s_no_vcomm = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom))
-    waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
+    waves_no_vcomm, roll_s_no_vcomm = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom), n_traj)
+    waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False, n_traj)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
+
+    # Capacity-matched rollout batch (`n_traj_side = w_cap * max_conc`): lets larger KV capacity run full waves
+    cap_nt_no = w_cap * seqs_no_vcomm
+    cap_nt_with = w_cap * seqs_with_vcomm
+    _, cap_roll_s_no = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom), cap_nt_no)
+    _, cap_roll_s_with = _compute_wave_time_s(seqs_with_vcomm, False, cap_nt_with)
 
     # Secondary accounting (always reported next to the headline one)
     acct_extra: Dict[str, float] = {}
@@ -1063,8 +1221,12 @@ def run_tp1_rollout_kv_benchmark(
         s_no, s_with = int(st["seqs_no"]), int(st["seqs_with"])
         t_no = _bench_decode_bsz(s_no)
         t_with = _bench_decode_bsz(s_with) if s_with != s_no else t_no
-        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]))
-        w_with, r_with = _compute_wave_time_s(s_with, False)
+        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]), n_traj)
+        w_with, r_with = _compute_wave_time_s(s_with, False, n_traj)
+        cnt_no = w_cap * s_no
+        cnt_with = w_cap * s_with
+        _, cr_no = _compute_wave_time_s(s_no, bool(st["oom_no"]), cnt_no)
+        _, cr_with = _compute_wave_time_s(s_with, False, cnt_with)
         acct_extra.update({
             f"rollout_runtime_mb_{a_name}": rt_by[a_name],
             f"rollout_kv_no_vcomm_mb_{a_name}": kv_no_by[a_name],
@@ -1072,6 +1234,7 @@ def run_tp1_rollout_kv_benchmark(
             f"rollout_kv_gain_pct_{a_name}": st["kv_gain_pct"],
             f"rollout_seqs_no_vcomm_{a_name}": st["raw_seqs_no"],
             f"rollout_seqs_with_vcomm_{a_name}": st["seqs_with"],
+            f"rollout_oom_no_vcomm_{a_name}": st["oom_no"],
             f"rollout_tps_no_vcomm_{a_name}": t_no,
             f"rollout_tps_with_vcomm_{a_name}": t_with,
             f"rollout_tps_gain_pct_{a_name}": ((t_with - t_no) / t_no * 100.0) if t_no > 0.0 else 0.0,
@@ -1080,9 +1243,46 @@ def run_tp1_rollout_kv_benchmark(
             f"rollout_wave_s_no_vcomm_{a_name}": r_no,
             f"rollout_wave_s_with_vcomm_{a_name}": r_with,
             f"rollout_wave_speedup_x_{a_name}": (r_no / r_with) if r_with > 0.0 else 1.0,
+            f"rollout_cap_n_traj_no_vcomm_{a_name}": float(cnt_no),
+            f"rollout_cap_n_traj_with_vcomm_{a_name}": float(cnt_with),
+            f"rollout_cap_wave_s_no_vcomm_{a_name}": cr_no,
+            f"rollout_cap_wave_s_with_vcomm_{a_name}": cr_with,
         })
 
-    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
+    # 5-point colocated `rollout_gpu_util` sweep (0.70..0.90, SGLang accounting) using live GPU TPS & `c_wave_s`
+    util_sweep_rows: List[Dict[str, float]] = []
+    for u_sw, rt_sw, kvw_sw, kvn_sw, st_sw in sweep_meta:
+        s_no_sw, s_with_sw = int(st_sw["seqs_no"]), int(st_sw["seqs_with"])
+        oom_sw = bool(st_sw["oom_no"])
+        t_no_sw = _bench_decode_bsz(s_no_sw)
+        t_with_sw = _bench_decode_bsz(s_with_sw) if s_with_sw != s_no_sw else t_no_sw
+        w_no_sw, r_no_sw = _compute_wave_time_s(s_no_sw, oom_sw, n_traj)
+        w_with_sw, r_with_sw = _compute_wave_time_s(s_with_sw, False, n_traj)
+        cnt_no_sw = w_cap * s_no_sw
+        cnt_with_sw = w_cap * s_with_sw
+        _, cr_no_sw = _compute_wave_time_s(s_no_sw, oom_sw, cnt_no_sw)
+        _, cr_with_sw = _compute_wave_time_s(s_with_sw, False, cnt_with_sw)
+        util_sweep_rows.append({
+            "util": float(u_sw),
+            "runtime_mb": rt_sw,
+            "kv_no_mb": kvn_sw,
+            "kv_with_mb": kvw_sw,
+            "raw_seqs_no": st_sw["raw_seqs_no"],
+            "seqs_no": float(s_no_sw),
+            "seqs_with": float(s_with_sw),
+            "oom_no": st_sw["oom_no"],
+            "tps_no": t_no_sw,
+            "tps_with": t_with_sw,
+            "waves_no": float(w_no_sw),
+            "waves_with": float(w_with_sw),
+            "wave_s_no": r_no_sw,
+            "wave_s_with": r_with_sw,
+            "cap_n_traj_no": float(cnt_no_sw),
+            "cap_n_traj_with": float(cnt_with_sw),
+            "cap_wave_s_no": cr_no_sw,
+            "cap_wave_s_with": cr_with_sw,
+        })
+
     del kv_cache, rollout_rt_buf, rollout_tp1_wt
     torch.cuda.empty_cache()
     torch.cuda.synchronize(device)
@@ -1108,7 +1308,21 @@ def run_tp1_rollout_kv_benchmark(
         "rollout_wave_s_with_vcomm": roll_s_with_vcomm,
         "rollout_wave_speedup_x": roll_wave_speedup_x,
         "rollout_no_vcomm_oom": no_vcomm_oom,
+        "rollout_oom_swap_penalty": eff_swap_pen,
+        "rollout_pcie_swap_gbps": pcie_swap_gbps,
+        "rollout_c_wave_ms": c_wave_s * 1e3,
+        "rollout_c_wave_w2_ms": c_wave_times_s.get(2, 0.0) * 1e3,
+        "rollout_c_wave_w4_ms": c_wave_times_s.get(4, c_wave_times_s.get(3, 0.0)) * 1e3,
+        "rollout_c_wave_w6_ms": c_wave_times_s.get(6, 0.0) * 1e3,
+        "rollout_prefill_per_seq_ms": prefill_per_seq_s * 1e3,
+        "rollout_cap_waves": float(w_cap),
+        "rollout_cap_n_traj_no_vcomm": float(cap_nt_no),
+        "rollout_cap_n_traj_with_vcomm": float(cap_nt_with),
+        "rollout_cap_wave_s_no_vcomm": cap_roll_s_no,
+        "rollout_cap_wave_s_with_vcomm": cap_roll_s_with,
+        "rollout_gen_len": float(gen_len),
         "rollout_mem_accounting_sglang": 1.0 if acct == "sglang" else 0.0,
+        "rollout_util_sweep": util_sweep_rows,
         **acct_extra,
     }
 
@@ -2177,6 +2391,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
                     trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 32)),
                     mem_accounting=str(getattr(self.args, "rollout_mem_accounting", "sglang")),
+                    oom_swap_penalty=float(getattr(self.args, "oom_swap_penalty", 1.80)),
+                    capacity_waves=int(getattr(self.args, "capacity_waves", 4)),
                 )
             else:
                 rollout_info = run_tp1_rollout_kv_benchmark(
@@ -2194,8 +2410,10 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     rollout_runtime_mb=int(self.args.rollout_runtime_mb),
                     ctx_len=int(self.args.rollout_ctx_len),
                     vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
-                    trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 16)),
+                    trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 32)),
                     mem_accounting=str(getattr(self.args, "rollout_mem_accounting", "sglang")),
+                    oom_swap_penalty=float(getattr(self.args, "oom_swap_penalty", 1.80)),
+                    capacity_waves=int(getattr(self.args, "capacity_waves", 4)),
                 )
         torch.cuda.synchronize(self.device)
         t_rollout_bench_ms = (time.perf_counter() - t_roll0) * 1e3
@@ -2499,7 +2717,16 @@ def main() -> None:
     parser.add_argument("--nvl-mb", type=int, default=0, help="0 = profile auto (1536 MB on >=16 GPUs, 256 MB otherwise)")
     parser.add_argument("--rdma-mb", type=int, default=0, help="0 = profile auto (3072 MB on >=16 GPUs, 512 MB otherwise)")
     parser.add_argument("--rollout-kv-mb", type=int, default=8192)
-    parser.add_argument("--rollout-gpu-util", type=float, default=0.90)
+    parser.add_argument(
+        "--rollout-gpu-util",
+        type=float,
+        default=0.70,
+        help=(
+            "Colocated SGLang static memory fraction (weights+KV <= util*HBM, leaving (1-util)*HBM for the 15.9 GB "
+            "CUDA-graph/MoE runtime workspace). Default 0.70 enters the 32K OOM boundary without VComm while also "
+            "reporting a 5-point sweep across 0.70..0.90."
+        ),
+    )
     parser.add_argument("--rollout-runtime-mb", type=int, default=0, help="0 = profile auto (15872 MB on >=16 GPUs, 14336 MB otherwise)")
     parser.add_argument(
         "--rollout-mem-accounting",
@@ -2511,8 +2738,11 @@ def main() -> None:
             "legacy: runtime is ALSO charged inside util*HBM (old numbers). Both are always reported."
         ),
     )
-    parser.add_argument("--rollout-ctx-len", type=int, default=0, help="0 = auto (16384 for 30B-A3B, 32768 for 122B-A10B)")
-    parser.add_argument("--trajectories-per-gpu", type=int, default=0, help="0 = auto (16 for 30B-A3B TP=1, 32 for 122B-A10B TP=4)")
+    parser.add_argument("--rollout-ctx-len", type=int, default=0, help="0 = auto (32768 for both 30B-A3B and 122B-A10B)")
+    parser.add_argument("--trajectories-per-gpu", type=int, default=0, help="0 = auto (32 trajectories/GPU)")
+    parser.add_argument("--oom-swap-penalty", type=float, default=1.80, help="KV chunk swap/recompute slowdown factor when <1 full sequence fits")
+    parser.add_argument("--capacity-waves", type=int, default=4, help="Full waves per iteration in capacity-matched regime (n_traj = W * max_conc)")
+    parser.add_argument("--target-trajectories", type=int, default=1536, help="Fixed target trajectories/GPU N for work-normalized wall-clock T(N)")
     parser.add_argument("--no-mixed-precision-fp32", action="store_true")
     parser.add_argument("--no-selective-recompute", action="store_true")
     parser.add_argument("--steps", type=int, default=3)
@@ -2689,6 +2919,8 @@ def main() -> None:
         rollout_mem_accounting=args_cli.rollout_mem_accounting,
         rollout_ctx_len=args_cli.rollout_ctx_len,
         trajectories_per_gpu=args_cli.trajectories_per_gpu,
+        oom_swap_penalty=args_cli.oom_swap_penalty,
+        capacity_waves=args_cli.capacity_waves,
         mixed_precision_fp32=(not args_cli.no_mixed_precision_fp32),
         debug_rollout_only=False,
         debug_train_only=False,
@@ -2727,6 +2959,7 @@ def main() -> None:
             r0["update_weights_ms"] = uw_ms
             r0["t_step_total_with_sync_ms"] = r0["t_step_wall_ms"] + uw_ms
             all_metrics.append(r0)
+            oom_lbl = "(OOM-swap)" if r0.get("rollout_no_vcomm_oom", 0.0) > 0.5 else ""
             print(
                 f"  [Slime Step {step}/{args_cli.steps}] "
                 f"Offload={r0['vcomm_offload_ms']:.1f}ms (+Wt={r0['weight_offload_ms']:.1f}ms) | "
@@ -2736,9 +2969,10 @@ def main() -> None:
                 f"HBM TrainPeak={r0['train_peak_hbm_mb']/1024:.1f}GiB Sleep={r0['hbm_sleep_mb']/1024:.1f}GiB "
                 f"(VComm -{r0['vcomm_reclaimed_mb']:.0f} + Wt -{r0['weight_reclaimed_mb']:.0f} MB) | "
                 f"RolloutTP{args_cli.rollout_tp} Peak={r0['rollout_peak_mb']/1024:.1f}GiB | "
-                f"KV {r0['rollout_kv_no_vcomm_mb']/1024:.1f}->{r0['rollout_kv_with_vcomm_mb']/1024:.1f} GiB "
-                f"(+{r0['rollout_kv_gain_pct']:.1f}%, {ctx_k_lbl} seqs {int(r0['rollout_seqs_no_vcomm'])}->{int(r0['rollout_seqs_with_vcomm'])}, "
-                f"Decode {r0['rollout_tps_no_vcomm']:.0f}->{r0['rollout_tps_with_vcomm']:.0f} tok/s +{r0['rollout_tps_gain_pct']:.1f}%) | "
+                f"KV {r0['rollout_kv_no_vcomm_mb']/1024:.2f}->{r0['rollout_kv_with_vcomm_mb']/1024:.2f} GiB "
+                f"(+{r0['rollout_kv_gain_pct']:.1f}%, {ctx_k_lbl} seqs {int(r0['rollout_seqs_no_vcomm'])}{oom_lbl}->{int(r0['rollout_seqs_with_vcomm'])}, "
+                f"Decode {r0['rollout_tps_no_vcomm']:.0f}->{r0['rollout_tps_with_vcomm']:.0f} tok/s +{r0['rollout_tps_gain_pct']:.1f}%, "
+                f"c_wave={r0['rollout_c_wave_ms']:.1f}ms) | "
                 f"ExclSync={uw_ms:.1f}ms | GraphErr={r0['graph_err']:.2e} | GRPO={r0['grpo_losses']}",
                 flush=True,
             )
@@ -2762,6 +2996,7 @@ def main() -> None:
         avg_kv_gain = _avg("rollout_kv_gain_pct")
         avg_seq_no = _avg("rollout_seqs_no_vcomm")
         avg_seq_yes = _avg("rollout_seqs_with_vcomm")
+        avg_oom_no = _avg("rollout_no_vcomm_oom")
         avg_tps_no = _avg("rollout_tps_no_vcomm")
         avg_tps_yes = _avg("rollout_tps_with_vcomm")
         avg_tps_gain = _avg("rollout_tps_gain_pct")
@@ -2770,6 +3005,17 @@ def main() -> None:
         avg_wave_s_no = _avg("rollout_wave_s_no_vcomm")
         avg_wave_s_yes = _avg("rollout_wave_s_with_vcomm")
         avg_wave_sp = _avg("rollout_wave_speedup_x")
+        avg_c_wave_ms = _avg("rollout_c_wave_ms")
+        avg_c_wave_w2_ms = _avg("rollout_c_wave_w2_ms")
+        avg_c_wave_w4_ms = _avg("rollout_c_wave_w4_ms")
+        avg_c_wave_w6_ms = _avg("rollout_c_wave_w6_ms")
+        avg_prefill_seq_ms = _avg("rollout_prefill_per_seq_ms")
+        avg_pcie_swap_gbps = _avg("rollout_pcie_swap_gbps")
+        avg_cap_nt_no = _avg("rollout_cap_n_traj_no_vcomm")
+        avg_cap_nt_yes = _avg("rollout_cap_n_traj_with_vcomm")
+        avg_cap_wave_s_no = _avg("rollout_cap_wave_s_no_vcomm")
+        avg_cap_wave_s_yes = _avg("rollout_cap_wave_s_with_vcomm")
+        gen_len = max(512, int(round(_avg("rollout_gen_len"))))
         avg_t_ref = _avg("t_ref_logp_ms")
         avg_t_fwd = _avg("t_train_fwd_ms")
         avg_t_bwd = _avg("t_train_bwd_ms")
@@ -2794,41 +3040,127 @@ def main() -> None:
         }
         avg_wake_wall = onload_brk["wake_wall_ms"] if onload_brk["wake_wall_ms"] is not None else (avg_on + avg_wt_on)
 
-        # Both rollout accountings (headline = --rollout-mem-accounting)
-        acct_summary: Dict[str, Dict[str, Optional[float]]] = {}
-        for a_name in ("sglang", "legacy"):
-            acct_summary[a_name] = {
-                k: _avg_opt(f"rollout_{k}_{a_name}")
-                for k in (
-                    "runtime_mb", "kv_no_vcomm_mb", "kv_with_vcomm_mb", "kv_gain_pct", "seqs_no_vcomm", "seqs_with_vcomm",
-                    "tps_no_vcomm", "tps_with_vcomm", "tps_gain_pct", "waves_no_vcomm", "waves_with_vcomm",
-                    "wave_s_no_vcomm", "wave_s_with_vcomm", "wave_speedup_x",
-                )
-            }
-
-        # Modeled end-to-end RL iteration (rollout wave time is modeled from measured decode tok/s; train &
-        # switch costs are measured). Without VComm the NCCL/DeepEP buffers stay resident (0 switch cost).
-        t_train_s = avg_t_train / 1e3
+        # Work-scaled training model: `train(n_traj) = ceil(n_traj / mb) * per_mb_train_s`
+        # Each measured `t_train_total_ms` executes RefLogp + 2 GRPO inner updates on `mb = args_cli.batch_size` trajectories.
+        mb_traj = max(1, int(args_cli.batch_size))
+        per_mb_train_s = avg_t_train / 1e3
+        fixed_n_traj = float(max(1, int(args_cli.trajectories_per_gpu)))
+        target_n_traj = float(max(1, int(args_cli.target_trajectories)))
         t_wt_switch_s = (avg_wt_off + avg_wt_on) / 1e3
         t_vcomm_switch_s = (avg_off + max(0.0, avg_wake_wall - avg_wt_on)) / 1e3
 
-        def _e2e(wave_no: Optional[float], wave_with: Optional[float]) -> Dict[str, Optional[float]]:
-            if wave_no is None or wave_with is None:
-                return {"e2e_iter_s_no_vcomm": None, "e2e_iter_s_with_vcomm": None, "e2e_speedup_x": None}
-            no_s = wave_no + t_train_s + t_wt_switch_s
-            yes_s = wave_with + t_train_s + t_wt_switch_s + t_vcomm_switch_s
+        def _train_scaled_s(nt: float) -> float:
+            return float(math.ceil(max(1.0, float(nt)) / float(mb_traj))) * per_mb_train_s
+
+        def _work_norm(
+            n_no: Optional[float],
+            n_yes: Optional[float],
+            wave_no: Optional[float],
+            wave_yes: Optional[float],
+            regime_desc: str,
+        ) -> Dict[str, Any]:
+            if n_no is None or n_yes is None or wave_no is None or wave_yes is None:
+                return {
+                    "regime": regime_desc,
+                    "traj_per_s_gpu_no_vcomm": None,
+                    "traj_per_s_gpu_with_vcomm": None,
+                    "traj_per_s_speedup_x": None,
+                    "T_target_s_no_vcomm": None,
+                    "T_target_s_with_vcomm": None,
+                    "T_target_speedup_x": None,
+                    "e2e_iter_s_no_vcomm": None,
+                    "e2e_iter_s_with_vcomm": None,
+                    "e2e_speedup_x": None,
+                }
+            tr_no = _train_scaled_s(n_no)
+            tr_yes = _train_scaled_s(n_yes)
+            iter_no = wave_no + tr_no + t_wt_switch_s
+            iter_yes = wave_yes + tr_yes + t_wt_switch_s + t_vcomm_switch_s
+            traj_s_no = (n_no / iter_no) if iter_no > 0.0 else 0.0
+            traj_s_yes = (n_yes / iter_yes) if iter_yes > 0.0 else 0.0
+            tok_s_no = traj_s_no * float(gen_len)
+            tok_s_yes = traj_s_yes * float(gen_len)
+            iters_no = math.ceil(target_n_traj / max(1.0, n_no))
+            iters_yes = math.ceil(target_n_traj / max(1.0, n_yes))
+            t_tot_no = float(iters_no) * iter_no
+            t_tot_yes = float(iters_yes) * iter_yes
             return {
-                "e2e_iter_s_no_vcomm": no_s,
-                "e2e_iter_s_with_vcomm": yes_s,
-                "e2e_speedup_x": (no_s / yes_s) if yes_s > 0 else None,
-                "vcomm_switch_share_pct": (t_vcomm_switch_s / yes_s * 100.0) if yes_s > 0 else None,
+                "regime": regime_desc,
+                "target_trajectories_per_gpu": target_n_traj,
+                "n_traj_per_iter_no_vcomm": n_no,
+                "n_traj_per_iter_with_vcomm": n_yes,
+                "grad_accum_mbs_no_vcomm": float(math.ceil(max(1.0, n_no) / float(mb_traj))),
+                "grad_accum_mbs_with_vcomm": float(math.ceil(max(1.0, n_yes) / float(mb_traj))),
+                "train_scaled_s_no_vcomm": tr_no,
+                "train_scaled_s_with_vcomm": tr_yes,
+                "e2e_iter_s_no_vcomm": iter_no,
+                "e2e_iter_s_with_vcomm": iter_yes,
+                "e2e_speedup_x": (iter_no / iter_yes) if (abs(n_no - n_yes) < 1e-6 and iter_yes > 0.0) else None,
+                "traj_per_s_gpu_no_vcomm": traj_s_no,
+                "traj_per_s_gpu_with_vcomm": traj_s_yes,
+                "traj_per_s_speedup_x": (traj_s_yes / traj_s_no) if traj_s_no > 0.0 else None,
+                "gen_tok_per_s_gpu_no_vcomm": tok_s_no,
+                "gen_tok_per_s_gpu_with_vcomm": tok_s_yes,
+                "iters_to_target_no_vcomm": float(iters_no),
+                "iters_to_target_with_vcomm": float(iters_yes),
+                "T_target_s_no_vcomm": t_tot_no,
+                "T_target_s_with_vcomm": t_tot_yes,
+                "T_target_h_no_vcomm": t_tot_no / 3600.0,
+                "T_target_h_with_vcomm": t_tot_yes / 3600.0,
+                "T_target_speedup_x": (t_tot_no / t_tot_yes) if t_tot_yes > 0.0 else None,
+                "vcomm_switch_share_pct": (t_vcomm_switch_s / iter_yes * 100.0) if iter_yes > 0.0 else None,
+                "statistical_batch_variance_excluded": True,
             }
 
-        e2e_head = _e2e(avg_wave_s_no, avg_wave_s_yes)
+        fixed_desc = f"fixed rollout batch = {int(fixed_n_traj)} traj/GPU (work-normalized by construction)"
+        cap_desc = f"capacity-matched ({int(args_cli.capacity_waves)} full waves * max_conc; train(n_traj) scaled proportionally)"
+        wn_fixed_head = _work_norm(fixed_n_traj, fixed_n_traj, avg_wave_s_no, avg_wave_s_yes, fixed_desc)
+        wn_cap_head = _work_norm(avg_cap_nt_no, avg_cap_nt_yes, avg_cap_wave_s_no, avg_cap_wave_s_yes, cap_desc)
+
+        # Both rollout accountings (headline = --rollout-mem-accounting)
+        acct_summary: Dict[str, Dict[str, Any]] = {}
         for a_name in ("sglang", "legacy"):
-            acct_summary[a_name].update(
-                _e2e(acct_summary[a_name]["wave_s_no_vcomm"], acct_summary[a_name]["wave_s_with_vcomm"])
+            s_dict: Dict[str, Any] = {
+                k: _avg_opt(f"rollout_{k}_{a_name}")
+                for k in (
+                    "runtime_mb", "kv_no_vcomm_mb", "kv_with_vcomm_mb", "kv_gain_pct", "seqs_no_vcomm", "seqs_with_vcomm",
+                    "oom_no_vcomm", "tps_no_vcomm", "tps_with_vcomm", "tps_gain_pct", "waves_no_vcomm", "waves_with_vcomm",
+                    "wave_s_no_vcomm", "wave_s_with_vcomm", "wave_speedup_x",
+                    "cap_n_traj_no_vcomm", "cap_n_traj_with_vcomm", "cap_wave_s_no_vcomm", "cap_wave_s_with_vcomm",
+                )
+            }
+            wn_f_a = _work_norm(fixed_n_traj, fixed_n_traj, s_dict["wave_s_no_vcomm"], s_dict["wave_s_with_vcomm"], fixed_desc)
+            wn_c_a = _work_norm(
+                s_dict["cap_n_traj_no_vcomm"],
+                s_dict["cap_n_traj_with_vcomm"],
+                s_dict["cap_wave_s_no_vcomm"],
+                s_dict["cap_wave_s_with_vcomm"],
+                cap_desc,
             )
+            s_dict["work_norm_fixed_batch"] = wn_f_a
+            s_dict["work_norm_capacity_matched"] = wn_c_a
+            s_dict["e2e_iter_s_no_vcomm"] = wn_f_a["e2e_iter_s_no_vcomm"]
+            s_dict["e2e_iter_s_with_vcomm"] = wn_f_a["e2e_iter_s_with_vcomm"]
+            s_dict["e2e_speedup_x"] = wn_f_a["traj_per_s_speedup_x"]
+            acct_summary[a_name] = s_dict
+
+        # Step-averaged 5-point colocated `rollout_gpu_util` sweep (0.70..0.90, SGLang accounting)
+        util_sweep_summary: List[Dict[str, Any]] = []
+        first_sw = all_metrics[0].get("rollout_util_sweep", [])
+        for idx in range(len(first_sw)):
+            row_keys = first_sw[idx].keys()
+            avg_row: Dict[str, Any] = {
+                rk: sum(float(m["rollout_util_sweep"][idx][rk]) for m in all_metrics) / float(len(all_metrics))
+                for rk in row_keys
+            }
+            avg_row["fixed_batch"] = _work_norm(
+                fixed_n_traj, fixed_n_traj, avg_row["wave_s_no"], avg_row["wave_s_with"], fixed_desc
+            )
+            avg_row["capacity_matched"] = _work_norm(
+                avg_row["cap_n_traj_no"], avg_row["cap_n_traj_with"], avg_row["cap_wave_s_no"], avg_row["cap_wave_s_with"], cap_desc
+            )
+            util_sweep_summary.append(avg_row)
+
         head_acct = str(args_cli.rollout_mem_accounting)
 
         def _f(v: Optional[float], fmt: str = ".1f") -> str:
@@ -2839,33 +3171,73 @@ def main() -> None:
             s = acct_summary[a_name]
             if s["kv_with_vcomm_mb"] is None:
                 continue
+            wf_a = s["work_norm_fixed_batch"]
+            wc_a = s["work_norm_capacity_matched"]
+            oom_tag_a = "(OOM)" if (s.get("oom_no_vcomm") or 0.0) > 0.5 else ""
             acct_lines += (
                 f"  Rollout Acct [{a_name:<6}]{'*' if a_name == head_acct else ' '}      : runtime={_f(s['runtime_mb'], '.0f')} MB | "
-                f"KV {_f((s['kv_no_vcomm_mb'] or 0) / 1024, '.2f')}->{_f((s['kv_with_vcomm_mb'] or 0) / 1024, '.2f')} GiB "
-                f"(+{_f(s['kv_gain_pct'])}%) | seqs {_f(s['seqs_no_vcomm'], '.0f')}->{_f(s['seqs_with_vcomm'], '.0f')} | "
-                f"tok/s +{_f(s['tps_gain_pct'])}% | rollout {_f(s['wave_s_no_vcomm'])}s->{_f(s['wave_s_with_vcomm'])}s | "
-                f"E2E {_f(s['e2e_speedup_x'], '.3f')}x\n"
+                f"KV {_f((s['kv_no_vcomm_mb'] or 0) / 1024, '.2f')}->{_f((s['kv_with_vcomm_mb'] or 0) / 1024, '.2f')} GiB | "
+                f"seqs {_f(s['seqs_no_vcomm'], '.0f')}{oom_tag_a}->{_f(s['seqs_with_vcomm'], '.0f')} | "
+                f"Fixed-{int(fixed_n_traj)} {_f(wf_a['traj_per_s_gpu_no_vcomm'], '.4f')}->{_f(wf_a['traj_per_s_gpu_with_vcomm'], '.4f')} traj/s "
+                f"({_f(wf_a['traj_per_s_speedup_x'], '.3f')}x) | "
+                f"Cap-{int(args_cli.capacity_waves)}W T(N) {_f(wc_a['T_target_speedup_x'], '.3f')}x\n"
             )
+
+        sweep_lines = "  --- [Colocated SGLang Static-Fraction Sweep (0.70 = OOM Regime .. 0.90 = KV-Saturated)] ---\n"
+        for sr in util_sweep_summary:
+            wf_s = sr["fixed_batch"]
+            wc_s = sr["capacity_matched"]
+            u_star = "*" if abs(float(sr["util"]) - float(args_cli.rollout_gpu_util)) < 1e-4 and head_acct == "sglang" else " "
+            oom_s = "OOM-swap" if sr["oom_no"] > 0.5 else "in-HBM  "
+            sweep_lines += (
+                f"  util={sr['util']:.2f}{u_star} (rt={sr['runtime_mb']:.0f}MB, {oom_s}) : "
+                f"KV {sr['kv_no_mb']/1024:.2f}->{sr['kv_with_mb']/1024:.2f} GiB | "
+                f"seqs {int(round(sr['raw_seqs_no']))}->{int(round(sr['seqs_with']))} | "
+                f"Fixed-{int(fixed_n_traj)} {_f(wf_s['traj_per_s_gpu_no_vcomm'], '.4f')}->{_f(wf_s['traj_per_s_gpu_with_vcomm'], '.4f')} traj/s/GPU "
+                f"({_f(wf_s['traj_per_s_speedup_x'], '.3f')}x) | "
+                f"Cap-{int(args_cli.capacity_waves)}W T({int(target_n_traj)}) {_f(wc_s['T_target_h_no_vcomm'], '.2f')}h->{_f(wc_s['T_target_h_with_vcomm'], '.2f')}h "
+                f"({_f(wc_s['T_target_speedup_x'], '.3f')}x)\n"
+            )
+
         onload_line = (
             f"  VComm Onload Breakdown (rank0)  : NCCL={_f(onload_brk['onload_nccl_ms'])} | EP local={_f(onload_brk['onload_ep_local_ms'])} "
             f"+ barrier={_f(onload_brk['onload_ep_barrier1_ms'])} + peers={_f(onload_brk['onload_ep_peers_ms'])} "
             f"+ barrier2={_f(onload_brk['onload_ep_barrier2_ms'])} ms | wake wall={_f(avg_wake_wall)} ms "
             f"(overlap saved {_f(onload_brk['onload_overlap_saved_ms'])} ms)\n"
         )
-        e2e_line = (
-            f"  Modeled E2E RL Iteration        : {_f(e2e_head['e2e_iter_s_no_vcomm'])}s -> {_f(e2e_head['e2e_iter_s_with_vcomm'])}s "
-            f"(Speedup={_f(e2e_head['e2e_speedup_x'], '.3f')}x, VComm switch = {_f(e2e_head.get('vcomm_switch_share_pct'), '.2f')}% of iter)\n"
+        c_wave_line = (
+            f"  Live Wave Overhead Calibration  : W=2/4/6 ({avg_c_wave_w2_ms:.0f}/{avg_c_wave_w4_ms:.0f}/{avg_c_wave_w6_ms:.0f} ms) "
+            f"-> c_wave={avg_c_wave_ms:.2f} ms/wave | prefill={avg_prefill_seq_ms:.2f} ms/seq | PCIe KV-swap={avg_pcie_swap_gbps:.1f} GB/s\n"
+        )
+        headline_block = (
+            f"  --- [HEADLINE: Work-Normalized Throughput & Wall-Clock T(N={int(target_n_traj)} traj/GPU)] ---\n"
+            f"  1) Fixed Batch ({int(fixed_n_traj)} traj/GPU)  : "
+            f"{_f(wn_fixed_head['traj_per_s_gpu_no_vcomm'], '.4f')} -> {_f(wn_fixed_head['traj_per_s_gpu_with_vcomm'], '.4f')} traj/s/GPU "
+            f"({_f(wn_fixed_head['gen_tok_per_s_gpu_no_vcomm'], '.1f')} -> {_f(wn_fixed_head['gen_tok_per_s_gpu_with_vcomm'], '.1f')} gen tok/s/GPU) | "
+            f"T(N={int(target_n_traj)})={_f(wn_fixed_head['T_target_h_no_vcomm'], '.2f')}h -> {_f(wn_fixed_head['T_target_h_with_vcomm'], '.2f')}h | "
+            f"Speedup={_f(wn_fixed_head['traj_per_s_speedup_x'], '.3f')}x "
+            f"[per-iter wall-clock {_f(wn_fixed_head['e2e_iter_s_no_vcomm'])}s -> {_f(wn_fixed_head['e2e_iter_s_with_vcomm'])}s @ fixed rollout batch={int(fixed_n_traj)} traj/GPU, "
+            f"train({int(fixed_n_traj)})={_f(wn_fixed_head['train_scaled_s_with_vcomm'])}s, VComm switch={_f(wn_fixed_head['vcomm_switch_share_pct'], '.2f')}%]\n"
+            f"  2) Capacity-Matched ({int(args_cli.capacity_waves)} waves) : "
+            f"batch {avg_cap_nt_no:.0f} -> {avg_cap_nt_yes:.0f} traj/GPU (train scaled {_f(wn_cap_head['train_scaled_s_no_vcomm'])}s -> {_f(wn_cap_head['train_scaled_s_with_vcomm'])}s) | "
+            f"{_f(wn_cap_head['traj_per_s_gpu_no_vcomm'], '.4f')} -> {_f(wn_cap_head['traj_per_s_gpu_with_vcomm'], '.4f')} traj/s/GPU | "
+            f"T(N={int(target_n_traj)})={_f(wn_cap_head['T_target_h_no_vcomm'], '.2f')}h -> {_f(wn_cap_head['T_target_h_with_vcomm'], '.2f')}h | "
+            f"Work-Norm Speedup={_f(wn_cap_head['T_target_speedup_x'], '.3f')}x\n"
+            f"  Scope Note                      : Work-normalized by total trajectories N with train(n_traj)=ceil(n_traj/{mb_traj})*{per_mb_train_s:.2f}s; "
+            f"statistical gradient-variance convergence gains from larger global batch are excluded in zero-weight benchmarks.\n"
         )
 
         wf = init_summary["hbm_waterfall_mb"]
         eff_tp = min(args_cli.train_tp, args_cli.gpus_per_node, world_size)
         eff_dp = max(1, world_size // max(1, eff_tp))
         opt_lbl = "Dist-FP32 Master+AdamW" if args_cli.model_arch == "qwen3_5_122b_a10b" else "FP32 Master+AdamW+Ref"
+        oom_head_lbl = " [No-VComm OOM -> KV Swap]" if avg_oom_no > 0.5 else ""
         print(
             f"\n================================================================================\n"
             f"=== [PASS] REAL THUDM/SLIME + EXACT {model_display.upper()} + REAL DEEPEP + VCOMM ===\n"
-            f"  World Size                      : {world_size} GPUs ({args_cli.num_nodes}x{args_cli.gpus_per_node}) | Profile={eff_profile}\n"
+            f"  World Size                      : {world_size} GPUs ({args_cli.num_nodes}x{args_cli.gpus_per_node}) | Profile={eff_profile} | util={args_cli.rollout_gpu_util:.2f}\n"
             f"  Asymmetric RL Layout            : Train TP{eff_tp}+EP{world_size}+DP{eff_dp} ({opt_lbl}) <-> Rollout TP{args_cli.rollout_tp} ({model_display})\n"
+            f"{headline_block}"
             f"  --- [HBM Breakdown / GPU ({init_summary['total_gpu_hbm_mb']/1024:.1f} GiB Total)] ---\n"
             f"  Init Train Waterfall            : Base={wf['base_cuda_mb']/1024:.2f} + NCCL={wf['nccl_comms_mb']/1024:.2f} "
             f"+ DeepEP={wf['deepep_buffers_mb']/1024:.2f} + Weights={wf['model_weights_bf16_mb']/1024:.2f} "
@@ -2876,17 +3248,18 @@ def main() -> None:
             f"  Rollout TP={args_cli.rollout_tp} HBM Breakdown      : Wt={_avg('rollout_tp1_wt_mb')/1024:.2f} + Runtime={_avg('rollout_runtime_eff_mb')/1024:.2f} "
             f"+ KV={_avg('rollout_kv_alloc_mb')/1024:.2f} + DeltaNetSSM={_avg('rollout_ssm_alloc_mb')/1024:.2f} "
             f"-> Peak={avg_roll_peak_gib:.2f} GiB\n"
-            f"  Rollout TP={args_cli.rollout_tp} {ctx_k_lbl} Cache         : {avg_kv_no:.2f} -> {avg_kv_yes:.2f} GiB (+{avg_kv_gain:.1f}% | {avg_seq_no:.0f} -> {avg_seq_yes:.0f} seqs/replica)\n"
+            f"  Rollout TP={args_cli.rollout_tp} {ctx_k_lbl} Cache         : {avg_kv_no:.2f} -> {avg_kv_yes:.2f} GiB (+{avg_kv_gain:.1f}% | {avg_seq_no:.0f} -> {avg_seq_yes:.0f} seqs/replica){oom_head_lbl}\n"
             f"  --- [Stage Time Breakdown (Avg / Step)] ---\n"
             f"  VComm Switch (Offload / Onload) : {avg_off:.2f} ms / {avg_on:.2f} ms (Total Comm Switch={avg_off+avg_on:.2f} ms)\n"
             f"  TMS Weight+Opt (Off / Onload)   : {avg_wt_off:.2f} ms / {avg_wt_on:.2f} ms | Excl WeightSync={avg_uw:.2f} ms\n"
-            f"  Train GRPO (2 steps) Breakdown  : Total={avg_t_train:.1f} ms (RefLogp={avg_t_ref:.1f} | Fwd={avg_t_fwd:.1f} | Bwd={avg_t_bwd:.1f} | Opt+Sync={avg_t_opt:.1f})\n"
+            f"  Train GRPO (1 mb={mb_traj} traj, 2 ep) : {avg_t_train:.1f} ms/mb (RefLogp={avg_t_ref:.1f} | Fwd={avg_t_fwd:.1f} | Bwd={avg_t_bwd:.1f} | Opt+Sync={avg_t_opt:.1f})\n"
             f"  Graph Verify / RollBench / Wall : GraphVerify={avg_t_gv:.1f} ms | RollBench={avg_t_roll_bench:.1f} ms | StepWall={avg_t_wall:.1f} ms\n"
             f"  Rollout TP={args_cli.rollout_tp} Live Decode Tput   : {avg_tps_no:.1f} -> {avg_tps_yes:.1f} tok/s/GPU (+{avg_tps_gain:.1f}%)\n"
-            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({avg_wave_s_no:.1f}s -> {avg_wave_s_yes:.1f}s, Speedup={avg_wave_sp:.2f}x)\n"
+            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({avg_wave_s_no:.1f}s -> {avg_wave_s_yes:.1f}s, Rollout Speedup={avg_wave_sp:.3f}x)\n"
+            f"{c_wave_line}"
             f"{onload_line}"
             f"{acct_lines}"
-            f"{e2e_line}"
+            f"{sweep_lines}"
             f"  Pre-Captured CUDA Graph Max Err : {max_err:.2e}\n"
             f"================================================================================\n",
             flush=True,
@@ -2908,11 +3281,22 @@ def main() -> None:
                 "vcomm_offload_ms,vcomm_onload_ms,weight_offload_ms,weight_onload_ms,excluded_weight_sync_ms,"
                 "t_rollout_bench_ms,t_graph_verify_ms,t_ref_logp_ms,t_train_fwd_ms,t_train_bwd_ms,t_train_opt_ms,"
                 "t_train_total_ms,t_step_wall_ms,t_step_total_with_sync_ms,"
-                "va_invariant,graph_max_err,grpo_loss_0,grpo_loss_1"
+                "va_invariant,graph_max_err,grpo_loss_0,grpo_loss_1,"
+                "rollout_c_wave_ms,rollout_pcie_swap_gbps,"
+                "traj_per_s_gpu_no_vcomm,traj_per_s_gpu_with_vcomm,traj_per_s_speedup_x,"
+                "cap_traj_per_s_gpu_no_vcomm,cap_traj_per_s_gpu_with_vcomm,cap_t_target_speedup_x"
             ]
             for m in all_metrics:
                 g0 = m["grpo_losses"][0] if len(m["grpo_losses"]) > 0 else 0.0
                 g1 = m["grpo_losses"][1] if len(m["grpo_losses"]) > 1 else g0
+                m_wf = _work_norm(fixed_n_traj, fixed_n_traj, float(m["rollout_wave_s_no_vcomm"]), float(m["rollout_wave_s_with_vcomm"]), fixed_desc)
+                m_wc = _work_norm(
+                    float(m["rollout_cap_n_traj_no_vcomm"]),
+                    float(m["rollout_cap_n_traj_with_vcomm"]),
+                    float(m["rollout_cap_wave_s_no_vcomm"]),
+                    float(m["rollout_cap_wave_s_with_vcomm"]),
+                    cap_desc,
+                )
                 lines.append(
                     f"{m['rollout_id']},{world_size},{args_cli.model_arch},{args_cli.deepep_backend},"
                     f"{wf['base_cuda_mb']:.1f},{wf['nccl_comms_mb']:.1f},{wf['deepep_buffers_mb']:.1f},"
@@ -2933,7 +3317,10 @@ def main() -> None:
                     f"{m['t_rollout_bench_ms']:.2f},{m['t_graph_verify_ms']:.2f},{m['t_ref_logp_ms']:.2f},"
                     f"{m['t_train_fwd_ms']:.2f},{m['t_train_bwd_ms']:.2f},{m['t_train_opt_ms']:.2f},"
                     f"{m['t_train_total_ms']:.2f},{m['t_step_wall_ms']:.2f},{m['t_step_total_with_sync_ms']:.2f},"
-                    f"{int(m['va_invariant'])},{m['graph_err']:.2e},{g0:.5f},{g1:.5f}"
+                    f"{int(m['va_invariant'])},{m['graph_err']:.2e},{g0:.5f},{g1:.5f},"
+                    f"{m['rollout_c_wave_ms']:.2f},{m['rollout_pcie_swap_gbps']:.2f},"
+                    f"{m_wf['traj_per_s_gpu_no_vcomm']:.5f},{m_wf['traj_per_s_gpu_with_vcomm']:.5f},{m_wf['traj_per_s_speedup_x'] or 1.0:.4f},"
+                    f"{m_wc['traj_per_s_gpu_no_vcomm']:.5f},{m_wc['traj_per_s_gpu_with_vcomm']:.5f},{m_wc['T_target_speedup_x'] or 1.0:.4f}"
                 )
             out_p.write_text("\n".join(lines) + "\n")
 
@@ -2947,6 +3334,22 @@ def main() -> None:
                 "cli_args": vars(args_cli),
                 "init_summary": init_summary,
                 "summary": {
+                    "headline_work_normalized_fixed_batch": wn_fixed_head,
+                    "headline_work_normalized_capacity_matched": wn_cap_head,
+                    "wave_overhead_calibration": {
+                        "avg_c_wave_ms": avg_c_wave_ms,
+                        "avg_c_wave_w2_ms": avg_c_wave_w2_ms,
+                        "avg_c_wave_w4_ms": avg_c_wave_w4_ms,
+                        "avg_c_wave_w6_ms": avg_c_wave_w6_ms,
+                        "avg_prefill_per_seq_ms": avg_prefill_seq_ms,
+                        "avg_pcie_kv_swap_gbps": avg_pcie_swap_gbps,
+                        "oom_swap_penalty": float(args_cli.oom_swap_penalty),
+                    },
+                    "train_scaling_model": {
+                        "microbatch_trajectories": mb_traj,
+                        "per_microbatch_train_s": per_mb_train_s,
+                        "formula": f"ceil(n_traj / {mb_traj}) * {per_mb_train_s:.4f}s",
+                    },
                     "avg_vcomm_offload_ms": avg_off,
                     "avg_vcomm_onload_ms": avg_on,
                     "avg_weight_offload_ms": avg_wt_off,
@@ -2963,6 +3366,7 @@ def main() -> None:
                     "avg_rollout_kv_gain_pct": avg_kv_gain,
                     "avg_rollout_seqs_no_vcomm": avg_seq_no,
                     "avg_rollout_seqs_with_vcomm": avg_seq_yes,
+                    "avg_rollout_no_vcomm_oom": avg_oom_no,
                     "avg_rollout_tps_no_vcomm": avg_tps_no,
                     "avg_rollout_tps_with_vcomm": avg_tps_yes,
                     "avg_rollout_tps_gain_pct": avg_tps_gain,
@@ -2983,8 +3387,9 @@ def main() -> None:
                     "rollout_mem_accounting": head_acct,
                     "avg_wake_wall_ms": avg_wake_wall,
                     "onload_breakdown_ms": onload_brk,
-                    "e2e_modeled": e2e_head,
+                    "e2e_modeled": wn_fixed_head,
                     "rollout_accounting": acct_summary,
+                    "rollout_util_sweep_sglang": util_sweep_summary,
                 },
                 "steps": all_metrics,
             }

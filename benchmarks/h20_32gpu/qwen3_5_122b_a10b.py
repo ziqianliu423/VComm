@@ -33,6 +33,7 @@ Megatron/Slime Distributed Optimizer (ZeRO-1), and Hybrid Asymmetric Rollout Ben
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -1301,13 +1302,15 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     rollout_runtime_mb: int,
     ctx_len: int,
     vcomm_reclaimed_mb: float,
-    trajectories_per_gpu: int = 16,
+    trajectories_per_gpu: int = 32,
     mem_accounting: str = "sglang",
-) -> Dict[str, float]:
+    oom_swap_penalty: float = 1.80,
+    capacity_waves: int = 4,
+) -> Dict[str, Any]:
     """
     Allocate REAL `Qwen3.5-122B-A10B` TP=4 BF16 weights (56.86 GiB/GPU) + SGLang runtime +
     Hybrid Cache (12 Full-Attention KV-Cache layers + 36 Gated DeltaNet FP32 SSM/conv1d recurrent state layers)
-    and measure live 48-layer hybrid decode throughput + multi-wave Long-CoT Rollout time.
+    and measure live 48-layer hybrid decode throughput + 2/4/6-wave `c_wave` + multi-wave Long-CoT Rollout time.
     """
     _, total_b = torch.cuda.mem_get_info(device)
     total_mb = total_b / (1024.0 * 1024.0)
@@ -1378,12 +1381,15 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     free_after_base_b, _ = torch.cuda.mem_get_info(device)
     free_after_base_mb = free_after_base_b / (1024.0 * 1024.0)
 
-    def _kv_with_mb(rt_mb: float, rt_inside_cap: bool) -> float:
-        cap_term = gpu_cap_mb - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
+    def _kv_with_mb_for(u_val: float, rt_mb: float, rt_inside_cap: bool) -> float:
+        cap_term = (total_mb * u_val) - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
         phys_term = free_after_base_mb - (rt_mb - phys_rt_mb) - 2048.0
         return max(0.0, min(cap_term, phys_term))
 
-    kv_with_by = {"legacy": _kv_with_mb(legacy_rt_mb, True), "sglang": _kv_with_mb(sglang_rt_mb, False)}
+    kv_with_by = {
+        "legacy": _kv_with_mb_for(rollout_gpu_util, legacy_rt_mb, True),
+        "sglang": _kv_with_mb_for(rollout_gpu_util, sglang_rt_mb, False),
+    }
     kv_no_by = {k: max(0.0, v - vcomm_reclaimed_mb) for k, v in kv_with_by.items()}
     rt_by = {"legacy": legacy_rt_mb, "sglang": sglang_rt_mb}
     eff_runtime_mb = int(rt_by[acct])
@@ -1418,23 +1424,34 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     seqs_no_vcomm = int(st_by[acct]["seqs_no"])
     kv_gain_pct = st_by[acct]["kv_gain_pct"]
 
-    # 2. Physically allocate BOTH live 12-layer Full-Attn KV-Cache AND live 36-layer DeltaNet SSM + Conv states!
-    max_phys_seqs = max(1, int(max(0.0, free_after_base_mb - 1024.0) // seq_cache_mb))
-    alloc_seqs = min(max_phys_seqs, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
+    sweep_utils = (0.70, 0.75, 0.80, 0.85, 0.90)
+    sweep_meta: List[Tuple[float, float, float, float, Dict[str, float]]] = []
+    max_sweep_seqs = 1
+    for u_sw in sweep_utils:
+        rt_sw = float(max(512.0, min(float(rollout_runtime_mb), total_mb * (1.0 - u_sw) - 1024.0)))
+        kvw_sw = _kv_with_mb_for(u_sw, rt_sw, False)
+        kvn_sw = max(0.0, kvw_sw - vcomm_reclaimed_mb)
+        st_sw = _seq_stats(kvw_sw, kvn_sw)
+        max_sweep_seqs = max(max_sweep_seqs, int(st_sw["seqs_with"]))
+        sweep_meta.append((u_sw, rt_sw, kvw_sw, kvn_sw, st_sw))
+
+    # 2. Physically allocate headline Hybrid Cache to record exact headline `rollout_peak_mb`, `kv_alloc_mb`, `ssm_alloc_mb`
+    max_phys_seqs_head = max(1, int(max(0.0, free_after_base_mb - 1536.0) // seq_cache_mb))
+    alloc_seqs_head = min(max_phys_seqs_head, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
     kv_cache = torch.empty(
-        (num_full_layers, 2, alloc_seqs, local_kv_heads, eff_ctx_len, head_dim),
+        (num_full_layers, 2, alloc_seqs_head, local_kv_heads, eff_ctx_len, head_dim),
         dtype=torch.bfloat16,
         device=device,
     )
     kv_cache.fill_(0.01)
     ssm_state = torch.empty(
-        (num_lin_layers, alloc_seqs, local_lin_nv, lin_dk, lin_dv),
+        (num_lin_layers, alloc_seqs_head, local_lin_nv, lin_dk, lin_dv),
         dtype=torch.float32,
         device=device,
     )
     ssm_state.fill_(0.001)
     conv_state = torch.empty(
-        (num_lin_layers, alloc_seqs, local_lin_conv_dim, conv_k - 1),
+        (num_lin_layers, alloc_seqs_head, local_lin_conv_dim, conv_k - 1),
         dtype=torch.bfloat16,
         device=device,
     )
@@ -1442,11 +1459,60 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     torch.cuda.synchronize(device)
     free_peak_b, _ = torch.cuda.mem_get_info(device)
     rollout_peak_mb = (total_b - free_peak_b) / (1024.0 * 1024.0)
+    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
+    ssm_alloc_mb = (
+        ssm_state.numel() * ssm_state.element_size() + conv_state.numel() * conv_state.element_size()
+    ) / (1024.0 * 1024.0)
+    alloc_seqs = alloc_seqs_head
 
-    # 3. Live 48-layer Hybrid Decode Benchmark (`seqs_no_vcomm` vs `seqs_with_vcomm`):
-    #    - 12 Gated Full-Attn layers: Q(+gate)/K/V/O GEMM + live GQA SDPA over `kv_cache`
-    #    - 36 Gated DeltaNet layers: in_proj_qkv/z/a/b + out_proj GEMM + live O(1) Delta Rule recurrence on `ssm_state`
-    #    - 48 MoE layers: TP-sharded Shared Expert + expected distinct active routed experts out of 256 (Top-8)
+    target_bench_seqs = max(alloc_seqs_head, max_sweep_seqs, 6)
+    if target_bench_seqs > alloc_seqs_head:
+        min_sw_rt_mb = float(max(512.0, min(phys_rt_mb, total_mb * (1.0 - max(sweep_utils)) - 1024.0)))
+        del kv_cache, ssm_state, conv_state, rollout_rt_buf
+        torch.cuda.empty_cache()
+        rt_sw_elems = max(1, int(min_sw_rt_mb * 1024 * 1024) // 2)
+        rollout_rt_buf = torch.empty((rt_sw_elems,), dtype=torch.bfloat16, device=device)
+        rollout_rt_buf[::524288].zero_()
+        torch.cuda.synchronize(device)
+        free_sw_b, _ = torch.cuda.mem_get_info(device)
+        free_sw_mb = free_sw_b / (1024.0 * 1024.0)
+        max_bench_phys = max(1, int(max(0.0, free_sw_mb - 2048.0) // seq_cache_mb))
+        alloc_seqs = max(alloc_seqs_head, min(max_bench_phys, target_bench_seqs))
+        kv_cache = torch.empty(
+            (num_full_layers, 2, alloc_seqs, local_kv_heads, eff_ctx_len, head_dim),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        kv_cache.fill_(0.01)
+        ssm_state = torch.empty(
+            (num_lin_layers, alloc_seqs, local_lin_nv, lin_dk, lin_dv),
+            dtype=torch.float32,
+            device=device,
+        )
+        ssm_state.fill_(0.001)
+        conv_state = torch.empty(
+            (num_lin_layers, alloc_seqs, local_lin_conv_dim, conv_k - 1),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        conv_state.zero_()
+        torch.cuda.synchronize(device)
+
+    swap_bytes = min(64 * 1024 * 1024, kv_cache.numel() * 2)
+    swap_elems = max(1, swap_bytes // 2)
+    cpu_pin_kv = torch.empty((swap_elems,), dtype=torch.bfloat16, pin_memory=True)
+    gpu_kv_flat = kv_cache.reshape(-1)[:swap_elems]
+    cpu_pin_kv.copy_(gpu_kv_flat, non_blocking=True)
+    torch.cuda.synchronize(device)
+    t_sw0 = time.perf_counter()
+    cpu_pin_kv.copy_(gpu_kv_flat, non_blocking=True)
+    gpu_kv_flat.copy_(cpu_pin_kv, non_blocking=True)
+    torch.cuda.synchronize(device)
+    pcie_swap_gbps = (2.0 * swap_bytes / 1e9) / max(1e-6, time.perf_counter() - t_sw0)
+    gpu_kv_flat.fill_(0.01)
+    del cpu_pin_kv, gpu_kv_flat
+
+    # 3. Live 48-layer Hybrid Decode + 2/4/6-Wave `c_wave` Calibration
     full_attn_rows = (local_q_heads * 2 + 2 * local_kv_heads + local_q_heads) * head_dim  # (16+2+8)*256 = 6656
     full_attn_elems = full_attn_rows * h
     lin_attn_rows = local_lin_conv_dim + local_lin_nv * lin_dv * 2 + 2 * local_lin_nv     # 3072+4096+32 = 7200
@@ -1456,8 +1522,103 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     per_exp_rows = 3 * local_moe_inter                                                     # 768
     per_exp_elems = per_exp_rows * h
     layer_stride = max(full_attn_elems, lin_attn_elems) + shared_elems + num_experts * per_exp_elems
-    # Ensure slicing never exceeds `local_wt_params`
     max_base = max(0, local_wt_params - layer_stride)
+
+    prompt_len = min(512, max(64, eff_ctx_len // 32))
+    if alloc_seqs >= 6:
+        n_cal, w_cal_list = 12, (2, 4, 6)
+    elif alloc_seqs >= 3:
+        n_cal, w_cal_list = 6, (2, 3, 6)
+    elif alloc_seqs >= 2:
+        n_cal, w_cal_list = 4, (2, 4)
+    else:
+        n_cal, w_cal_list = 0, ()
+
+    def _run_prefill_waves(n_waves: int, w_bs: int, p_len: int) -> float:
+        tok_w = w_bs * p_len
+        h_p = torch.randn((tok_w, h), dtype=torch.bfloat16, device=device)
+        q_fp = torch.randn((w_bs, local_q_heads, p_len, head_dim), dtype=torch.bfloat16, device=device)
+        e_act_p = max(
+            num_topk,
+            min(num_experts, int(round(num_experts * (1.0 - (1.0 - float(num_topk) / num_experts) ** tok_w)))),
+        )
+        m_exp_p = max(1, min(tok_w, int(round(float(tok_w * num_topk) / float(e_act_p)))))
+        h_exp_p = h_p[:m_exp_p]
+        gu_rows_p = e_act_p * (2 * local_moe_inter)
+        gu_elems_p = gu_rows_p * h
+        dn_rows_p = e_act_p * local_moe_inter
+        dn_elems_p = dn_rows_p * h
+
+        def _exec_all_waves() -> None:
+            for _ in range(n_waves):
+                kv_cache[:, :, :w_bs, :, :p_len, :].zero_()
+                ssm_state[:, :w_bs].zero_()
+                conv_state[:, :w_bs].zero_()
+                full_i = 0
+                for l_idx in range(num_layers):
+                    base = min(l_idx * layer_stride, max_base)
+                    if (l_idx + 1) % full_interval == 0:
+                        w_attn = rollout_wt[base : base + full_attn_elems].view(full_attn_rows, h)
+                        _ = F.linear(h_p, w_attn)
+                        k_p = kv_cache[full_i, 0, :w_bs, :, :p_len, :]
+                        v_p = kv_cache[full_i, 1, :w_bs, :, :p_len, :]
+                        try:
+                            _ = F.scaled_dot_product_attention(q_fp, k_p, v_p, is_causal=True, enable_gqa=True)
+                        except TypeError:
+                            grp = local_q_heads // local_kv_heads
+                            k_pe = k_p[:, :, None, :, :].expand(w_bs, local_kv_heads, grp, p_len, head_dim).reshape(
+                                w_bs, local_q_heads, p_len, head_dim
+                            )
+                            v_pe = v_p[:, :, None, :, :].expand(w_bs, local_kv_heads, grp, p_len, head_dim).reshape(
+                                w_bs, local_q_heads, p_len, head_dim
+                            )
+                            _ = F.scaled_dot_product_attention(q_fp, k_pe, v_pe, is_causal=True)
+                        off = base + full_attn_elems
+                        full_i += 1
+                    else:
+                        w_lin = rollout_wt[base : base + lin_attn_elems].view(lin_attn_rows, h)
+                        _ = F.linear(h_p, w_lin)
+                        off = base + lin_attn_elems
+                    w_sh = rollout_wt[off : off + shared_elems].view(shared_rows, h)
+                    _ = F.linear(h_p, w_sh)
+                    off += shared_elems
+                    w_gu = rollout_wt[off : off + gu_elems_p].view(gu_rows_p, h)
+                    _ = F.linear(h_exp_p, w_gu)
+                    w_dn = rollout_wt[off + gu_elems_p : off + gu_elems_p + dn_elems_p].view(dn_rows_p, h)
+                    _ = F.linear(h_exp_p, w_dn)
+                torch.cuda.synchronize(device)
+
+        torch.cuda.synchronize(device)
+        t0_w = time.perf_counter()
+        _exec_all_waves()
+        elapsed_s = time.perf_counter() - t0_w
+        del h_p, q_fp
+        return elapsed_s
+
+    c_wave_times_s: Dict[int, float] = {}
+    if w_cal_list:
+        _ = _run_prefill_waves(1, max(1, n_cal // w_cal_list[0]), prompt_len)
+        for w_cnt in w_cal_list:
+            c_wave_times_s[w_cnt] = _run_prefill_waves(w_cnt, n_cal // w_cnt, prompt_len)
+        kv_cache[:, :, : min(alloc_seqs, n_cal // w_cal_list[0]), :, :prompt_len, :].fill_(0.01)
+        ssm_state[:, : min(alloc_seqs, n_cal // w_cal_list[0])].fill_(0.001)
+        torch.cuda.synchronize(device)
+        w_vals = [float(w) for w in w_cal_list]
+        t_vals = [c_wave_times_s[w] for w in w_cal_list]
+        mean_w = sum(w_vals) / len(w_vals)
+        mean_t = sum(t_vals) / len(t_vals)
+        var_w = sum((w - mean_w) ** 2 for w in w_vals)
+        cov_wt = sum((w - mean_w) * (t - mean_t) for w, t in zip(w_vals, t_vals))
+        c_wave_s = max(0.0, cov_wt / max(1e-9, var_w))
+        prefill_per_seq_s = max(0.0, mean_t - c_wave_s * mean_w) / float(n_cal)
+    else:
+        t_one = _run_prefill_waves(1, 1, prompt_len // 2)
+        t_two = _run_prefill_waves(2, 1, prompt_len // 4)
+        kv_cache[:, :, :1, :, :prompt_len, :].fill_(0.01)
+        ssm_state[:, :1].fill_(0.001)
+        torch.cuda.synchronize(device)
+        c_wave_s = max(0.0, t_two - t_one)
+        prefill_per_seq_s = max(0.0, t_one - c_wave_s)
 
     bsz_tps_cache: Dict[int, float] = {}
 
@@ -1551,23 +1712,36 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     # 4. Multi-wave Long-CoT Rollout time (`trajectories_per_gpu` sequences per TP replica)
     n_traj = max(1, int(trajectories_per_gpu))
     gen_len = max(512, eff_ctx_len // 2)
+    w_cap = max(1, int(capacity_waves))
+    eff_swap_pen = max(1.0, float(oom_swap_penalty))
 
-    def _compute_wave_time_s(max_conc: int, oom_penalty: bool) -> Tuple[int, float]:
-        waves = int(math.ceil(n_traj / float(max_conc)))
-        rem = n_traj
-        tot_s = 0.0
+    def _compute_wave_time_s(
+        max_conc: int,
+        oom_penalty: bool,
+        n_traj_arg: Optional[int] = None,
+    ) -> Tuple[int, float]:
+        nt = max(1, int(n_traj if n_traj_arg is None else n_traj_arg))
+        mc = max(1, int(max_conc))
+        waves = int(math.ceil(nt / float(mc)))
+        rem = nt
+        tot_s = float(nt) * prefill_per_seq_s
         while rem > 0:
-            cur_bs = min(max_conc, rem)
+            cur_bs = min(mc, rem)
             cur_tps = max(1e-3, _bench_decode_bsz(cur_bs))
-            tot_s += (cur_bs * gen_len) / cur_tps
+            tot_s += (cur_bs * gen_len) / cur_tps + c_wave_s
             rem -= cur_bs
         if oom_penalty:
-            tot_s *= 1.80
+            tot_s *= eff_swap_pen
         return waves, tot_s
 
-    waves_no_vcomm, roll_s_no_vcomm = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom))
-    waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
+    waves_no_vcomm, roll_s_no_vcomm = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom), n_traj)
+    waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False, n_traj)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
+
+    cap_nt_no = w_cap * seqs_no_vcomm
+    cap_nt_with = w_cap * seqs_with_vcomm
+    _, cap_roll_s_no = _compute_wave_time_s(seqs_no_vcomm, bool(no_vcomm_oom), cap_nt_no)
+    _, cap_roll_s_with = _compute_wave_time_s(seqs_with_vcomm, False, cap_nt_with)
 
     acct_extra: Dict[str, float] = {}
     for a_name in ("legacy", "sglang"):
@@ -1575,8 +1749,12 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
         s_no, s_with = int(st["seqs_no"]), int(st["seqs_with"])
         t_no = _bench_decode_bsz(s_no)
         t_with = _bench_decode_bsz(s_with) if s_with != s_no else t_no
-        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]))
-        w_with, r_with = _compute_wave_time_s(s_with, False)
+        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]), n_traj)
+        w_with, r_with = _compute_wave_time_s(s_with, False, n_traj)
+        cnt_no = w_cap * s_no
+        cnt_with = w_cap * s_with
+        _, cr_no = _compute_wave_time_s(s_no, bool(st["oom_no"]), cnt_no)
+        _, cr_with = _compute_wave_time_s(s_with, False, cnt_with)
         acct_extra.update({
             f"rollout_runtime_mb_{a_name}": rt_by[a_name],
             f"rollout_kv_no_vcomm_mb_{a_name}": kv_no_by[a_name],
@@ -1584,6 +1762,7 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
             f"rollout_kv_gain_pct_{a_name}": st["kv_gain_pct"],
             f"rollout_seqs_no_vcomm_{a_name}": st["raw_seqs_no"],
             f"rollout_seqs_with_vcomm_{a_name}": st["seqs_with"],
+            f"rollout_oom_no_vcomm_{a_name}": st["oom_no"],
             f"rollout_tps_no_vcomm_{a_name}": t_no,
             f"rollout_tps_with_vcomm_{a_name}": t_with,
             f"rollout_tps_gain_pct_{a_name}": ((t_with - t_no) / t_no * 100.0) if t_no > 0.0 else 0.0,
@@ -1592,12 +1771,44 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
             f"rollout_wave_s_no_vcomm_{a_name}": r_no,
             f"rollout_wave_s_with_vcomm_{a_name}": r_with,
             f"rollout_wave_speedup_x_{a_name}": (r_no / r_with) if r_with > 0.0 else 1.0,
+            f"rollout_cap_n_traj_no_vcomm_{a_name}": float(cnt_no),
+            f"rollout_cap_n_traj_with_vcomm_{a_name}": float(cnt_with),
+            f"rollout_cap_wave_s_no_vcomm_{a_name}": cr_no,
+            f"rollout_cap_wave_s_with_vcomm_{a_name}": cr_with,
         })
 
-    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
-    ssm_alloc_mb = (
-        ssm_state.numel() * ssm_state.element_size() + conv_state.numel() * conv_state.element_size()
-    ) / (1024.0 * 1024.0)
+    util_sweep_rows: List[Dict[str, float]] = []
+    for u_sw, rt_sw, kvw_sw, kvn_sw, st_sw in sweep_meta:
+        s_no_sw, s_with_sw = int(st_sw["seqs_no"]), int(st_sw["seqs_with"])
+        oom_sw = bool(st_sw["oom_no"])
+        t_no_sw = _bench_decode_bsz(s_no_sw)
+        t_with_sw = _bench_decode_bsz(s_with_sw) if s_with_sw != s_no_sw else t_no_sw
+        w_no_sw, r_no_sw = _compute_wave_time_s(s_no_sw, oom_sw, n_traj)
+        w_with_sw, r_with_sw = _compute_wave_time_s(s_with_sw, False, n_traj)
+        cnt_no_sw = w_cap * s_no_sw
+        cnt_with_sw = w_cap * s_with_sw
+        _, cr_no_sw = _compute_wave_time_s(s_no_sw, oom_sw, cnt_no_sw)
+        _, cr_with_sw = _compute_wave_time_s(s_with_sw, False, cnt_with_sw)
+        util_sweep_rows.append({
+            "util": float(u_sw),
+            "runtime_mb": rt_sw,
+            "kv_no_mb": kvn_sw,
+            "kv_with_mb": kvw_sw,
+            "raw_seqs_no": st_sw["raw_seqs_no"],
+            "seqs_no": float(s_no_sw),
+            "seqs_with": float(s_with_sw),
+            "oom_no": st_sw["oom_no"],
+            "tps_no": t_no_sw,
+            "tps_with": t_with_sw,
+            "waves_no": float(w_no_sw),
+            "waves_with": float(w_with_sw),
+            "wave_s_no": r_no_sw,
+            "wave_s_with": r_with_sw,
+            "cap_n_traj_no": float(cnt_no_sw),
+            "cap_n_traj_with": float(cnt_with_sw),
+            "cap_wave_s_no": cr_no_sw,
+            "cap_wave_s_with": cr_with_sw,
+        })
 
     del kv_cache, ssm_state, conv_state, rollout_rt_buf, rollout_wt
     torch.cuda.empty_cache()
@@ -1624,7 +1835,21 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
         "rollout_wave_s_with_vcomm": roll_s_with_vcomm,
         "rollout_wave_speedup_x": roll_wave_speedup_x,
         "rollout_no_vcomm_oom": no_vcomm_oom,
+        "rollout_oom_swap_penalty": eff_swap_pen,
+        "rollout_pcie_swap_gbps": pcie_swap_gbps,
+        "rollout_c_wave_ms": c_wave_s * 1e3,
+        "rollout_c_wave_w2_ms": c_wave_times_s.get(2, 0.0) * 1e3,
+        "rollout_c_wave_w4_ms": c_wave_times_s.get(4, c_wave_times_s.get(3, 0.0)) * 1e3,
+        "rollout_c_wave_w6_ms": c_wave_times_s.get(6, 0.0) * 1e3,
+        "rollout_prefill_per_seq_ms": prefill_per_seq_s * 1e3,
+        "rollout_cap_waves": float(w_cap),
+        "rollout_cap_n_traj_no_vcomm": float(cap_nt_no),
+        "rollout_cap_n_traj_with_vcomm": float(cap_nt_with),
+        "rollout_cap_wave_s_no_vcomm": cap_roll_s_no,
+        "rollout_cap_wave_s_with_vcomm": cap_roll_s_with,
+        "rollout_gen_len": float(gen_len),
         "rollout_mem_accounting_sglang": 1.0 if acct == "sglang" else 0.0,
+        "rollout_util_sweep": util_sweep_rows,
         **acct_extra,
     }
 

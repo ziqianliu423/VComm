@@ -1403,9 +1403,13 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 explicitly_destroy=True,
             )
         elif self.backend_mode == "v1_hybrid":
-            num_nvl_bytes = ((int(args.nvl_mb) * 1024 * 1024 + align_b - 1) // align_b) * align_b
+            # DeepEP V1 Normal mode (`low_latency_mode=False`) asserts `num_nvl_bytes/num_rdma_bytes <= INT_MAX` (2047 MiB)
+            max_v1_normal_b = 2040 * 1024 * 1024
+            num_nvl_bytes = min(max_v1_normal_b, ((int(args.nvl_mb) * 1024 * 1024 + align_b - 1) // align_b) * align_b)
             num_rdma_bytes = (
-                ((int(args.rdma_mb) * 1024 * 1024 + align_b - 1) // align_b) * align_b if num_nodes > 1 else 0
+                min(max_v1_normal_b, ((int(args.rdma_mb) * 1024 * 1024 + align_b - 1) // align_b) * align_b)
+                if num_nodes > 1
+                else 0
             )
             self.ep_buf = deep_ep.Buffer(
                 self.ep_group,
@@ -2292,9 +2296,9 @@ def main() -> None:
         eff_profile = "h20_high_gain" if world_size >= 16 else "standard"
     if eff_profile == "h20_high_gain":
         if args_cli.nvl_mb <= 0:
-            args_cli.nvl_mb = 1536
+            args_cli.nvl_mb = 2040
         if args_cli.rdma_mb <= 0:
-            args_cli.rdma_mb = 3072
+            args_cli.rdma_mb = 2040
         if args_cli.rollout_runtime_mb <= 0:
             args_cli.rollout_runtime_mb = 15872
     else:

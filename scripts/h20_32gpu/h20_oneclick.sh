@@ -359,8 +359,8 @@ PY
         --model-arch="${MODEL_ARCH}" \
         --rollout-tp="${ROLLOUT_TP_SIZE}" \
         --profile="${RL_PROFILE:-h20_high_gain}" \
-        --nvl-mb="${NVL_MB:-1536}" \
-        --rdma-mb="${RDMA_MB:-3072}" \
+        --nvl-mb="${NVL_MB:-2040}" \
+        --rdma-mb="${RDMA_MB:-2040}" \
         --rollout-gpu-util="${ROLLOUT_GPU_UTIL:-0.90}" \
         --rollout-runtime-mb="${ROLLOUT_RUNTIME_MB:-15872}" \
         --rollout-ctx-len="${ROLLOUT_CTX_LEN}" \

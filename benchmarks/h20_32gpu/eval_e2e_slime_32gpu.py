@@ -118,10 +118,10 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "rollout_tp": 4,
         "model_bf16_gib": 227.45,
         "rollout_ws_gib": 15.5,
-        "train_nvl_mb": 1536,
-        "train_rdma_mb": 3072,
-        "rollout_nvl_mb": 1024,
-        "rollout_rdma_mb": 3072,
+        "train_nvl_mb": 2040,
+        "train_rdma_mb": 2040,
+        "rollout_nvl_mb": 1536,
+        "rollout_rdma_mb": 2040,
         "act_scale_mult": 36,  # Hybrid 32Q GatedAttn + 64V DeltaNet + Top-8 MoE Long-CoT activation footprint
         # 12 Full-Attn layers (1 KV head/rank under TP=4, hd=256, K+V, BF16 = 12 KiB/tok)
         "kv_bytes_per_tok_per_gpu": int(12 * 2 * 1 * 256 * 2),
@@ -144,10 +144,10 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "rollout_tp": 1,
         "model_bf16_gib": 56.87,
         "rollout_ws_gib": 16.5,
-        "train_nvl_mb": 1536,
-        "train_rdma_mb": 3072,
-        "rollout_nvl_mb": 512,
-        "rollout_rdma_mb": 1536,
+        "train_nvl_mb": 2040,
+        "train_rdma_mb": 2040,
+        "rollout_nvl_mb": 1024,
+        "rollout_rdma_mb": 2040,
         "kv_bytes_per_tok_per_gpu": int(48 * 2 * 4 * 128 * 2),  # Asymmetric TP=1 Rollout (96 KiB/tok/GPU)
     },
     "Mixtral-8x22B": {
@@ -622,12 +622,13 @@ class H20ColocatedEvalActor:
         def _make_ep_buffer(ep_pg: Any, nvl_mb_cfg: int, rdma_mb_cfg: int) -> Any:
             ep_g_sz = int(ep_pg.size()) if hasattr(ep_pg, "size") else self.world_size
             align_b = 2 * 1024 * 1024
-            nvl_b = ((nvl_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b if ep_g_sz >= 2 else 0
+            max_v1_normal_b = 2040 * 1024 * 1024
+            nvl_b = min(max_v1_normal_b, ((nvl_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b) if ep_g_sz >= 2 else 0
             smem_optin = int(getattr(torch.cuda.get_device_properties(self.device), "shared_memory_per_block_optin", 0))
             if smem_optin >= 196608 and (num_nodes == 1 or ep_g_sz <= gpus_per_node):
                 return deep_ep.Buffer(ep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=0, explicitly_destroy=True)
             if smem_optin >= 196608 and ep_g_sz > 8 and gpus_per_node == 8 and ep_g_sz % 8 == 0:
-                rdma_b = ((rdma_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b
+                rdma_b = min(max_v1_normal_b, ((rdma_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b)
                 return deep_ep.Buffer(ep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=rdma_b, explicitly_destroy=True)
             if hasattr(deep_ep, "ElasticBuffer"):
                 h_sz = max(64, int(prof["hidden_size"]))

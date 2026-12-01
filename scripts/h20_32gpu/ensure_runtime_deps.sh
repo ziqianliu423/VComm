@@ -18,7 +18,9 @@
 # Knobs:
 #   VCOMM_DEPS_PYTHON=python3        interpreter used by Ray workers
 #   DEEPEP_DIR=/path/to/DeepEP       existing DeepEP source checkout (auto-found)
-#   DEEPEP_GIT_REF=main              git ref to checkout after cloning
+#   DEEPEP_GIT_REF=<tag|branch>      force a specific DeepEP ref (cloned to ../DeepEP-<ref>)
+#   DEEPEP_COMPAT_REF=v1.2.1         V1 fallback used when DeepEP main (V2) can't
+#                                    build here (needs CUDA>=13 + torch stable ABI)
 #   VCOMM_SKIP_DEEPEP_INSTALL=1      only verify, never clone/build DeepEP
 #   VCOMM_DEPS_LOG=/path/to/log      build log (default: $OUT_DIR/logs)
 # ==============================================================================
@@ -84,16 +86,56 @@ deepep_ok() {
   "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}" >/dev/null 2>&1
 }
 
+nvshmem_dir_ok() {
+  # DeepEP V1 needs headers + the static device lib; otherwise its setup.py
+  # silently builds with -DDISABLE_NVSHMEM (no internode / low-latency kernels),
+  # which breaks multi-node EP.
+  local d="$1"
+  [[ -d "${d}/include" ]] && { [[ -f "${d}/lib/libnvshmem_device.a" ]] || [[ -f "${d}/lib64/libnvshmem_device.a" ]]; }
+}
+
 detect_nvshmem_dir() {
   local p d
-  p="$("${PY_BIN}" -c 'import nvidia.nvshmem as n, pathlib; print(pathlib.Path(n.__file__).parent)' 2>/dev/null || true)"
-  if [[ -n "${p}" && -d "${p}" ]]; then echo "${p}"; return 0; fi
+  # pip wheel `nvidia-nvshmem-cu12` is a namespace package (no __file__); use find_spec
+  # exactly like DeepEP's setup.py does.
+  p="$("${PY_BIN}" -c 'import importlib.util as u; s=u.find_spec("nvidia.nvshmem"); print(list(s.submodule_search_locations)[0])' 2>/dev/null || true)"
+  if [[ -n "${p}" ]] && nvshmem_dir_ok "${p}"; then echo "${p}"; return 0; fi
   for d in /sgl-workspace/nvshmem/install /sgl-workspace/nvshmem \
            /root/workspace/nvshmem /workspace/nvshmem \
            /usr/local/nvshmem /opt/nvidia/nvshmem "${HOME}/vcomm_workspace/nvshmem_install"; do
-    if [[ -d "${d}" && ( -d "${d}/lib" || -d "${d}/lib64" ) ]]; then echo "${d}"; return 0; fi
+    if nvshmem_dir_ok "${d}"; then echo "${d}"; return 0; fi
   done
   return 1
+}
+
+# DeepEP main (V2: NCCL GIN + deep_jit) uses the CUDA 13 runtime API
+# (8-arg cudaMemcpyBatchAsync) and torch's stable ABI headers
+# (torch/csrc/stable/accelerator.h). On CUDA 12.x / older torch images it
+# cannot compile, so fall back to the last V1 release (NVSHMEM `Buffer`), which
+# eval_slime_deepep_rl_2node.py supports via `--deepep-backend auto -> v1_hybrid`.
+DEEPEP_COMPAT_REF="${DEEPEP_COMPAT_REF:-v1.2.1}"
+
+deepep_v2_env_compatible() {
+  local nvcc_bin="${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" nvcc_major torch_inc
+  nvcc_major="$("${nvcc_bin}" --version 2>/dev/null | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | head -n 1)"
+  torch_inc="$("${PY_BIN}" -c 'from torch.utils.cpp_extension import include_paths; print(include_paths()[0])' 2>/dev/null || true)"
+  echo ">>> [DEPS] build env: nvcc major=${nvcc_major:-?} | torch include=${torch_inc:-?}" >&2
+  [[ -n "${nvcc_major}" && "${nvcc_major}" -ge 13 ]] || return 1
+  [[ -n "${torch_inc}" && -f "${torch_inc}/torch/csrc/stable/accelerator.h" ]] || return 1
+  return 0
+}
+
+clone_deepep() {
+  # clone_deepep <dest> [ref]
+  local dest="$1" ref="${2:-}" br=()
+  [[ -n "${ref}" && "${ref}" != "main" ]] && br=(--branch "${ref}")
+  mkdir -p "$(dirname "${dest}")"
+  rm -rf "${dest}"
+  git clone --depth 1 --recursive ${br[@]+"${br[@]}"} \
+    "https://mirrors.tencent.com/github.com/deepseek-ai/DeepEP.git" "${dest}" \
+    || git clone --depth 1 --recursive ${br[@]+"${br[@]}"} \
+      "https://github.com/deepseek-ai/DeepEP.git" "${dest}" \
+    || fail "DeepEP clone (${ref:-main}) failed. Set DEEPEP_DIR to a local checkout, or run: bash scripts/setup_all.sh"
 }
 
 find_deepep_src() {
@@ -112,33 +154,57 @@ find_deepep_src() {
   return 1
 }
 
+deepep_gen_of() {
+  # V1 (NVSHMEM) vs V2 (NCCL GIN) detection, same heuristic as setup_all.sh:1302.
+  if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' \
+       "$1/csrc" "$1/setup.py" "$1/deep_ep" 2>/dev/null; then
+    echo "v2_nccl_gin"
+  else
+    echo "v1_nvshmem"
+  fi
+}
+
 if ! deepep_ok; then
   DEEPEP_SRC=""
-  if DEEPEP_SRC="$(find_deepep_src)"; then
-    echo ">>> [DEPS] deep_ep missing -> building from existing source: ${DEEPEP_SRC}"
+  if [[ -n "${DEEPEP_GIT_REF:-}" ]]; then
+    # Explicit ref requested: build exactly that, in its own directory.
+    DEEPEP_SRC="${DEEPEP_DIR:-${PARENT_DIR}/DeepEP-${DEEPEP_GIT_REF//\//_}}"
+    if [[ ! -f "${DEEPEP_SRC}/setup.py" ]]; then
+      echo ">>> [DEPS] cloning DeepEP ${DEEPEP_GIT_REF} -> ${DEEPEP_SRC}"
+      clone_deepep "${DEEPEP_SRC}" "${DEEPEP_GIT_REF}"
+    fi
+  elif DEEPEP_SRC="$(find_deepep_src)"; then
+    echo ">>> [DEPS] deep_ep missing -> found DeepEP source: ${DEEPEP_SRC}"
   elif [[ "${VCOMM_SKIP_DEEPEP_INSTALL:-0}" = "1" ]]; then
     fail "deep_ep missing (VCOMM_SKIP_DEEPEP_INSTALL=1). Run: bash scripts/setup_all.sh"
   else
     DEEPEP_SRC="${DEEPEP_DIR:-/root/workspace/DeepEP}"
     echo ">>> [DEPS] deep_ep missing and no source found -> cloning DeepEP to ${DEEPEP_SRC}"
-    mkdir -p "$(dirname "${DEEPEP_SRC}")"
-    git clone --depth 1 --recursive \
-      "https://mirrors.tencent.com/github.com/deepseek-ai/DeepEP.git" "${DEEPEP_SRC}" \
-      || git clone --depth 1 --recursive \
-        "https://github.com/deepseek-ai/DeepEP.git" "${DEEPEP_SRC}" \
-      || fail "DeepEP clone failed. Set DEEPEP_DIR to a local checkout, or run: bash scripts/setup_all.sh"
-    if [[ -n "${DEEPEP_GIT_REF:-}" && "${DEEPEP_GIT_REF}" != "main" ]]; then
-      git -C "${DEEPEP_SRC}" checkout "${DEEPEP_GIT_REF}" \
-        || fail "cannot checkout DEEPEP_GIT_REF=${DEEPEP_GIT_REF}"
-    fi
+    clone_deepep "${DEEPEP_SRC}" ""
   fi
+
+  DEEPEP_GEN="$(deepep_gen_of "${DEEPEP_SRC}")"
+
+  # Auto-fallback: DeepEP main (V2) is not buildable on CUDA 12.x / older torch.
+  if [[ "${DEEPEP_GEN}" = "v2_nccl_gin" && -z "${DEEPEP_GIT_REF:-}" ]] && ! deepep_v2_env_compatible; then
+    COMPAT_SRC="${PARENT_DIR}/DeepEP-${DEEPEP_COMPAT_REF}"
+    echo ">>> [DEPS] ${DEEPEP_SRC} is DeepEP V2 (needs CUDA>=13 + torch stable-ABI headers), not buildable here."
+    echo ">>> [DEPS] falling back to DeepEP ${DEEPEP_COMPAT_REF} (V1 NVSHMEM Buffer) -> ${COMPAT_SRC}"
+    if [[ ! -f "${COMPAT_SRC}/setup.py" ]] || [[ "$(deepep_gen_of "${COMPAT_SRC}")" != "v1_nvshmem" ]]; then
+      clone_deepep "${COMPAT_SRC}" "${DEEPEP_COMPAT_REF}"
+    fi
+    DEEPEP_SRC="${COMPAT_SRC}"
+    DEEPEP_GEN="$(deepep_gen_of "${DEEPEP_SRC}")"
+    [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]] || fail "DeepEP ${DEEPEP_COMPAT_REF} at ${DEEPEP_SRC} is not a V1 tree"
+  fi
+  echo ">>> [DEPS] DeepEP source=${DEEPEP_SRC} gen=${DEEPEP_GEN}"
 
   # DeepEP V2 needs git submodules (third-party/deep_jit ...). An existing
   # checkout cloned without --recursive fails deep inside ninja with a missing
   # header, so always sync/init them (same logic as setup_all.sh:1277).
   if [[ -f "${DEEPEP_SRC}/.gitmodules" ]]; then
     NEED_SUBMOD=0
-    if git -C "${DEEPEP_SRC}" submodule status --recursive 2>/dev/null | grep -qE '^[[:space:]]*-'; then
+    if git -C "${DEEPEP_SRC}" submodule status --recursive 2>/dev/null | grep -E '^[[:space:]]*-' >/dev/null; then
       NEED_SUBMOD=1
     fi
     if grep -q "deep_jit" "${DEEPEP_SRC}/.gitmodules" && \
@@ -151,13 +217,6 @@ if ! deepep_ok; then
       git -C "${DEEPEP_SRC}" submodule update --init --recursive \
         || fail "DeepEP submodule init failed in ${DEEPEP_SRC} (check network / mirrors.tencent.com)"
     fi
-  fi
-
-  # V1 (NVSHMEM) vs V2 (NCCL GIN) detection, same heuristic as setup_all.sh:1302.
-  DEEPEP_GEN="v1_nvshmem"
-  if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' \
-       "${DEEPEP_SRC}/csrc" "${DEEPEP_SRC}/setup.py" "${DEEPEP_SRC}/deep_ep" 2>/dev/null; then
-    DEEPEP_GEN="v2_nccl_gin"
   fi
 
   # V2 compiles against NCCL device headers (nccl_device.h + nccl_device/core.h).
@@ -179,11 +238,16 @@ if ! deepep_ok; then
   NVSHMEM_ROOT=""
   if [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]]; then
     if ! NVSHMEM_ROOT="$(detect_nvshmem_dir)"; then
-      echo ">>> [DEPS] DeepEP V1 needs NVSHMEM -> installing nvidia-nvshmem-cu12 (--no-deps) ..."
-      "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} \
-        "nvidia-nvshmem-cu12>=3.2.5" >/dev/null 2>&1 || true
+      echo ">>> [DEPS] DeepEP V1 needs NVSHMEM (headers + libnvshmem_device.a) -> installing nvidia-nvshmem-cu12 (--no-deps) ..."
+      "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "nvidia-nvshmem-cu12==3.3.9" \
+        || "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "nvidia-nvshmem-cu12>=3.3.9" \
+        || "${PY_BIN}" -m pip install -q --no-deps "nvidia-nvshmem-cu12>=3.3.9" \
+        || true
       NVSHMEM_ROOT="$(detect_nvshmem_dir)" || NVSHMEM_ROOT=""
     fi
+    # Without NVSHMEM DeepEP V1 silently disables internode kernels -> multi-node EP breaks.
+    [[ -n "${NVSHMEM_ROOT}" ]] || fail "NVSHMEM (include/ + lib/libnvshmem_device.a) not found; DeepEP V1 would build intranode-only. Try: ${PY_BIN} -m pip install --no-deps nvidia-nvshmem-cu12==3.3.9"
+    echo ">>> [DEPS] NVSHMEM_DIR=${NVSHMEM_ROOT}"
     if [[ -n "${NVSHMEM_ROOT}" ]]; then
       # DeepEP links -lnvshmem_host; some wheels only ship the versioned .so.
       for libd in "${NVSHMEM_ROOT}/lib" "${NVSHMEM_ROOT}/lib64"; do
@@ -268,6 +332,15 @@ if ! deepep_ok; then
     echo "[DEPS-FAIL] (full log: ${BUILD_LOG}; DeepEP=${DEEPEP_SRC} gen=${DEEPEP_GEN} EP_NCCL_ROOT_DIR=${EP_ROOT} MAX_JOBS=${MAX_JOBS:-4})" >&2
     fail "DeepEP build from ${DEEPEP_SRC} failed. Fallback: bash scripts/setup_all.sh --deepep-dir ${DEEPEP_SRC}"
   }
+
+  # V1 must be linked against NVSHMEM, else internode/low-latency kernels are compiled out.
+  if [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]]; then
+    DEEPEP_SO="$(ls "${DEEPEP_SRC}"/deep_ep_cpp*.so "${DEEPEP_SRC}"/build/lib*/deep_ep_cpp*.so 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${DEEPEP_SO}" ]] && ! ldd "${DEEPEP_SO}" 2>/dev/null | grep nvshmem >/dev/null; then
+      fail "${DEEPEP_SO} was built WITHOUT NVSHMEM (internode disabled). Check NVSHMEM_DIR=${NVSHMEM_ROOT} and ${BUILD_LOG}"
+    fi
+    echo ">>> [DEPS] DeepEP V1 built with NVSHMEM: ${DEEPEP_SO:-<editable>}"
+  fi
 fi
 
 # ------------------------------------------------------------------------------

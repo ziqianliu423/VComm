@@ -1,38 +1,44 @@
 #!/usr/bin/env python3
 """
-VComm Layer-1 -> Layer-2 Step-by-Step Ablation Study Worker (`vcomm-base` -> `vcomm-fast`).
+VComm 3-Group Ablation Study Worker (`VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4 / VComm-Fast`).
 
-Runs ONE complex, production-representative 5D-Parallel + Colocated MoE RL communication setting
+Runs ONE fixed, production-representative 5D-Parallel + Colocated MoE RL communication setting
 exercising EVERY communication buffer type and transport path simultaneously on each GPU:
 
   A. 10 Orthogonal NCCL ProcessGroups (2+ nodes; 8 groups on 1-node fallback):
-     [Intra-Node NVLink P2P + NVLS]
+     [Pure Intra-Node NVLink P2P]
        1. `tp_intra4`      : 4-GPU intra-node Tensor Parallel (AllReduce + RS/AG + full-mesh AlltoAll P2P)
-       2. `tp_intra8_nvl`  : 8-GPU full-node NVLink P2P + NVLS (AllReduce + RS/AG + multi-hop ±1/±2 P2P)
+       2. `tp_intra8_nvl`  : 8-GPU full-node NVLink P2P (AllReduce + RS/AG + multi-hop ±1/±2 P2P)
        3. `cp_intra2_p2p`  : 2-GPU intra-node Context Parallel Ring-Attention (bidirectional P2P Send/Recv + AG)
        4. `etp_intra2_p2p` : 2-GPU orthogonal intra-node Expert-TP (stride-2 NVLink P2P Send/Recv + AllReduce)
      [Pure Cross-Node GPUDirect RDMA (0 intra-node peers)]
-       5. `pp_rdma_rail`   : Cross-node rail-aligned Pipeline Parallel (stride=L, RDMA Send/Recv + AllReduce)
-       6. `edp_rdma_xrail` : Cross-node cross-rail Expert-DP (staggered cross-rail RDMA/PXN Send/Recv + AllReduce)
-     [Hybrid Cross-Node RDMA + Intra-Node P2P + NVLS]
+       5. `pp_rdma_rail`   : Cross-node rail-aligned Pipeline Parallel (stride=L, RDMA Send/Recv + AlltoAll + AR)
+       6. `edp_rdma_xrail` : Cross-node cross-rail Expert-DP (staggered cross-rail RDMA/PXN Send/Recv + AlltoAll + AR)
+     [Hybrid Cross-Node RDMA + Intra-Node P2P]
        7. `world_global`   : Full-cluster global communicator (LL/LL128/SIMPLE AllReduce + Ring P2P)
        8. `dp_attn_rdma`   : Cross-node Attention-DP / FSDP (ReduceScatter + AllGather + AllReduce + Ring P2P)
        9. `ep_moe_hybrid`  : Cross-node MoE EP full-mesh AlltoAll (hybrid NVLink P2P + RoCEv2 RDMA AlltoAll)
       10. `rl_wsync_bcast` : Colocated RL Weight-Sync group (Broadcast + AllReduce + Ring P2P)
 
-  B. DeepEP Hybrid NVLink IPC + One-Sided RDMA Symmetric Buffer:
-      11. Real `deep_ep.Buffer` (V1 Hybrid: 512 MB NVLink CUDA IPC + 1024 MB NVSHMEM IBGDA RDMA + 32 MB workspace)
-          transparently virtualized via `libvcomm_pg_hook.so` + ConnectX-7 VA-based Indirect MKey, running real
-          `dispatch + combine` before & after every cycle (auto fallback to `libvcomm_pool.so` SymmEP if absent).
+  B. 1 Real DeepEP V1 Hybrid Buffer (`deep_ep.Buffer`):
+      11. Real `deep_ep.Buffer` V1 Hybrid (intra-node NVLink CUDA IPC + cross-node NVSHMEM IBGDA RDMA + 32 MB
+          workspace, clamped <= 2040 MiB per DeepEP INT_MAX limit) transparently virtualized via
+          `libvcomm_pg_hook.so` + ConnectX-7 VA-based Indirect MKey, verified with real `dispatch + combine`.
 
-Progressive 5-Config Ablation Ladder (4 orthogonal Layer-2 optimizations):
-  - `vcomm-base` : (0,0,0,0) Pure Layer-1 offloading mechanism (serial per-comm, ~100% HBM reclamation)
-  - `vcomm-opt1` : (1,0,0,0) + Opt 1: Packed STATEFUL Slab & P2P 4KB Header-Only Backup
-  - `vcomm-opt2` : (1,1,0,0) + Opt 2: Contiguous VA SuperSlab VMM + IPC SuperSlab Coalescing
-  - `vcomm-opt3` : (1,1,1,0) + Opt 3: Single Umbrella DMA-BUF MR + GPU/CPU Stream Overlap
-  - `vcomm-fast` : (1,1,1,1) + Opt 4: Unified Multi-Pool Batch + WithWorld Barrier + Parallel UDS
-
-Designed to be invoked either by `scripts/h20_32gpu/run_vcomm_ablation.py` (Zero-SSH) or directly via `torchrun`.
+3-Group Progressive Ablation Matrix (Opt 1+2+3 merged as Intra-Pool Optimization, Opt 4 as Cross-Pool Batching):
+  1. `vcomm-base`   (0,0,0,0) : Pure Layer-1 mechanism (~100% HBM reclaim, 0 Graph re-capture; serial per-comm,
+                                no STATEFUL packing, no SuperSlab, no Umbrella MR, no GPU/CPU overlap,
+                                serial DeepEP peer UDS + Barrier #2).
+  2. `vcomm-opt123` (1,1,1,0) : + Opt 1+2+3 (Intra-Pool Memory & Metadata Coalescing):
+                                  - Opt 1: Whole-pool 256B packed STATEFUL slab + P2P <=4 KiB header-only backup
+                                  - Opt 2: Contiguous VA SuperSlab VMM + IPC SuperSlab coalescing
+                                  - Opt 3: Single Umbrella DMA-BUF MR + async GPU scrub/H2D overlapped with CPU MR/UMR
+                                           (+ DeepEP batched cuMemSetAccess & async rStream overlap)
+                                  - Opt 4 OFF: NCCL groups still suspended/resumed serially + DeepEP serial UDS & Barrier #2.
+  3. `vcomm-fast`   (1,1,1,1) : + Opt 1+2+3+4 (Cross-Pool Batching, WithWorld Barrier & Parallel UDS):
+                                  - Opt 4: Unified multi-pool batch VMM/MR + single WithWorld barrier + fused
+                                           GatherDomainSlabs AllGather + parallel per-peer-PID UDS GetFd
+                                           (+ DeepEP parallel multi-thread UDS FD prefetch & skip redundant Barrier #2).
 """
 
 from __future__ import annotations
@@ -42,6 +48,8 @@ import ctypes
 import faulthandler
 import json
 import os
+import signal
+import socket
 import statistics
 import sys
 import time
@@ -51,6 +59,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 faulthandler.enable(all_threads=True)
+try:
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+except Exception:
+    pass
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), str(Path(__file__).resolve().parent)):
@@ -58,13 +70,23 @@ for _p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), str(Path(__file__).re
         sys.path.insert(0, _p)
 
 
-# Exact 5-step ablation matrix: (config_id, display_name, opt1, opt2, opt3, opt4)
-ABLATION_MATRIX: Dict[str, Tuple[str, int, int, int, int]] = {
-    "vcomm-base": ("vcomm-base (Mechanism Only)",         0, 0, 0, 0),
-    "vcomm-opt1": ("+Opt1 CtrlCompact & P2P Header-Only", 1, 0, 0, 0),
-    "vcomm-opt2": ("+Opt2 SuperSlab VMM & IPC Coalesce",  1, 1, 0, 0),
-    "vcomm-opt3": ("+Opt3 Umbrella DMA-BUF MR & Overlap", 1, 1, 1, 0),
-    "vcomm-fast": ("vcomm-fast (+Opt4 Batch & WorldBar)", 1, 1, 1, 1),
+# Exact 3-group ablation matrix:
+#   config_id -> (display_label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
+ABLATION_MATRIX: Dict[str, Tuple[str, int, int, int, int, int]] = {
+    "vcomm-base":   ("VComm-Base (Layer-1 Only)",          0, 0, 0, 0, 1),
+    "vcomm-opt123": ("+Opt1+2+3 (Intra-Pool Coalesce)",    1, 1, 1, 0, 1),
+    "vcomm-fast":   ("+Opt1+2+3+4 (VComm-Fast Batch)",     1, 1, 1, 1, 0),
+}
+
+CONFIG_ALIASES: Dict[str, str] = {
+    "base": "vcomm-base",
+    "vcomm-base": "vcomm-base",
+    "opt123": "vcomm-opt123",
+    "vcomm-opt123": "vcomm-opt123",
+    "opt1234": "vcomm-fast",
+    "vcomm-opt1234": "vcomm-fast",
+    "fast": "vcomm-fast",
+    "vcomm-fast": "vcomm-fast",
 }
 
 CSV_HEADER = (
@@ -72,6 +94,7 @@ CSV_HEADER = (
     "world_size,num_nodes,nccl_groups,deepep_backend,nvl_mb,rdma_mb,"
     "active_hbm_mb,nccl_hbm_mb,deepep_hbm_mb,reclaimed_mb,reclaim_pct,residual_mb,"
     "host_backup_kb,nccl_susp_ms,nccl_res_ms,deepep_susp_ms,deepep_res_ms,"
+    "ep_local_ms,ep_barrier1_ms,ep_peers_ms,ep_barrier2_ms,"
     "suspend_ms,resume_ms,total_ms,p99_total_ms,eff_bw_gibs,"
     "graph_pass,nccl_ok,deepep_ok,va_invariant,rkey_invariant,status"
 )
@@ -80,8 +103,8 @@ CSV_HEADER = (
 @dataclass
 class CommGroupSpec:
     name: str
-    role: str           # e.g. "hybrid_rdma_p2p", "pure_p2p", "pure_rdma"
-    pattern: str        # warmup collective pattern
+    role: str      # "hybrid_rdma_p2p" | "pure_p2p" | "pure_rdma"
+    pattern: str   # warmup collective pattern
     pg: Any
     ranks: List[int]
 
@@ -99,6 +122,60 @@ def percentile(vals: List[float], q: float) -> float:
     s = sorted(vals)
     idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
     return s[idx]
+
+
+def _ensure_per_node_hostname_env() -> None:
+    """When libvcomm_hostname_shim.so is preloaded, ensure VCOMM_HOSTNAME_OVERRIDE is unique per node
+    BEFORE importing torch/deep_ep/nvshmem so identical-hostname H20 containers never collide in NVSHMEM.
+    """
+    if os.environ.get("VCOMM_UNIQUE_HOSTNAME", "1") == "0":
+        return
+    if os.environ.get("VCOMM_HOSTNAME_OVERRIDE", "").strip():
+        return
+    node_rank_s = os.environ.get("NODE_RANK", "").strip()
+    if not node_rank_s and os.environ.get("RANK") and os.environ.get("LOCAL_WORLD_SIZE"):
+        try:
+            node_rank_s = str(int(os.environ["RANK"]) // max(1, int(os.environ["LOCAL_WORLD_SIZE"])))
+        except ValueError:
+            node_rank_s = ""
+    if node_rank_s != "":
+        raw_host = socket.gethostname()
+        os.environ["VCOMM_HOSTNAME_OVERRIDE"] = f"{raw_host}-node{node_rank_s}"
+
+
+def _verify_unique_node_hostnames(rank: int, local_world_size: int, num_nodes: int) -> None:
+    """Fail fast if multi-node containers still report identical hostnames to NVSHMEM."""
+    import torch.distributed as dist
+
+    if num_nodes <= 1:
+        return
+    my_node = rank // max(1, local_world_size)
+    my_host = socket.gethostname()
+    gathered: List[Optional[Tuple[int, str]]] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, (my_node, my_host))
+
+    node_to_hosts: Dict[int, set] = {}
+    host_to_nodes: Dict[str, set] = {}
+    for item in gathered:
+        if item is None:
+            continue
+        nd, hn = item
+        node_to_hosts.setdefault(nd, set()).add(hn)
+        host_to_nodes.setdefault(hn, set()).add(nd)
+
+    dup_hosts = {h: sorted(nds) for h, nds in host_to_nodes.items() if len(nds) > 1}
+    if dup_hosts:
+        raise RuntimeError(
+            f"Multi-node NVSHMEM/DeepEP V1 requires distinct hostnames per node, but duplicate hostnames "
+            f"were observed across nodes: {dup_hosts}. Ensure libvcomm_hostname_shim.so is in LD_PRELOAD "
+            f"and VCOMM_HOSTNAME_OVERRIDE is set per node (run via run_vcomm_ablation.sh/.py)."
+        )
+    split_nodes = {nd: sorted(hs) for nd, hs in node_to_hosts.items() if len(hs) > 1}
+    if split_nodes:
+        raise RuntimeError(
+            f"Ranks on the same node reported different hostnames: {split_nodes}. "
+            f"All GPUs on one node must share the exact same hostname for NVLink IPC."
+        )
 
 
 def _partition_ranks(world_size: int, group_size: int, stride: int = 1) -> List[List[int]]:
@@ -140,7 +217,7 @@ def build_complex_mixed_setting_groups(
     local_world_size: int,
     num_nodes: int,
 ) -> List[CommGroupSpec]:
-    """Build ONE complex 5D-Parallel + Colocated RL topology spanning P2P, RDMA, NVLS, and Hybrid AlltoAll.
+    """Build ONE complex 5D-Parallel + Colocated RL topology spanning P2P, RDMA, and Hybrid AlltoAll.
 
     Every group forms a mathematically exact partition of all ranks and is created/materialized
     in identical deterministic order on every rank so serial per-comm suspend/resume (Opt4=0)
@@ -150,7 +227,7 @@ def build_complex_mixed_setting_groups(
 
     tp4 = min(4, local_world_size) if local_world_size >= 4 else max(2, local_world_size)
     specs: List[Tuple[str, str, str, List[List[int]]]] = [
-        # 1. Global WORLD (Cross-Node RDMA + Intra-Node P2P + NVLS)
+        # 1. Global WORLD (Cross-Node RDMA + Intra-Node P2P)
         ("world_global", "hybrid_rdma_p2p", "allreduce_ring_p2p", [list(range(world_size))]),
     ]
 
@@ -158,7 +235,7 @@ def build_complex_mixed_setting_groups(
     if tp4 >= 2 and tp4 <= world_size:
         specs.append(("tp_intra4", "pure_p2p", "p2p_tp_a2a", _partition_ranks(world_size, tp4, stride=1)))
 
-    # 3. Full-Node 8-GPU NVLink P2P + NVLS Group (Multi-hop ±1/±2 NVLink P2P + RS/AG)
+    # 3. Full-Node 8-GPU NVLink P2P Group (Multi-hop ±1/±2 NVLink P2P + RS/AG)
     if local_world_size >= 8 and local_world_size <= world_size:
         specs.append(("tp_intra8_nvl", "pure_p2p", "p2p_nvl_multihop", _partition_ranks(world_size, local_world_size, stride=1)))
 
@@ -172,11 +249,11 @@ def build_complex_mixed_setting_groups(
 
     if num_nodes >= 2:
         # 6. Cross-Node Rail-Aligned Pipeline Parallel (Pure RoCEv2 RDMA, 0 intra-node peers!)
-        specs.append(("pp_rdma_rail", "pure_rdma", "rdma_pp_sendrecv", _partition_ranks(world_size, num_nodes, stride=local_world_size)))
+        specs.append(("pp_rdma_rail", "pure_rdma", "rdma_pp_a2a", _partition_ranks(world_size, num_nodes, stride=local_world_size)))
 
         # 7. Cross-Node Cross-Rail Expert-DP (Staggered Cross-Rail RoCEv2 RDMA / PXN, 0 intra-node peers!)
         if local_world_size >= 2:
-            specs.append(("edp_rdma_xrail", "pure_rdma", "rdma_pp_sendrecv", _staggered_cross_node_partitions(num_nodes, local_world_size)))
+            specs.append(("edp_rdma_xrail", "pure_rdma", "rdma_pp_a2a", _staggered_cross_node_partitions(num_nodes, local_world_size)))
 
         # 8. Cross-Node Attention-DP / FSDP (Hybrid RDMA + P2P: ReduceScatter + AllGather + AllReduce)
         dp_size = max(2, world_size // max(1, tp4))
@@ -218,11 +295,11 @@ def warmup_complex_nccl_groups(
     device: Any,
 ) -> None:
     """Materialize all NCCL communicators in identical global order and exercise EVERY transport buffer:
-    - LL (4 KB), LL128 (128 KB), SIMPLE (16 MB) AllReduce (Ring + Tree + NVLS)
+    - LL (4 KB), LL128 (128 KB), SIMPLE (16 MB) AllReduce (Ring + Tree)
     - ReduceScatter / AllGather (FSDP / TP sequence-parallel channels)
     - Broadcast (RL weight-sync channels)
     - Single-hop & multi-hop P2P Send/Recv (NVLink P2P + Cross-Node RDMA PP/PXN channels)
-    - Full-mesh AlltoAll (TP intra-node P2P & MoE hybrid RDMA+P2P channels)
+    - Full-mesh AlltoAll (TP intra-node P2P, pure cross-node RDMA, & MoE hybrid RDMA+P2P channels)
     """
     import torch
     import torch.distributed as dist
@@ -257,7 +334,6 @@ def warmup_complex_nccl_groups(
             req.wait()
 
         if g.pattern == "p2p_nvl_multihop" and gsz >= 4:
-            # Second hop (±2) + ReduceScatter + AllGather for 8-GPU NVLink P2P diversity
             dst2 = grp_ranks[(pos + 2) % gsz]
             src2 = grp_ranks[(pos - 2) % gsz]
             reqs2 = dist.batch_isend_irecv(
@@ -269,8 +345,22 @@ def warmup_complex_nccl_groups(
             for req in reqs2:
                 req.wait()
 
+        if g.pattern == "rdma_pp_a2a" and gsz >= 2:
+            # Bidirectional cross-node PP activation/grad Send/Recv + full cross-node RDMA AlltoAll
+            reqs_rev = dist.batch_isend_irecv(
+                [
+                    dist.P2POp(dist.isend, p2p_send, src_prev, group=pg),
+                    dist.P2POp(dist.irecv, p2p_recv, dst_next, group=pg),
+                ]
+            )
+            for req in reqs_rev:
+                req.wait()
+            a2a_in = torch.ones((gsz * 32768,), dtype=torch.float32, device=device)
+            a2a_out = torch.empty_like(a2a_in)
+            dist.all_to_all_single(a2a_out, a2a_in, group=pg)
+            del a2a_in, a2a_out
+
         if g.pattern in ("p2p_tp_a2a", "p2p_nvl_multihop", "fsdp_rs_ag_ar"):
-            # ReduceScatter + AllGather (Megatron TP Sequence Parallel / FSDP ZeRO)
             shard_elems = 65536
             rs_in = torch.ones((gsz * shard_elems,), dtype=torch.float32, device=device)
             rs_out = torch.empty((shard_elems,), dtype=torch.float32, device=device)
@@ -287,28 +377,15 @@ def warmup_complex_nccl_groups(
             del ag_in, ag_out
 
         if g.pattern in ("p2p_tp_a2a", "moe_alltoall_ar"):
-            # Full-mesh AlltoAll across all peers in TP (intra-node P2P) and EP_MOE (hybrid RDMA+P2P)
             a2a_in = torch.ones((gsz * 16384,), dtype=torch.float32, device=device)
             a2a_out = torch.empty_like(a2a_in)
             dist.all_to_all_single(a2a_out, a2a_in, group=pg)
             del a2a_in, a2a_out
 
         if g.pattern == "wsync_bcast_ar":
-            # Broadcast (Colocated RL actor -> rollout weight sync)
             bcast_buf = torch.full((1024 * 1024,), 1.0, dtype=torch.bfloat16, device=device)
             dist.broadcast(bcast_buf, src=grp_ranks[0], group=pg)
             del bcast_buf
-
-        if g.pattern == "rdma_pp_sendrecv" and gsz >= 2:
-            # Bidirectional cross-node PP activation/grad Send/Recv
-            reqs_rev = dist.batch_isend_irecv(
-                [
-                    dist.P2POp(dist.isend, p2p_send, src_prev, group=pg),
-                    dist.P2POp(dist.irecv, p2p_recv, dst_next, group=pg),
-                ]
-            )
-            for req in reqs_rev:
-                req.wait()
 
         # Barrier per group guarantees identical NCCL comm seq ordering across all ranks
         torch.cuda.synchronize(device)
@@ -319,7 +396,7 @@ def warmup_complex_nccl_groups(
 
 
 class DeepEPWrapper:
-    """Unified wrapper over Real DeepEP V1 (`deep_ep.Buffer`) or `vcommPool` SymmEP fallback."""
+    """Unified wrapper over 1 Real DeepEP V1 Hybrid (`deep_ep.Buffer`) or optional `vcommPool` SymmEP fallback."""
 
     def __init__(
         self,
@@ -339,8 +416,9 @@ class DeepEPWrapper:
         self.rank = rank
         self.world_size = world_size
         self.num_nodes = num_nodes
-        self.nvl_mb = nvl_mb
-        self.rdma_mb = rdma_mb if num_nodes > 1 else 0
+        # Clamp <= 2040 MiB to respect DeepEP V1 Normal INT_MAX signed 32-bit byte-count limit
+        self.nvl_mb = min(int(nvl_mb), 2040)
+        self.rdma_mb = min(int(rdma_mb), 2040) if num_nodes > 1 else 0
 
         # Real DeepEP V1 MoE traffic parameters
         self.num_experts = max(64, world_size * 2)
@@ -353,7 +431,7 @@ class DeepEPWrapper:
         self.orig_nvl_va: int = 0
         self.orig_rdma_va: int = 0
 
-        # SymmEP fallback handles
+        # Optional SymmEP fallback handles
         self.pool_lib: Any = None
         self.ibv_lib: Any = None
         self.ibv_ctx: Any = None
@@ -371,7 +449,10 @@ class DeepEPWrapper:
                 use_real_deepep = True
             except Exception as exc:
                 if backend_req == "v1_hybrid":
-                    raise RuntimeError(f"Requested --deepep-backend v1_hybrid but `import deep_ep` failed: {exc}")
+                    raise RuntimeError(
+                        f"Requested --deepep-backend v1_hybrid (1 Real DeepEP V1 Hybrid Buffer) "
+                        f"but `import deep_ep` failed: {exc}"
+                    )
                 use_real_deepep = False
 
         if use_real_deepep:
@@ -406,7 +487,7 @@ class DeepEPWrapper:
             if num_rdma_bytes > 0:
                 self.orig_rdma_va = int(rt.get_local_buffer_tensor(torch.uint8, 0, True).data_ptr())
 
-        # Warmup real DeepEP dispatch + combine to materialize NVLink + NVSHMEM RDMA paths
+        # Warmup real DeepEP dispatch + combine to materialize NVLink IPC + NVSHMEM IBGDA RDMA paths
         ok = self.verify_traffic()
         assert ok, "Initial DeepEP V1 dispatch+combine warmup failed!"
 
@@ -465,16 +546,26 @@ class DeepEPWrapper:
                 raise RuntimeError(f"vcommPoolSuspend(symmep) failed rc={rc}")
         return (time.perf_counter() - t0) * 1e3
 
-    def resume(self) -> Tuple[float, bool, bool]:
+    def resume(self) -> Tuple[float, bool, bool, Dict[str, float]]:
         import torch
 
         t0 = time.perf_counter()
         va_ok = True
         rkey_ok = True
+        detail: Dict[str, float] = {
+            "local_resume_ms": 0.0,
+            "barrier1_ms": 0.0,
+            "peers_ms": 0.0,
+            "barrier2_ms": 0.0,
+        }
         if self.ep_buf is not None:
             res = self.ep_buf.vcomm_resume()
             va_ok = bool(res.get("va_invariant", True))
             rkey_ok = bool(res.get("rkey_invariant", True))
+            detail["local_resume_ms"] = float(res.get("local_resume_ms", res.get("local_resume_us", 0.0) / 1e3))
+            detail["barrier1_ms"] = float(res.get("barrier1_ms", 0.0))
+            detail["peers_ms"] = float(res.get("peers_ms", 0.0))
+            detail["barrier2_ms"] = float(res.get("barrier2_ms", 0.0))
             rt = getattr(self.ep_buf, "runtime", None)
             if rt is not None and hasattr(rt, "get_local_buffer_tensor"):
                 if self.orig_nvl_va:
@@ -491,7 +582,8 @@ class DeepEPWrapper:
                 raise RuntimeError(f"vcommPoolResume(symmep) failed rc={rc}")
             va_ok = int(self.ep_ptr.value) == self.orig_rdma_va
             rkey_ok = int(self.ep_mr.contents.pub.rkey) == self.init_rkey
-        return (time.perf_counter() - t0) * 1e3, va_ok, rkey_ok
+            detail["local_resume_ms"] = (time.perf_counter() - t0) * 1e3
+        return (time.perf_counter() - t0) * 1e3, va_ok, rkey_ok, detail
 
     def verify_traffic(self) -> bool:
         import torch
@@ -672,17 +764,27 @@ def capture_verification_graph(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="VComm Base->Fast 4-Opt Ablation Worker (Complex P2P + RDMA + DeepEP)")
-    ap.add_argument("--config", required=True, choices=list(ABLATION_MATRIX.keys()))
+    _ensure_per_node_hostname_env()
+
+    ap = argparse.ArgumentParser(
+        description="VComm 3-Group Ablation Worker: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4 (10 NCCL + 1 Real DeepEP V1 Hybrid)"
+    )
+    ap.add_argument("--config", required=True, choices=list(CONFIG_ALIASES.keys()))
     ap.add_argument("--iters", type=int, default=5, help="Total cycles (iter 0 = cold warmup, iters 1..N-1 = steady)")
-    ap.add_argument("--nvl-mb", type=int, default=512, help="DeepEP intra-node NVLink IPC buffer size (MB)")
-    ap.add_argument("--rdma-mb", type=int, default=1024, help="DeepEP cross-node RDMA symmetric heap size (MB)")
-    ap.add_argument("--deepep-backend", choices=["auto", "v1_hybrid", "symmep"], default="auto")
+    ap.add_argument("--nvl-mb", type=int, default=512, help="DeepEP V1 intra-node NVLink IPC buffer size (MB, <=2040)")
+    ap.add_argument("--rdma-mb", type=int, default=1024, help="DeepEP V1 cross-node RDMA symmetric heap size (MB, <=2040)")
+    ap.add_argument(
+        "--deepep-backend",
+        choices=["v1_hybrid", "auto", "symmep"],
+        default="v1_hybrid",
+        help="Default v1_hybrid enforces 1 real deep_ep.Buffer V1 Hybrid instance",
+    )
     ap.add_argument("--sleep-alloc-mb", type=int, default=256, help="Transient KV-like tensor alloc during sleep (MB)")
     ap.add_argument("--out-json", type=str, default="")
     args = ap.parse_args()
 
-    label, opt1, opt2, opt3, opt4 = ABLATION_MATRIX[args.config]
+    canon_cfg = CONFIG_ALIASES[args.config]
+    label, opt1, opt2, opt3, opt4, ep_final_bar = ABLATION_MATRIX[canon_cfg]
 
     # Enforce the exact Layer-2 env switches BEFORE initializing CUDA/NCCL/DeepEP!
     os.environ["VCOMM_ENABLE_OFFLOAD"] = "1"
@@ -691,7 +793,9 @@ def main() -> None:
     os.environ["VCOMM_POOL_OPT_SUPERSLAB"] = str(opt2)
     os.environ["VCOMM_POOL_OPT_UMBRELLA"] = str(opt3)
     os.environ["VCOMM_POOL_OPT_BATCH"] = str(opt4)
+    os.environ["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = str(ep_final_bar)
     os.environ.setdefault("VCOMM_POOL_STATEFUL_RESIDENT_MB", "0")
+    os.environ.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
 
     # Install DeepEP hook BEFORE importing deep_ep
     from vcomm.deepep_hook import enable_deepep_hook
@@ -713,6 +817,9 @@ def main() -> None:
     local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(torch.cuda.device_count())))
     num_nodes = max(1, world_size // max(1, local_world_size))
 
+    # Fail-fast check: multi-node NVSHMEM/DeepEP V1 requires distinct hostnames per node
+    _verify_unique_node_hostnames(rank, local_world_size, num_nodes)
+
     # Only global Rank 0 emits [VCOMM_RESUME_PROF] lines so both Zero-SSH and torchrun logs parse cleanly
     if rank != 0:
         os.environ["VCOMM_RESUME_PROF"] = "0"
@@ -722,7 +829,7 @@ def main() -> None:
     torch.cuda.synchronize(device)
     hbm_base = gpu_used_mb()
 
-    # 1. Create & warmup ONE complex 10-group 5D-Parallel + RL NCCL topology (P2P + RDMA + NVLS + Control)
+    # 1. Create & warmup ONE complex 10-group 5D-Parallel + RL NCCL topology (P2P + RDMA + Hybrid)
     nccl_groups = build_complex_mixed_setting_groups(rank, world_size, local_world_size, num_nodes)
     warmup_complex_nccl_groups(nccl_groups, rank, device)
 
@@ -732,7 +839,7 @@ def main() -> None:
     hbm_after_nccl = gpu_used_mb()
     nccl_hbm_mb = max(0.0, hbm_after_nccl - hbm_base)
 
-    # 2. Allocate & warmup Real DeepEP Hybrid Buffer (NVLink IPC + Cross-Node NVSHMEM IBGDA RDMA)
+    # 2. Allocate & warmup 1 Real DeepEP V1 Hybrid Buffer (NVLink IPC + Cross-Node NVSHMEM IBGDA RDMA)
     world_nccl_pg = nccl_groups[0].pg
     ep_wrap = DeepEPWrapper(
         backend_req=args.deepep_backend,
@@ -754,7 +861,6 @@ def main() -> None:
     active_hbm_mb = max(1.0, hbm_after_ep - hbm_base)
 
     # 3. Pre-capture verification CUDA Graph (Hybrid WORLD + Pure P2P TP + Pure RDMA PP + DeepEP VA)
-    # Keep graph_in / graph_out / graph_ep_bak alive across all replay iterations!
     cap_graph, graph_in, graph_out, graph_ep_bak, graph_expected = capture_verification_graph(
         nccl_groups, ep_wrap.get_graph_view_ptr(), device
     )
@@ -773,6 +879,10 @@ def main() -> None:
     nccl_res_list: List[float] = []
     ep_susp_list: List[float] = []
     ep_res_list: List[float] = []
+    ep_loc_list: List[float] = []
+    ep_b1_list: List[float] = []
+    ep_peers_list: List[float] = []
+    ep_b2_list: List[float] = []
     susp_list: List[float] = []
     res_list: List[float] = []
     tot_list: List[float] = []
@@ -791,11 +901,11 @@ def main() -> None:
         hyb_cnt = sum(1 for g in nccl_groups if g.role == "hybrid_rdma_p2p")
         grp_summary = ", ".join(f"{g.name}({len(g.ranks)}g:{g.role})" for g in nccl_groups)
         print(
-            f"\n=== [{args.config}] {label} | opts=({opt1},{opt2},{opt3},{opt4}) | "
+            f"\n=== [{canon_cfg}] {label} | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} | "
             f"{num_nodes}x{local_world_size}={world_size} GPUs ===\n"
             f"  Complex Topology ({len(nccl_groups)} NCCL groups: {p2p_cnt} P2P + {rdma_cnt} RDMA + {hyb_cnt} Hybrid, tracked={len(comm_handles)}):\n"
             f"    {grp_summary}\n"
-            f"  DeepEP Buffer    : {ep_wrap.backend} (NVL={args.nvl_mb} MB, RDMA={ep_wrap.rdma_mb} MB)\n"
+            f"  DeepEP Buffer    : 1x {ep_wrap.backend} (NVL={ep_wrap.nvl_mb} MB, RDMA={ep_wrap.rdma_mb} MB)\n"
             f"  Active Comm HBM  : {active_hbm_mb:.1f} MB/GPU (NCCL={nccl_hbm_mb:.1f} MB + DeepEP={deepep_hbm_mb:.1f} MB)",
             flush=True,
         )
@@ -836,7 +946,7 @@ def main() -> None:
         # --- RESUME (NCCL -> DeepEP) ---
         t_r0 = time.perf_counter()
         nccl_r_ms = resume_nccl(hook, comm_handles, opt4_batch=opt4)
-        ep_r_ms, va_ok, rkey_ok = ep_wrap.resume()
+        ep_r_ms, va_ok, rkey_ok, ep_det = ep_wrap.resume()
         torch.cuda.synchronize(device)
         dist.barrier()
         t_r1 = time.perf_counter()
@@ -862,7 +972,7 @@ def main() -> None:
             torch.cuda.synchronize(device)
             if abs(float(verify_buf[0].item()) - float(len(g.ranks))) > 1e-3:
                 nccl_ok = 0
-            if g.pattern in ("p2p_tp_a2a", "moe_alltoall_ar"):
+            if g.pattern in ("p2p_tp_a2a", "moe_alltoall_ar", "rdma_pp_a2a"):
                 gsz = len(g.ranks)
                 a_in = torch.full((gsz * 1024,), 2.0, dtype=torch.float32, device=device)
                 a_out = torch.zeros_like(a_in)
@@ -872,7 +982,7 @@ def main() -> None:
                     nccl_ok = 0
                 del a_in, a_out
 
-        # Post-resume verification 3: Live DeepEP dispatch + combine
+        # Post-resume verification 3: Live DeepEP V1 dispatch + combine
         if not ep_wrap.verify_traffic():
             deepep_ok = 0
 
@@ -881,6 +991,10 @@ def main() -> None:
             nccl_res_list.append(nccl_r_ms)
             ep_susp_list.append(ep_s_ms)
             ep_res_list.append(ep_r_ms)
+            ep_loc_list.append(ep_det["local_resume_ms"])
+            ep_b1_list.append(ep_det["barrier1_ms"])
+            ep_peers_list.append(ep_det["peers_ms"])
+            ep_b2_list.append(ep_det["barrier2_ms"])
             susp_list.append(total_s_ms)
             res_list.append(total_r_ms)
             tot_list.append(total_s_ms + total_r_ms)
@@ -889,7 +1003,9 @@ def main() -> None:
             tag = "COLD" if it == 0 else f"STEADY#{it}"
             print(
                 f"  [{tag:8s}] Susp={total_s_ms:8.2f} ms (NCCL {nccl_s_ms:7.2f} + EP {ep_s_ms:6.2f}) | "
-                f"Res={total_r_ms:8.2f} ms (NCCL {nccl_r_ms:7.2f} + EP {ep_r_ms:6.2f}) | "
+                f"Res={total_r_ms:8.2f} ms (NCCL {nccl_r_ms:7.2f} + EP {ep_r_ms:6.2f} "
+                f"[loc={ep_det['local_resume_ms']:.1f} b1={ep_det['barrier1_ms']:.1f} "
+                f"peers={ep_det['peers_ms']:.1f} b2={ep_det['barrier2_ms']:.1f}]) | "
                 f"Tot={total_s_ms + total_r_ms:8.2f} ms | "
                 f"HBM {hbm_pre:.0f}->{hbm_sleep:.0f} MB (-{max(0.0, hbm_pre - hbm_sleep):.0f} MB) | "
                 f"GraphErr={g_err:.1e}",
@@ -904,6 +1020,10 @@ def main() -> None:
     med_nccl_r = statistics.median(nccl_res_list)
     med_ep_s = statistics.median(ep_susp_list)
     med_ep_r = statistics.median(ep_res_list)
+    med_ep_loc = statistics.median(ep_loc_list)
+    med_ep_b1 = statistics.median(ep_b1_list)
+    med_ep_peers = statistics.median(ep_peers_list)
+    med_ep_b2 = statistics.median(ep_b2_list)
     med_s = statistics.median(susp_list)
     med_r = statistics.median(res_list)
     med_tot = statistics.median(tot_list)
@@ -914,10 +1034,11 @@ def main() -> None:
     status = "PASS" if all_ok else "FAIL"
 
     csv_row = (
-        f"{args.config},{label},{opt1},{opt2},{opt3},{opt4},"
-        f"{world_size},{num_nodes},{len(nccl_groups)},{ep_wrap.backend},{args.nvl_mb},{ep_wrap.rdma_mb},"
+        f"{canon_cfg},{label},{opt1},{opt2},{opt3},{opt4},"
+        f"{world_size},{num_nodes},{len(nccl_groups)},{ep_wrap.backend},{ep_wrap.nvl_mb},{ep_wrap.rdma_mb},"
         f"{active_hbm_mb:.1f},{nccl_hbm_mb:.1f},{deepep_hbm_mb:.1f},{reclaimed_mb:.1f},{reclaim_pct:.2f},{residual_mb:.1f},"
         f"{host_backup_kb:.1f},{med_nccl_s:.2f},{med_nccl_r:.2f},{med_ep_s:.2f},{med_ep_r:.2f},"
+        f"{med_ep_loc:.2f},{med_ep_b1:.2f},{med_ep_peers:.2f},{med_ep_b2:.2f},"
         f"{med_s:.2f},{med_r:.2f},{med_tot:.2f},{p99_tot:.2f},{eff_bw:.2f},"
         f"{graph_pass},{nccl_ok},{deepep_ok},{va_inv_ok},{rkey_inv_ok},{status}"
     )
@@ -926,12 +1047,13 @@ def main() -> None:
         print(f"CSV_ABL,{csv_row}", flush=True)
         if args.out_json:
             payload = {
-                "config": args.config,
+                "config": canon_cfg,
                 "label": label,
                 "opt1_compact": opt1,
                 "opt2_superslab": opt2,
                 "opt3_umbrella": opt3,
                 "opt4_batch": opt4,
+                "ep_final_barrier": ep_final_bar,
                 "opts": {"opt1": opt1, "opt2": opt2, "opt3": opt3, "opt4": opt4},
                 "world_size": world_size,
                 "num_nodes": num_nodes,
@@ -943,7 +1065,7 @@ def main() -> None:
                 ],
                 "tracked_comms": len(comm_handles),
                 "deepep_backend": ep_wrap.backend,
-                "nvl_mb": args.nvl_mb,
+                "nvl_mb": ep_wrap.nvl_mb,
                 "rdma_mb": ep_wrap.rdma_mb,
                 "active_hbm_mb": round(active_hbm_mb, 1),
                 "nccl_hbm_mb": round(nccl_hbm_mb, 1),
@@ -956,6 +1078,10 @@ def main() -> None:
                 "nccl_res_ms": round(med_nccl_r, 2),
                 "deepep_susp_ms": round(med_ep_s, 2),
                 "deepep_res_ms": round(med_ep_r, 2),
+                "ep_local_ms": round(med_ep_loc, 2),
+                "ep_barrier1_ms": round(med_ep_b1, 2),
+                "ep_peers_ms": round(med_ep_peers, 2),
+                "ep_barrier2_ms": round(med_ep_b2, 2),
                 "suspend_ms": round(med_s, 2),
                 "resume_ms": round(med_r, 2),
                 "total_ms": round(med_tot, 2),

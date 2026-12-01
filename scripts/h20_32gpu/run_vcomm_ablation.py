@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-Zero-SSH Multi-Node VComm Ablation Study Orchestrator (`vcomm-base` -> `vcomm-fast`).
+Zero-SSH Multi-Node VComm 3-Group Ablation Study Orchestrator (`VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4`).
 
-Runs ALL 5 progressive ablation configurations on ONE fixed mixed multi-buffer MoE RL setting
-containing intra-node NVLink P2P, cross-node GPUDirect RDMA, and DeepEP hybrid NVLink+RDMA buffers:
-  0. `vcomm-base` (0,0,0,0) : Layer-1 mechanism only (per-comm serial, ~100% HBM reclamation)
-  1. `vcomm-opt1` (1,0,0,0) : + Opt 1: Whole-Pool Packed STATEFUL Slab & P2P 4KB Header-Only Backup
-  2. `vcomm-opt2` (1,1,0,0) : + Opt 2: Contiguous VA SuperSlab VMM & IPC SuperSlab Coalescing
-  3. `vcomm-opt3` (1,1,1,0) : + Opt 3: Single Umbrella DMA-BUF MR & GPU/CPU Stream Overlap
-  4. `vcomm-fast` (1,1,1,1) : + Opt 4: Unified Multi-Pool Batch + WithWorld Barrier + Parallel UDS
+Runs ALL 3 progressive ablation configurations on ONE fixed complex multi-buffer MoE RL setting
+containing 10 orthogonal NCCL ProcessGroups (Pure NVLink P2P + Pure GPUDirect RDMA/PXN + Hybrid RDMA+P2P)
+plus 1 Real DeepEP V1 Hybrid Buffer (`deep_ep.Buffer`: NVLink CUDA IPC + NVSHMEM IBGDA RDMA):
+
+  1. `vcomm-base`   (0,0,0,0) : Pure Layer-1 offload mechanism (~100% HBM reclaim, serial per-comm, no Layer-2 opts)
+  2. `vcomm-opt123` (1,1,1,0) : + Opt 1+2+3 (Intra-Pool: Packed STATEFUL + 4KB P2P + SuperSlab VMM/IPC + Umbrella MR
+                                + GPU/CPU Stream Overlap + DeepEP Batched Access & Async rStream Overlap)
+  3. `vcomm-fast`   (1,1,1,1) : + Opt 1+2+3+4 (Cross-Pool: Unified Multi-Pool Batch + WithWorld Barrier + Fused
+                                AllGather + Parallel UDS + DeepEP Parallel Peer UDS & Skip Redundant Barrier #2)
 
 Outputs:
   - `${VCOMM_OUT_DIR}/results/vcomm_ablation_<N>n<G>g.csv` (and `vcomm_ablation.csv`)
-  - `${VCOMM_OUT_DIR}/results/vcomm_ablation_meta.json`
+  - `${VCOMM_OUT_DIR}/results/vcomm_ablation_<N>n<G>g_meta.json`
   - `${VCOMM_OUT_DIR}/logs/vcomm_ablation/<config>.log`
 
 Also supports `--summarize-json-dir <DIR>` so direct `torchrun` runs share the exact same
@@ -40,13 +42,23 @@ if str(SCRIPT_DIR) not in sys.path:
 from zero_ssh_coordinator import ClusterController, collect_node_hardware_profile
 
 
-ABLATION_ORDER: List[Tuple[str, str, int, int, int, int]] = [
-    ("vcomm-base", "vcomm-base (Mechanism Only)",         0, 0, 0, 0),
-    ("vcomm-opt1", "+Opt1 CtrlCompact & P2P Header-Only", 1, 0, 0, 0),
-    ("vcomm-opt2", "+Opt2 SuperSlab VMM & IPC Coalesce",  1, 1, 0, 0),
-    ("vcomm-opt3", "+Opt3 Umbrella DMA-BUF MR & Overlap", 1, 1, 1, 0),
-    ("vcomm-fast", "vcomm-fast (+Opt4 Batch & WorldBar)", 1, 1, 1, 1),
+# (config_id, label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
+ABLATION_ORDER: List[Tuple[str, str, int, int, int, int, int]] = [
+    ("vcomm-base",   "VComm-Base (Layer-1 Only)",       0, 0, 0, 0, 1),
+    ("vcomm-opt123", "+Opt1+2+3 (Intra-Pool Coalesce)", 1, 1, 1, 0, 1),
+    ("vcomm-fast",   "+Opt1+2+3+4 (VComm-Fast Batch)",  1, 1, 1, 1, 0),
 ]
+
+CONFIG_ALIASES: Dict[str, str] = {
+    "base": "vcomm-base",
+    "vcomm-base": "vcomm-base",
+    "opt123": "vcomm-opt123",
+    "vcomm-opt123": "vcomm-opt123",
+    "opt1234": "vcomm-fast",
+    "vcomm-opt1234": "vcomm-fast",
+    "fast": "vcomm-fast",
+    "vcomm-fast": "vcomm-fast",
+}
 
 PROF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([-+]?\d+(?:\.\d+)?)")
 
@@ -70,6 +82,24 @@ def _default_master_ip() -> str:
     except Exception:
         pass
     return "127.0.0.1"
+
+
+def _build_ld_preload(shim_so: str, hook_so: str, nccl_so: str) -> str:
+    """Keep any pre-existing system/RDMA shims BEFORE libvcomm_pg_hook.so (prevents RTLD_NEXT recursion),
+    followed by libvcomm_hostname_shim.so (unique container hostnames for NVSHMEM), then VComm hook + NCCL.
+    """
+    raw = os.environ.get("LD_PRELOAD", "")
+    sys_entries: List[str] = []
+    for tok in re.split(r"[:,\s]+", raw):
+        t = tok.strip()
+        if not t:
+            continue
+        if any(k in t for k in ("libvcomm", "libnccl", "libamem", "torch_memory_saver")):
+            continue
+        if t not in sys_entries:
+            sys_entries.append(t)
+    ordered = sys_entries + [shim_so, hook_so, nccl_so]
+    return ":".join(ordered)
 
 
 def parse_prof_lines(stderr_text: str) -> List[Dict[str, float]]:
@@ -125,7 +155,7 @@ def aggregate_prof_steady(
             agg["r4b_cnt"] += s.get("R4b_cnt", 0.0)
             agg["r5_ms"] += s.get("R5_ms", 0.0)
             agg["r_tot_prof_ms"] += s.get("R_TOT_ms", 0.0)
-            # `vcommPoolResumeBatch` stamps batch-total vmm/mr latency onto each pool; divide by nComms to avoid overcount
+            # `vcommPoolResumeBatch` stamps batch-total vmm/mr latency onto each pool; divide by nComms
             agg["pool_vmm_ms"] += s.get("pool_vmm_ms", 0.0) / nc
             agg["pool_mr_ms"] += s.get("pool_mr_ms", 0.0) / nc
             agg["superslabs"] += s.get("superslabs", 0.0)
@@ -146,6 +176,7 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
         "world_size", "num_nodes", "nccl_groups", "deepep_backend", "nvl_mb", "rdma_mb",
         "active_hbm_mb", "nccl_hbm_mb", "deepep_hbm_mb", "reclaimed_mb", "reclaim_pct", "residual_mb",
         "host_backup_kb", "nccl_susp_ms", "nccl_res_ms", "deepep_susp_ms", "deepep_res_ms",
+        "ep_local_ms", "ep_barrier1_ms", "ep_peers_ms", "ep_barrier2_ms",
         "suspend_ms", "resume_ms", "total_ms", "p99_total_ms", "eff_bw_gibs",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant", "status",
     ]
@@ -173,11 +204,20 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def ensure_pg_hook_synced(ctrl: ClusterController, node_list: List[int], repo_root: Path) -> None:
-    """Ensure `libvcomm_pool.so`, `libvcomm_pg_hook.so`, and scripts are up-to-date on all participating nodes."""
+def ensure_runtime_synced(ctrl: ClusterController, node_list: List[int], repo_root: Path) -> None:
+    """Ensure `libvcomm_hostname_shim.so`, `libvcomm_pool.so`, `libvcomm_pg_hook.so`, and scripts are synced on all nodes."""
     cmd = f"""
 set -euo pipefail
 cd "{repo_root}"
+mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm /opt/vcomm/benchmarks/h20_32gpu /opt/vcomm/scripts/h20_32gpu
+
+CC_BIN="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
+if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || \
+   [ scripts/h20_32gpu/vcomm_hostname_shim.c -nt /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
+  "${{CC_BIN}}" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so scripts/h20_32gpu/vcomm_hostname_shim.c -ldl
+  echo "[REBUILT] libvcomm_hostname_shim.so"
+fi
+
 if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   CUDA_HOME_CUR="${{CUDA_HOME:-/usr/local/cuda}}"
   if [ ! -d "${{CUDA_HOME_CUR}}/include" ]; then
@@ -190,7 +230,6 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
      [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
      ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
     make -C vcomm_pool build/libvcomm_pool.so CUDA_HOME="${{CUDA_HOME_CUR}}"
-    mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
     cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
     cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
     PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
@@ -202,8 +241,9 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ python/vcomm/csrc/vcomm_pg_hook.cpp -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
-    mkdir -p python/vcomm/lib /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
+     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks || \
+     ! strings /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q "VCOMM_POOL_OPT_UMBRELLA"; then
+    mkdir -p python/vcomm/lib
     g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
       python/vcomm/csrc/vcomm_pg_hook.cpp \
       -Ivcomm_pool/include -I/opt/vcomm/include -I"${{CUDA_HOME_CUR}}/include" \
@@ -215,14 +255,16 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     cp -f python/vcomm/lib/libvcomm_pg_hook.so /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
     echo "[REBUILT] libvcomm_pg_hook.so"
   fi
-  mkdir -p /opt/vcomm/python/vcomm /opt/vcomm/benchmarks/h20_32gpu /opt/vcomm/scripts/h20_32gpu
   cp -f python/vcomm/*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   cp -f benchmarks/h20_32gpu/eval_vcomm_ablation.py /opt/vcomm/benchmarks/h20_32gpu/ 2>/dev/null || true
   cp -f scripts/h20_32gpu/run_vcomm_ablation.* /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
 fi
 echo "[OK] VComm runtime synced"
 """
-    print(f"\n=== [Sync Check] Verifying libvcomm_pool.so, libvcomm_pg_hook.so & scripts on nodes {node_list} ===", flush=True)
+    print(
+        f"\n=== [Sync Check] Verifying hostname_shim, libvcomm_pool.so, libvcomm_pg_hook.so & scripts on nodes {node_list} ===",
+        flush=True,
+    )
     res = ctrl.run_single_per_node(
         node_list, ["bash", "-lc", cmd], cwd=str(repo_root), timeout_sec=300.0, label="sync_vcomm_ablation_runtime"
     )
@@ -240,12 +282,13 @@ def finalize_and_report(
     world_size: int,
     setting_meta: Dict[str, Any],
 ) -> None:
-    """Compute cumulative & step speedups, write CSV + JSON, and print the formatted ablation table."""
+    """Compute cumulative & step speedups, write CSV + JSON, and print the formatted 3-group ablation tables."""
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
 
     base_total: Optional[float] = None
     base_nccl: Optional[float] = None
+    base_ep: Optional[float] = None
     prev_total: Optional[float] = None
     prev_nccl: Optional[float] = None
     base_active_hbm: Optional[float] = None
@@ -255,16 +298,20 @@ def finalize_and_report(
         r = dict(rec)
         tot = float(r.get("total_ms", -1.0))
         nccl_tot = float(r.get("nccl_susp_ms", 0.0)) + float(r.get("nccl_res_ms", 0.0))
+        ep_tot = float(r.get("deepep_susp_ms", 0.0)) + float(r.get("deepep_res_ms", 0.0))
         r["nccl_total_ms"] = round(nccl_tot, 2) if tot > 0 else -1.0
+        r["deepep_total_ms"] = round(ep_tot, 2) if tot > 0 else -1.0
 
         if tot > 0 and base_total is None:
             base_total = tot
             base_nccl = nccl_tot
+            base_ep = ep_tot
             base_active_hbm = float(r.get("active_hbm_mb", 0.0))
 
         if tot > 0 and base_total:
             r["speedup_vs_base"] = round(base_total / tot, 2)
             r["nccl_speedup_vs_base"] = round(base_nccl / max(nccl_tot, 1e-6), 2) if base_nccl else 1.0
+            r["deepep_speedup_vs_base"] = round(base_ep / max(ep_tot, 1e-6), 2) if base_ep else 1.0
             r["step_speedup"] = round(prev_total / tot, 2) if prev_total else 1.0
             r["nccl_step_speedup"] = round(prev_nccl / max(nccl_tot, 1e-6), 2) if prev_nccl else 1.0
             r["active_hbm_saved_mb"] = round(max(0.0, (base_active_hbm or 0.0) - float(r.get("active_hbm_mb", 0.0))), 1)
@@ -273,6 +320,7 @@ def finalize_and_report(
         else:
             r["speedup_vs_base"] = 0.0
             r["nccl_speedup_vs_base"] = 0.0
+            r["deepep_speedup_vs_base"] = 0.0
             r["step_speedup"] = 0.0
             r["nccl_step_speedup"] = 0.0
             r["active_hbm_saved_mb"] = 0.0
@@ -280,6 +328,7 @@ def finalize_and_report(
         for pf in (
             "r1_ms", "r2_3_ms", "r4a_ms", "r4b_ms", "r4b_cnt",
             "r5_ms", "pool_vmm_ms", "pool_mr_ms", "superslabs", "leaf_mrs", "ipc_exp_chunks",
+            "ep_local_ms", "ep_barrier1_ms", "ep_peers_ms", "ep_barrier2_ms",
         ):
             r.setdefault(pf, "")
         enriched.append(r)
@@ -290,9 +339,10 @@ def finalize_and_report(
         "active_hbm_mb", "active_hbm_saved_mb", "nccl_hbm_mb", "deepep_hbm_mb",
         "reclaimed_mb", "reclaim_pct", "residual_mb", "host_backup_kb",
         "nccl_susp_ms", "nccl_res_ms", "nccl_total_ms",
-        "deepep_susp_ms", "deepep_res_ms",
+        "deepep_susp_ms", "deepep_res_ms", "deepep_total_ms",
+        "ep_local_ms", "ep_barrier1_ms", "ep_peers_ms", "ep_barrier2_ms",
         "suspend_ms", "resume_ms", "total_ms", "p99_total_ms", "eff_bw_gibs",
-        "speedup_vs_base", "step_speedup", "nccl_speedup_vs_base", "nccl_step_speedup",
+        "speedup_vs_base", "step_speedup", "nccl_speedup_vs_base", "nccl_step_speedup", "deepep_speedup_vs_base",
         "r1_ms", "r2_3_ms", "r4a_ms", "r4b_ms", "r4b_cnt", "r5_ms",
         "pool_vmm_ms", "pool_mr_ms", "superslabs", "leaf_mrs", "ipc_exp_chunks",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant", "status",
@@ -311,52 +361,70 @@ def finalize_and_report(
         json.dumps({"setting": setting_meta, "results": enriched}, indent=2), encoding="utf-8"
     )
 
-    print("\n" + "=" * 134)
     n_grps_disp = next((r.get("nccl_groups", 0) for r in enriched if r.get("nccl_groups", 0) > 0), 10)
+    print("\n" + "=" * 148)
     print(
-        f" [VCOMM ABLATION SUMMARY: vcomm-base -> vcomm-fast] "
-        f"{num_nodes} nodes x {world_size // max(num_nodes, 1)} GPUs = {world_size} GPUs | "
-        f"Complex Setting: {n_grps_disp} NCCL Groups (P2P + RDMA + Hybrid AlltoAll + NVLS) + DeepEP ({setting_meta.get('deepep_backend', 'auto')})"
+        f" [VCOMM 3-GROUP ABLATION SUMMARY: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4] "
+        f"{num_nodes} nodes x {world_size // max(num_nodes, 1)} GPUs = {world_size} GPUs\n"
+        f" Setting: {n_grps_disp} Orthogonal NCCL Groups (P2P + RDMA + Hybrid AlltoAll) + "
+        f"1x Real DeepEP V1 Hybrid ({setting_meta.get('deepep_backend', 'v1_hybrid')}, "
+        f"NVL={setting_meta.get('nvl_mb', 512)}MB, RDMA={setting_meta.get('rdma_mb', 1024)}MB)"
     )
-    print("=" * 134)
+    print("=" * 148)
     print(
-        f"{'Config':<11} | {'Opts':<7} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
+        f"{'Config':<13} | {'Opts':<7} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
         f"{'LeafMR':>6} | {'R4bCnt':>6} | {'Susp(ms)':>9} | {'Res(ms)':>9} | "
-        f"{'Total(ms)':>9} | {'vsBase':>7} | {'Step':>6} | {'NCCL(ms)':>9} | {'St':>4}"
+        f"{'Total(ms)':>9} | {'vsBase':>7} | {'Step':>6} | {'NCCL(ms)':>9} | {'EP(ms)':>8} | {'St':>4}"
     )
-    print("-" * 134)
+    print("-" * 148)
     for r in enriched:
         opts_s = f"{r['opt1_compact']},{r['opt2_superslab']},{r['opt3_umbrella']},{r['opt4_batch']}"
         recl_s = f"{r['reclaimed_mb']:.0f}/{r['reclaim_pct']:.1f}%" if r["total_ms"] > 0 else "ERR"
         lm_s = f"{int(round(r['leaf_mrs']))}" if r["leaf_mrs"] != "" else "-"
         r4_s = f"{int(round(r['r4b_cnt']))}" if r["r4b_cnt"] != "" else "-"
         print(
-            f"{r['config']:<11} | {opts_s:<7} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
+            f"{r['config']:<13} | {opts_s:<7} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
             f"{r['host_backup_kb']:>8.1f} | {lm_s:>6} | {r4_s:>6} | "
             f"{r['suspend_ms']:>9.2f} | {r['resume_ms']:>9.2f} | {r['total_ms']:>9.2f} | "
             f"{r['speedup_vs_base']:>6.2f}x | {r['step_speedup']:>5.2f}x | "
-            f"{r['nccl_total_ms']:>9.2f} | {r['status']:>4}"
+            f"{r['nccl_total_ms']:>9.2f} | {r['deepep_total_ms']:>8.2f} | {r['status']:>4}"
         )
-    print("=" * 134)
+    print("=" * 148)
+
+    def _fmt_f(v: Any) -> str:
+        return f"{float(v):8.2f}" if v != "" and v is not None else f"{'-':>8}"
+
+    print(
+        f"{'Config':<13} | {'NCCL_R1':>8} | {'NCCL_R23':>8} | {'NCCL_R4a':>8} | {'NCCL_R4b':>8} | "
+        f"{'NCCL_R5':>8} | {'EP_Loc':>8} | {'EP_Bar1':>8} | {'EP_Peers':>8} | {'EP_Bar2':>8}"
+    )
+    print("-" * 108)
+    for r in enriched:
+        print(
+            f"{r['config']:<13} | {_fmt_f(r['r1_ms'])} | {_fmt_f(r['r2_3_ms'])} | {_fmt_f(r['r4a_ms'])} | "
+            f"{_fmt_f(r['r4b_ms'])} | {_fmt_f(r['r5_ms'])} | {_fmt_f(r['ep_local_ms'])} | "
+            f"{_fmt_f(r['ep_barrier1_ms'])} | {_fmt_f(r['ep_peers_ms'])} | {_fmt_f(r['ep_barrier2_ms'])}"
+        )
+    print("=" * 108)
     print(f"Saved CSV  : {csv_specific}")
     print(f"Latest CSV : {csv_latest}")
     print(f"Saved JSON : {meta_path}\n", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Zero-SSH VComm Base->Fast 4-Opt Ablation Orchestrator")
+    ap = argparse.ArgumentParser(description="Zero-SSH VComm 3-Group Ablation Orchestrator (Base -> +Opt123 -> +Opt1234)")
     ap.add_argument("--master-ip", default=_default_master_ip())
     ap.add_argument("--ctrl-port", type=int, default=int(os.environ.get("MASTER_CTRL_PORT", "29600")))
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29640")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "2")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
-    ap.add_argument("--iters", type=int, default=int(os.environ.get("ITERS", "5")), help="Cycles for opt2=1 configs (1 cold + N-1 steady)")
-    ap.add_argument("--base-iters", type=int, default=int(os.environ.get("BASE_ITERS", "3")), help="Cycles for opt2=0 configs (1 cold + N-1 steady)")
+    ap.add_argument("--iters", type=int, default=int(os.environ.get("ITERS", "5")), help="Cycles for opt123/fast (1 cold + N-1 steady)")
+    ap.add_argument("--base-iters", type=int, default=int(os.environ.get("BASE_ITERS", "3")), help="Cycles for vcomm-base (1 cold + N-1 steady)")
     ap.add_argument("--nccl-channels", type=int, default=int(os.environ.get("NCCL_CHANNELS", "8")))
-    ap.add_argument("--nvls-enable", type=int, default=int(os.environ.get("NVLS_ENABLE", "1")), choices=[0, 1])
+    ap.add_argument("--nvls-enable", type=int, default=int(os.environ.get("NVLS_ENABLE", "0")), choices=[0, 1])
     ap.add_argument("--nvl-mb", type=int, default=int(os.environ.get("DEEPEP_NVL_MB", "512")))
     ap.add_argument("--rdma-mb", type=int, default=int(os.environ.get("DEEPEP_RDMA_MB", "1024")))
-    ap.add_argument("--deepep-backend", choices=["auto", "v1_hybrid", "symmep"], default=os.environ.get("DEEPEP_BACKEND", "auto"))
+    ap.add_argument("--deepep-backend", choices=["v1_hybrid", "auto", "symmep"], default=os.environ.get("DEEPEP_BACKEND", "v1_hybrid"))
     ap.add_argument("--configs", default=",".join(c[0] for c in ABLATION_ORDER), help="Comma-separated config subset")
     ap.add_argument("--timeout", type=float, default=1800.0, help="Per-config timeout in seconds")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
@@ -364,10 +432,10 @@ def main() -> None:
     args = ap.parse_args()
 
     out_root = Path(args.out_dir).resolve()
-    wanted = [x.strip() for x in args.configs.split(",") if x.strip()]
+    wanted = [CONFIG_ALIASES.get(x.strip(), x.strip()) for x in args.configs.split(",") if x.strip()]
     selected = [c for c in ABLATION_ORDER if c[0] in wanted]
     if not selected:
-        raise ValueError(f"No valid configs selected from {wanted}")
+        raise ValueError(f"No valid configs selected from {wanted}; valid={[c[0] for c in ABLATION_ORDER]}")
 
     # Mode B: Summarize JSON + stderr logs already produced by `--torchrun` mode
     if args.summarize_json_dir:
@@ -376,7 +444,7 @@ def main() -> None:
         ws_seen = args.num_nodes * args.gpus_per_node
         nn_seen = args.num_nodes
         backend_seen = args.deepep_backend
-        for cfg_id, _, _, opt2, _, opt4 in selected:
+        for cfg_id, _, _, opt2, _, opt4, _ in selected:
             jp = jdir / f"{cfg_id}.json"
             if not jp.is_file():
                 continue
@@ -399,8 +467,8 @@ def main() -> None:
             setting_meta={
                 "nccl_channels": args.nccl_channels,
                 "nvls_enable": args.nvls_enable,
-                "nvl_mb": args.nvl_mb,
-                "rdma_mb": args.rdma_mb,
+                "nvl_mb": min(args.nvl_mb, 2040),
+                "rdma_mb": min(args.rdma_mb, 2040),
                 "deepep_backend": backend_seen,
             },
         )
@@ -415,7 +483,7 @@ def main() -> None:
     world_size = args.num_nodes * args.gpus_per_node
 
     try:
-        ensure_pg_hook_synced(ctrl, node_list, REPO_ROOT)
+        ensure_runtime_synced(ctrl, node_list, REPO_ROOT)
 
         p0 = ctrl.profiles[0]
         sock_if = os.environ.get("NCCL_SOCKET_IFNAME", "").strip() or p0.get("socket_ifname", "bond1")
@@ -430,6 +498,7 @@ def main() -> None:
         if not nvshmem_hcas and active_nics:
             nvshmem_hcas = ",".join(f"{nic}:1" for nic in active_nics)
 
+        shim_so = "/opt/vcomm/lib/libvcomm_hostname_shim.so"
         hook_so = "/opt/vcomm/lib/libvcomm_pg_hook.so"
         nccl_so = "/opt/vcomm/lib/libnccl.so.2.32.7"
         cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
@@ -438,8 +507,12 @@ def main() -> None:
             "OMP_NUM_THREADS": "1",
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "AUTO_NODE_FABRIC": "1",
+            "EP_SUPPRESS_NCCL_CHECK": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "",
+            "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0",
             "LD_LIBRARY_PATH": f"/opt/vcomm/lib:{cuda_home}/lib64:{os.environ.get('LD_LIBRARY_PATH', '')}",
-            "LD_PRELOAD": f"{hook_so}:{nccl_so}",
+            "LD_PRELOAD": _build_ld_preload(shim_so, hook_so, nccl_so),
             "NCCL_CUMEM_ENABLE": "1",
             "NCCL_NET_GDR_LEVEL": "SYS",
             "NCCL_NET_PLUGIN": "none",
@@ -459,13 +532,15 @@ def main() -> None:
             "NVSHMEM_IB_GID_INDEX": str(gid_idx),
             "NVSHMEM_IB_ENABLE_IBGDA": "1",
             "NVSHMEM_IB_TRAFFIC_CLASS": os.environ.get("NVSHMEM_IB_TRAFFIC_CLASS", "160"),
-            "NVSHMEM_ENABLE_NIC_PE_MAPPING": "1",
+            "NVSHMEM_ENABLE_NIC_PE_MAPPING": os.environ.get("VCOMM_NVSHMEM_NIC_PE_MAPPING", "0"),
             "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME": sock_if,
             "VCOMM_AUTOLOAD": "1",
             "VCOMM_ENABLE_OFFLOAD": "1",
             "VCOMM_POOL_ENABLE_OFFLOAD": "1",
             "VCOMM_POOL_STATEFUL_RESIDENT_MB": "0",
             "VCOMM_RESUME_PROF": "1",
+            "VCOMM_UNIQUE_HOSTNAME": os.environ.get("VCOMM_UNIQUE_HOSTNAME", "1"),
+            "VCOMM_HOSTNAME_OVERRIDE": "",
         }
         if ib_hca:
             base_env["NCCL_IB_HCA"] = ib_hca
@@ -476,16 +551,22 @@ def main() -> None:
         log_dir = out_root / "logs" / "vcomm_ablation"
         log_dir.mkdir(parents=True, exist_ok=True)
         py_worker = str(REPO_ROOT / "benchmarks" / "h20_32gpu" / "eval_vcomm_ablation.py")
+        clean_sh = str(REPO_ROOT / "scripts" / "h20_32gpu" / "clean_gpu.sh")
 
         records: List[Dict[str, Any]] = []
         port = args.dist_port
         backend_seen = args.deepep_backend
 
-        for cfg_id, label, opt1, opt2, opt3, opt4 in selected:
+        for cfg_id, label, opt1, opt2, opt3, opt4, ep_final_bar in selected:
             ctrl.run_single_per_node(
                 node_list,
-                ["bash", "-lc", "rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true"],
-                label="clean_shm",
+                [
+                    "bash",
+                    "-lc",
+                    f"bash '{clean_sh}' --keep-worker >/dev/null 2>&1 || true; "
+                    f"rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true",
+                ],
+                label="clean_before_cfg",
             )
             port += 1
             n_it = args.base_iters if opt2 == 0 else args.iters
@@ -494,9 +575,10 @@ def main() -> None:
             env_cfg["VCOMM_POOL_OPT_SUPERSLAB"] = str(opt2)
             env_cfg["VCOMM_POOL_OPT_UMBRELLA"] = str(opt3)
             env_cfg["VCOMM_POOL_OPT_BATCH"] = str(opt4)
+            env_cfg["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = str(ep_final_bar)
 
             print(
-                f"\n>>> Running [{cfg_id}] ({label}) | opts=({opt1},{opt2},{opt3},{opt4}) | "
+                f"\n>>> Running [{cfg_id}] ({label}) | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} | "
                 f"{args.num_nodes}x{args.gpus_per_node}={world_size} GPUs | iters={n_it} ...",
                 flush=True,
             )
@@ -554,14 +636,16 @@ def main() -> None:
                     f"Reclaimed={parsed['reclaimed_mb']:.1f}MB ({parsed['reclaim_pct']:.2f}%) | "
                     f"HostKB={parsed['host_backup_kb']:.1f} | "
                     f"Susp={parsed['suspend_ms']:.2f}ms + Res={parsed['resume_ms']:.2f}ms = "
-                    f"Total={parsed['total_ms']:.2f}ms (NCCL={parsed['nccl_susp_ms'] + parsed['nccl_res_ms']:.2f}ms) | "
+                    f"Total={parsed['total_ms']:.2f}ms "
+                    f"(NCCL={parsed['nccl_susp_ms'] + parsed['nccl_res_ms']:.2f}ms, "
+                    f"EP={parsed['deepep_susp_ms'] + parsed['deepep_res_ms']:.2f}ms) | "
                     f"Status={parsed['status']}",
                     flush=True,
                 )
             else:
                 timed_out = any(r.get("timed_out") for r in res.values())
                 st_str = "TIMEOUT" if timed_out else "ERROR"
-                err_tail = (r0_err or r0_out)[-300:].replace("\n", " | ")
+                err_tail = (r0_err or r0_out)[-400:].replace("\n", " | ")
                 print(f"  [FAIL {cfg_id}] {st_str}: {err_tail}", flush=True)
                 records.append(
                     {
@@ -575,8 +659,8 @@ def main() -> None:
                         "num_nodes": args.num_nodes,
                         "nccl_groups": 0,
                         "deepep_backend": backend_seen,
-                        "nvl_mb": args.nvl_mb,
-                        "rdma_mb": args.rdma_mb,
+                        "nvl_mb": min(args.nvl_mb, 2040),
+                        "rdma_mb": min(args.rdma_mb, 2040),
                         "active_hbm_mb": -1.0,
                         "nccl_hbm_mb": -1.0,
                         "deepep_hbm_mb": -1.0,
@@ -588,6 +672,10 @@ def main() -> None:
                         "nccl_res_ms": -1.0,
                         "deepep_susp_ms": -1.0,
                         "deepep_res_ms": -1.0,
+                        "ep_local_ms": -1.0,
+                        "ep_barrier1_ms": -1.0,
+                        "ep_peers_ms": -1.0,
+                        "ep_barrier2_ms": -1.0,
                         "suspend_ms": -1.0,
                         "resume_ms": -1.0,
                         "total_ms": -1.0,
@@ -610,8 +698,8 @@ def main() -> None:
             setting_meta={
                 "nccl_channels": args.nccl_channels,
                 "nvls_enable": args.nvls_enable,
-                "nvl_mb": args.nvl_mb,
-                "rdma_mb": args.rdma_mb,
+                "nvl_mb": min(args.nvl_mb, 2040),
+                "rdma_mb": min(args.rdma_mb, 2040),
                 "deepep_backend": backend_seen,
             },
         )

@@ -603,10 +603,17 @@ static CUresult createGdrVmmHandle(int cudaDev, size_t bytes, CUmemGenericAlloca
   return cuMemCreate(outH, aligned, &prop, 0);
 }
 
+static inline bool vcommEnvOptEnabled(const char* name, bool defaultVal = true) {
+  const char* v = getenv(name);
+  if (!v || !*v) return defaultVal;
+  return atoi(v) != 0;
+}
+
 static void setLocalAndPeerAccess(CUdeviceptr va, size_t bytes, int ownerDev) {
   int nDevs = 1;
   if (cudaGetDeviceCount(&nDevs) != cudaSuccess || nDevs <= 0) nDevs = 1;
   if (nDevs > 64) nDevs = 64;
+  const bool batchAccess = vcommEnvOptEnabled("VCOMM_POOL_OPT_UMBRELLA", true);
   CUmemAccessDesc descs[64];
   size_t cnt = 0;
   for (int d = 0; d < nDevs; d++) {
@@ -616,10 +623,13 @@ static void setLocalAndPeerAccess(CUdeviceptr va, size_t bytes, int ownerDev) {
       descs[cnt].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
       descs[cnt].location.id = d;
       descs[cnt].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+      if (!batchAccess) {
+        (void)cuMemSetAccess(va, bytes, &descs[cnt], 1);
+      }
       cnt++;
     }
   }
-  if (cnt > 0) {
+  if (batchAccess && cnt > 0) {
     (void)cuMemSetAccess(va, bytes, descs, cnt);
   }
 }
@@ -2367,7 +2377,9 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
   cudaSetDevice(cudaDev);
   // Dedicated non-blocking stream: avoids implicit sync with PyTorch's default/weight-onload streams
   // and lets 4.8+ GiB GPU zeroing + header H2D restore overlap with CPU dmabuf MR + UMR rebind below.
-  cudaStream_t rStream = getEpAsyncStream(cudaDev);
+  // Gated by VCOMM_POOL_OPT_UMBRELLA (default=1) for faithful Layer-2 ablation.
+  const bool useAsyncOverlap = vcommEnvOptEnabled("VCOMM_POOL_OPT_UMBRELLA", true);
+  cudaStream_t rStream = useAsyncOverlap ? getEpAsyncStream(cudaDev) : nullptr;
   bool needStreamSync = false;
 
   uint64_t restored = 0;
@@ -2462,6 +2474,10 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
   }
 
   // 3. Re-pin dmabuf leaf MRs & UMR-rebind Indirect MKeys on CPU/NIC CONCURRENTLY with GPU rStream scrub!
+  // When async overlap is disabled (VCOMM_POOL_OPT_UMBRELLA=0), drain GPU scrub/H2D first.
+  if (!rStream) {
+    cudaDeviceSynchronize();
+  }
   for (EpNvshmemChunk* ch : resumedChunks) {
     if (vcommSymmMrResumeRange(reinterpret_cast<void*>(ch->va_base), ch->size) != VCOMM_SUCCESS) {
       return -7;
@@ -2470,8 +2486,6 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
 
   if (needStreamSync && rStream) {
     cudaStreamSynchronize(rStream);
-  } else if (!rStream) {
-    cudaDeviceSynchronize();
   }
   double dt = nowUs() - t0;
   bit->second.last_resume_us = dt;
@@ -2513,7 +2527,8 @@ int vcomm_deepep_resume_peers(int bufferId) {
       byPeerPid[todo[i].owner_pid].push_back(i);
     }
   }
-  if (byPeerPid.size() > 1) {
+  const bool parallelUds = vcommEnvOptEnabled("VCOMM_POOL_OPT_BATCH", true);
+  if (parallelUds && byPeerPid.size() > 1) {
     std::vector<std::pair<int, std::vector<size_t>>> groups(byPeerPid.begin(), byPeerPid.end());
     std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     size_t rot = (size_t)(myPid > 0 ? myPid : 0) % groups.size();

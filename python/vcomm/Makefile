@@ -20,11 +20,11 @@ all: $(LIBS)
 lib/libvcomm_pg_hook.so: csrc/vcomm_pg_hook.cpp
 	@mkdir -p lib
 	@if [ -f "$(VCOMM_POOL_DIR)/build/libvcomm_pool.so" ]; then cp -f "$(VCOMM_POOL_DIR)/build/libvcomm_pool.so" lib/libvcomm_pool.so; fi
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -Wl,-rpath,'$$ORIGIN' -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread -o $@
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_HOME)/lib64 -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread -o $@
 
 lib/libvcomm_symm_ep.so: csrc/vcomm_symm_ep_lib.cpp
 	@mkdir -p lib
-	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -lcuda -lcudart -libverbs -lmlx5 -lpthread -o $@
+	$(CXX) $(CXXFLAGS) $< $(INC_FLAGS) $(LIB_FLAGS) -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_HOME)/lib64 -lcuda -lcudart -libverbs -lmlx5 -lpthread -ldl -o $@
 
 clean:
 	rm -rf lib

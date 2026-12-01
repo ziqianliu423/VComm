@@ -235,14 +235,24 @@ class DeepEPWrapper:
         self.init_rkey: int = 0
 
         use_real_deepep = False
+        local_ws = max(1, world_size // max(1, num_nodes))
+        import torch as _t_chk
+        smem_optin = int(getattr(_t_chk.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0))
+        v1_topo_ok = smem_optin >= 196608 and ((num_nodes == 1) or (world_size > 8 and local_ws == 8 and world_size % 8 == 0))
         if backend_req in ("auto", "v1_hybrid"):
             try:
                 import deep_ep  # noqa: F401
 
-                use_real_deepep = True
+                if v1_topo_ok:
+                    use_real_deepep = True
+                elif backend_req == "v1_hybrid":
+                    raise RuntimeError(
+                        f"DeepEP V1 normal mode requires 1-node (<=8 GPUs) or multi-node N*8 GPUs (>=16 GPUs), "
+                        f"got {num_nodes}x{local_ws}={world_size}."
+                    )
             except Exception as exc:
                 if backend_req == "v1_hybrid":
-                    raise RuntimeError(f"Requested --deepep-backend v1_hybrid but `import deep_ep` failed: {exc}")
+                    raise RuntimeError(f"Requested --deepep-backend v1_hybrid but DeepEP init unavailable: {exc}")
                 use_real_deepep = False
 
         if use_real_deepep:
@@ -360,7 +370,7 @@ class DeepEPWrapper:
         base = torch.arange(self.num_tokens, device=self.device, dtype=torch.int64).unsqueeze(1)
         offsets = torch.arange(self.num_topk, device=self.device, dtype=torch.int64).unsqueeze(0)
         target_ranks = (base + offsets + self.rank) % self.world_size
-        local_e = (base // max(1, self.world_size)) % experts_per_rank
+        local_e = ((base // max(1, self.world_size)) + (offsets // max(1, self.world_size))) % experts_per_rank
         topk_idx = (target_ranks * experts_per_rank + local_e).to(self.topk_dtype).contiguous()
         topk_w = torch.full((self.num_tokens, self.num_topk), 1.0 / float(self.num_topk), dtype=torch.float32, device=self.device)
 
@@ -536,8 +546,9 @@ def main() -> None:
     import torch.distributed as dist
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    torch.cuda.set_device(local_rank)
-    device = torch.device(f"cuda:{local_rank}")
+    phys_dev = local_rank % max(1, torch.cuda.device_count())
+    torch.cuda.set_device(phys_dev)
+    device = torch.device(f"cuda:{phys_dev}")
 
     # Pure CPU Gloo default group so cluster barriers never touch suspended NCCL communicators
     dist.init_process_group(backend="gloo", timeout=timedelta(minutes=30))
@@ -573,7 +584,7 @@ def main() -> None:
         rank=rank,
         world_size=world_size,
         num_nodes=num_nodes,
-        local_rank=local_rank,
+        local_rank=phys_dev,
         nvl_mb=args.nvl_mb,
         rdma_mb=args.rdma_mb,
         device=device,
@@ -587,12 +598,14 @@ def main() -> None:
     active_hbm_mb = max(1.0, hbm_after_ep - hbm_base)
 
     # 3. Pre-capture verification CUDA Graph (RDMA WORLD + P2P TP + DeepEP buffer VA)
-    cap_graph, _, graph_out, graph_expected = capture_verification_graph(
+    # Keep graph_inp alive so `_` in later loops does not release the static CUDA Graph input tensor!
+    cap_graph, graph_inp, graph_out, graph_expected = capture_verification_graph(
         nccl_groups, ep_wrap.get_graph_view_ptr(), device
     )
+    assert graph_inp is not None
     verify_buf = torch.ones((4096,), dtype=torch.float32, device=device)
 
-    hook = VCommProcessGroupHook(device_id=local_rank)
+    hook = VCommProcessGroupHook(device_id=phys_dev)
     tracked_comms = hook.list_comms()
     comm_handles = [c.handle for c in tracked_comms]
     if not comm_handles:
@@ -820,7 +833,18 @@ def main() -> None:
         sys.stderr.flush()
         os._exit(0 if all_ok else 1)
 
+    # Release captured CUDA Graph BEFORE destroying NCCL communicators & EP pools:
+    # NCCL 2.27+ ncclCommDestroy blocks on comm->usingCudaGraph until cudaGraphExecDestroy runs!
+    cap_graph.reset()
+    del cap_graph, graph_inp, graph_out
+    import gc
+    gc.collect()
+    torch.cuda.synchronize(device)
+    dist.barrier()
+
     ep_wrap.destroy()
+    for _, pg, _ in reversed(nccl_groups):
+        dist.destroy_process_group(pg)
     dist.destroy_process_group()
     if not all_ok:
         sys.exit(1)

@@ -625,6 +625,16 @@ def main() -> None:
                 "NVSHMEM_IB_ENABLE_IBGDA",
                 "NVSHMEM_IB_GID_INDEX",
                 "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME",
+                "CUDA_HOME",
+                "VCOMM_HOME",
+                "VCOMM_LIB_DIR",
+                "EP_NCCL_ROOT_DIR",
+                "EP_SUPPRESS_NCCL_CHECK",
+                "NVCC_PREPEND_FLAGS",
+                "PATH",
+                "LD_LIBRARY_PATH",
+                "SLIME_ENABLE_EXPANDABLE_SEGMENTS",
+                "PYTORCH_CUDA_ALLOC_CONF",
             )
             if k in os.environ
         },

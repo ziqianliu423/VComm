@@ -111,52 +111,69 @@ class VCommStableMrC(ctypes.Structure):
 
 
 def load_vcomm_pool_lib() -> ctypes.CDLL:
+    nccl_dir = os.environ.get("VCOMM_NCCL_DIR", "")
+    vcomm_lib_dir = os.environ.get("VCOMM_LIB_DIR", "")
+    vcomm_home = os.environ.get("VCOMM_HOME", "")
+    lib = None
     for cand in (
         os.environ.get("VCOMM_POOL_LIB", ""),
+        os.path.join(vcomm_lib_dir, "libvcomm_pool.so") if vcomm_lib_dir else "",
+        os.path.join(vcomm_home, "lib", "libvcomm_pool.so") if vcomm_home else "",
+        os.path.join(nccl_dir, "libvcomm_pool.so") if nccl_dir else "",
         "/opt/vcomm/lib/libvcomm_pool.so",
         str(REPO_ROOT / "vcomm_pool" / "build" / "libvcomm_pool.so"),
+        "/tmp/vcomm_runtime/lib/libvcomm_pool.so",
+        "/tmp/vcomm_build/nccl_lib/libvcomm_pool.so",
+        "/tmp/vcomm_build/pool_lib/libvcomm_pool.so",
     ):
         if cand and os.path.isfile(cand):
             lib = ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
-            lib.vcommPoolDefaultConfig.argtypes = [ctypes.POINTER(VCommPoolConfigC), ctypes.c_int]
-            lib.vcommPoolCreate.argtypes = [ctypes.POINTER(VCommPoolConfigC), ctypes.POINTER(ctypes.c_void_p)]
-            lib.vcommPoolCreate.restype = ctypes.c_int
-            lib.vcommPoolDestroy.argtypes = [ctypes.c_void_p]
-            lib.vcommPoolDestroy.restype = ctypes.c_int
-            lib.vcommPoolConfigureNicPd.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-            lib.vcommPoolConfigureNicPd.restype = ctypes.c_int
-            lib.vcommPoolAlloc.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_uint32,
-                ctypes.POINTER(ctypes.c_void_p),
-                ctypes.POINTER(ctypes.c_size_t),
-                ctypes.POINTER(ctypes.c_uint64),
-            ]
-            lib.vcommPoolAlloc.restype = ctypes.c_int
-            lib.vcommPoolRegMr.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.POINTER(ctypes.POINTER(VCommStableMrC)),
-            ]
-            lib.vcommPoolRegMr.restype = ctypes.c_int
-            lib.vcommPoolDeregMr.argtypes = [ctypes.POINTER(VCommStableMrC)]
-            lib.vcommPoolDeregMr.restype = ctypes.c_int
-            lib.vcommPoolSuspend.argtypes = [ctypes.c_void_p]
-            lib.vcommPoolSuspend.restype = ctypes.c_int
-            lib.vcommPoolResume.argtypes = [ctypes.c_void_p]
-            lib.vcommPoolResume.restype = ctypes.c_int
-            lib.vcommPoolSuspendBatch.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
-            lib.vcommPoolSuspendBatch.restype = ctypes.c_int
-            lib.vcommPoolResumeBatch.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
-            lib.vcommPoolResumeBatch.restype = ctypes.c_int
-            lib.vcommPoolGetStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(VCommPoolStatsC)]
-            lib.vcommPoolGetStats.restype = ctypes.c_int
-            return lib
+            break
+    if lib is None:
+        try:
+            lib = ctypes.CDLL("libvcomm_pool.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            lib = None
+    if lib is not None:
+        lib.vcommPoolDefaultConfig.argtypes = [ctypes.POINTER(VCommPoolConfigC), ctypes.c_int]
+        lib.vcommPoolCreate.argtypes = [ctypes.POINTER(VCommPoolConfigC), ctypes.POINTER(ctypes.c_void_p)]
+        lib.vcommPoolCreate.restype = ctypes.c_int
+        lib.vcommPoolDestroy.argtypes = [ctypes.c_void_p]
+        lib.vcommPoolDestroy.restype = ctypes.c_int
+        lib.vcommPoolConfigureNicPd.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.vcommPoolConfigureNicPd.restype = ctypes.c_int
+        lib.vcommPoolAlloc.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.vcommPoolAlloc.restype = ctypes.c_int
+        lib.vcommPoolRegMr.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.POINTER(VCommStableMrC)),
+        ]
+        lib.vcommPoolRegMr.restype = ctypes.c_int
+        lib.vcommPoolDeregMr.argtypes = [ctypes.POINTER(VCommStableMrC)]
+        lib.vcommPoolDeregMr.restype = ctypes.c_int
+        lib.vcommPoolSuspend.argtypes = [ctypes.c_void_p]
+        lib.vcommPoolSuspend.restype = ctypes.c_int
+        lib.vcommPoolResume.argtypes = [ctypes.c_void_p]
+        lib.vcommPoolResume.restype = ctypes.c_int
+        lib.vcommPoolSuspendBatch.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        lib.vcommPoolSuspendBatch.restype = ctypes.c_int
+        lib.vcommPoolResumeBatch.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+        lib.vcommPoolResumeBatch.restype = ctypes.c_int
+        lib.vcommPoolGetStats.argtypes = [ctypes.c_void_p, ctypes.POINTER(VCommPoolStatsC)]
+        lib.vcommPoolGetStats.restype = ctypes.c_int
+        return lib
     raise FileNotFoundError("Could not locate libvcomm_pool.so")
 
 
@@ -177,7 +194,12 @@ def open_local_mlx5_pd() -> Tuple[ctypes.CDLL, ctypes.c_void_p, ctypes.c_void_p]
     dev_list = ibv.ibv_get_device_list(ctypes.byref(num))
     if not dev_list or num.value == 0:
         raise RuntimeError("No InfiniBand/RoCE RDMA devices found")
-    preferred = os.environ.get("VCOMM_CLOSEST_NIC", "").encode()
+    pref_str = os.environ.get("VCOMM_CLOSEST_NIC", "").strip()
+    if not pref_str:
+        hca_env = os.environ.get("NCCL_IB_HCA", "").strip()
+        if hca_env and not hca_env.startswith("^"):
+            pref_str = hca_env.lstrip("=").split(",")[0].split(":")[0].strip()
+    preferred = pref_str.encode()
     chosen = None
     for i in range(num.value):
         nm = ibv.ibv_get_device_name(dev_list[i])

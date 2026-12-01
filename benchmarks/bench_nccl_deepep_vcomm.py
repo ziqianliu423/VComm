@@ -183,6 +183,7 @@ def bench_deepep(
     world_size: int,
     rank: int,
     topk_dtype: Any,
+    is_elastic: bool = False,
 ) -> List[Dict[str, Any]]:
     import torch
     import torch.distributed as dist
@@ -197,21 +198,27 @@ def bench_deepep(
         base = torch.arange(num_tokens, device=device, dtype=torch.int64).unsqueeze(1)
         offsets = torch.arange(num_topk, device=device, dtype=torch.int64).unsqueeze(0)
         target_ranks = (base + offsets + rank) % world_size
-        local_e = (base // max(1, world_size)) % experts_per_rank
+        local_e = ((base // max(1, world_size)) + (offsets // max(1, world_size))) % experts_per_rank
         topk_idx = (target_ranks * experts_per_rank + local_e).to(topk_dtype).contiguous()
         topk_w = torch.full((num_tokens, num_topk), 1.0 / float(num_topk), dtype=torch.float32, device=device)
 
-        n_rank, n_rdma, n_exp, in_rank, _ = ep_buf.get_dispatch_layout(topk_idx, num_experts)
-        recv_x, recv_idx, recv_w, _, handle, _ = ep_buf.dispatch(
-            x,
-            topk_idx=topk_idx,
-            topk_weights=topk_w,
-            num_tokens_per_rank=n_rank,
-            num_tokens_per_rdma_rank=n_rdma,
-            is_token_in_rank=in_rank,
-            num_tokens_per_expert=n_exp,
-        )
-        comb_x, _, _ = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
+        if is_elastic:
+            recv_x, recv_idx, recv_w, handle, _ = ep_buf.dispatch(
+                x, topk_idx=topk_idx, topk_weights=topk_w, num_experts=num_experts, num_sms=16
+            )
+            comb_x, _, _ = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w, num_sms=16)
+        else:
+            n_rank, n_rdma, n_exp, in_rank, _ = ep_buf.get_dispatch_layout(topk_idx, num_experts)
+            recv_x, recv_idx, recv_w, _, handle, _ = ep_buf.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_w,
+                num_tokens_per_rank=n_rank,
+                num_tokens_per_rdma_rank=n_rdma,
+                is_token_in_rank=in_rank,
+                num_tokens_per_expert=n_exp,
+            )
+            comb_x, _, _ = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
         torch.cuda.synchronize(device)
         assert torch.isfinite(comb_x).all(), f"DeepEP combine produced non-finite values for tokens={num_tokens}"
 
@@ -220,8 +227,14 @@ def bench_deepep(
 
         # Warmup data-plane dispatch & combine
         for _ in range(eff_warmup):
-            rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
-            _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
+            if is_elastic:
+                rx, _, _, _, _ = ep_buf.dispatch(
+                    x, topk_idx=None, topk_weights=None, handle=handle, num_sms=16, do_cpu_sync=False
+                )
+                _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w, num_sms=16)
+            else:
+                rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
+                _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
         torch.cuda.synchronize(device)
 
         disp_trials: List[float] = []
@@ -241,7 +254,12 @@ def bench_deepep(
                 ev_d1 = torch.cuda.Event(enable_timing=True)
                 ev_d0.record()
                 for _ in range(eff_iters):
-                    last_rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
+                    if is_elastic:
+                        last_rx, _, _, _, _ = ep_buf.dispatch(
+                            x, topk_idx=None, topk_weights=None, handle=handle, num_sms=16, do_cpu_sync=False
+                        )
+                    else:
+                        last_rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
                 ev_d1.record()
                 torch.cuda.synchronize(device)
                 d_local_ms = float(ev_d0.elapsed_time(ev_d1)) / float(eff_iters)
@@ -254,7 +272,10 @@ def bench_deepep(
                 ev_c1 = torch.cuda.Event(enable_timing=True)
                 ev_c0.record()
                 for _ in range(eff_iters):
-                    _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w)
+                    if is_elastic:
+                        _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w, num_sms=16)
+                    else:
+                        _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w)
                 ev_c1.record()
                 torch.cuda.synchronize(device)
                 c_local_ms = float(ev_c0.elapsed_time(ev_c1)) / float(eff_iters)
@@ -513,7 +534,8 @@ def main() -> None:
     import torch
     import torch.distributed as dist
 
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    raw_local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    local_rank = raw_local_rank % max(1, torch.cuda.device_count())
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
 
@@ -551,10 +573,11 @@ def main() -> None:
     if rank == 0:
         print(f"[{args.mode.upper()}] Stage 1/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
-    # 2. Steady-state DeepEP V1 (auto NVLink for 1-node, Hybrid NVLink+RDMA for 2+ nodes)
+    # 2. Steady-state DeepEP (auto V1 NVLink for 1-node, V1 Hybrid for N*8 GPUs, V2 Elastic for <8 GPUs/node multi-node)
     ep_buf = None
     ep_res: List[Dict[str, Any]] = []
     deepep_mode = "skipped"
+    is_elastic = False
     num_experts = max(args.experts, world_size * 2)
     if num_experts % world_size != 0:
         num_experts = ((num_experts + world_size - 1) // world_size) * world_size
@@ -566,26 +589,61 @@ def main() -> None:
         topk_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
         align_b = 2 * 1024 * 1024
         num_nvl_bytes = ((args.nvl_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
-        if num_nodes > 1:
-            num_rdma_bytes = ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
-            deepep_mode = "v1_hybrid_nvl_rdma"
-        else:
-            num_rdma_bytes = 0
-            deepep_mode = "v1_nvl"
+        smem_optin = int(getattr(torch.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0))
+        v1_ok = smem_optin >= 196608 and (
+            num_nodes == 1 or (world_size > 8 and local_world_size == 8 and world_size % 8 == 0)
+        )
 
-        t_s = _stage(
-            f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={args.nvl_mb}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
-            timeout_s=90,
-        )
-        ep_buf = deep_ep.Buffer(
-            dist.group.WORLD,
-            num_nvl_bytes=num_nvl_bytes,
-            num_rdma_bytes=num_rdma_bytes,
-            low_latency_mode=False,
-            explicitly_destroy=True,
-        )
+        if not v1_ok and hasattr(deep_ep, "ElasticBuffer"):
+            is_elastic = True
+            deepep_mode = "v2_elastic_rdma"
+            max_tok = max(ep_tokens)
+            hint_b = deep_ep.ElasticBuffer.get_buffer_size_hint(
+                dist.group.WORLD,
+                num_max_tokens_per_rank=max_tok,
+                hidden=args.hidden,
+                num_topk=args.topk,
+                allow_hybrid_mode=True,
+            )
+            sym_bytes = max(
+                ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b,
+                ((hint_b + align_b - 1) // align_b) * align_b,
+            )
+            t_s = _stage(
+                f"Stage 2/5: DeepEP V2 ElasticBuffer init (mode={deepep_mode}, sym={sym_bytes // (1024 * 1024)}MB) ...",
+                timeout_s=90,
+            )
+            ep_buf = deep_ep.ElasticBuffer(
+                dist.group.WORLD,
+                num_bytes=sym_bytes,
+                num_max_tokens_per_rank=max_tok,
+                hidden=args.hidden,
+                num_topk=args.topk,
+                deterministic=True,
+                allow_hybrid_mode=True,
+                explicitly_destroy=True,
+            )
+        else:
+            if num_nodes > 1:
+                num_rdma_bytes = ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
+                deepep_mode = "v1_hybrid_nvl_rdma"
+            else:
+                num_rdma_bytes = 0
+                deepep_mode = "v1_nvl"
+
+            t_s = _stage(
+                f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={args.nvl_mb}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
+                timeout_s=90,
+            )
+            ep_buf = deep_ep.Buffer(
+                dist.group.WORLD,
+                num_nvl_bytes=num_nvl_bytes,
+                num_rdma_bytes=num_rdma_bytes,
+                low_latency_mode=False,
+                explicitly_destroy=True,
+            )
         if args.mode == "vcomm":
-            assert hasattr(ep_buf, "_vcomm_adapter"), "VComm mode expected hooked deep_ep.Buffer!"
+            assert hasattr(ep_buf, "_vcomm_adapter"), "VComm mode expected hooked DeepEP buffer!"
             if rank == 0:
                 print(
                     f"[{args.mode.upper()}] Stage 2/5 done ({time.perf_counter() - t_s:.2f}s) | "
@@ -599,7 +657,7 @@ def main() -> None:
             if rank == 0:
                 print(f"[{args.mode.upper()}] Stage 2/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
 
-        t_s = _stage("Stage 3/5: DeepEP V1 Dispatch+Combine steady-state ...")
+        t_s = _stage(f"Stage 3/5: DeepEP ({deepep_mode}) Dispatch+Combine steady-state ...")
         ep_res = bench_deepep(
             ep_buf,
             ep_tokens,
@@ -614,6 +672,7 @@ def main() -> None:
             world_size,
             rank,
             topk_dtype,
+            is_elastic=is_elastic,
         )
         if rank == 0:
             print(f"[{args.mode.upper()}] Stage 3/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
@@ -670,7 +729,7 @@ def main() -> None:
         if rank == 0:
             print(f"[{args.mode.upper()}] Stage 5a/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
         if ep_buf is not None:
-            t_s = _stage("Stage 5b/5: Post-Resume DeepEP V1 Dispatch+Combine ...")
+            t_s = _stage(f"Stage 5b/5: Post-Resume DeepEP ({deepep_mode}) Dispatch+Combine ...")
             ep_post_res = bench_deepep(
                 ep_buf,
                 ep_tokens,
@@ -685,6 +744,7 @@ def main() -> None:
                 world_size,
                 rank,
                 topk_dtype,
+                is_elastic=is_elastic,
             )
             if rank == 0:
                 print(f"[{args.mode.upper()}] Stage 5b/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
@@ -722,7 +782,7 @@ def main() -> None:
 
     # Avoid NVSHMEM IBGDA destructor hang on multi-node DeepEP teardown, while ensuring
     # all ranks finish GPU barrier and worker ranks exit before rank 0 closes TCPStore.
-    if ep_buf is not None and num_nodes > 1 and os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") != "1":
+    if ep_buf is not None and not is_elastic and num_nodes > 1 and os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") != "1":
         try:
             store = getattr(dist.distributed_c10d, "_get_default_store", lambda: None)()
             if store is not None and world_size > 1:

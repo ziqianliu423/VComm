@@ -18,12 +18,13 @@
 set -euo pipefail
 
 WITH_BASELINES=0
-WITH_SLIME=0
+WITH_SLIME=1
 NODE_TAG=""
 for arg in "$@"; do
   case "${arg}" in
     --with-baselines) WITH_BASELINES=1 ;;
     --with-slime)     WITH_SLIME=1 ;;
+    --no-slime)       WITH_SLIME=0 ;;
     --node-rank=*)    NODE_TAG="${arg#*=}" ;;
   esac
 done
@@ -32,8 +33,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 
-echo "=== [1/6] Configuring Tencent Mirrors & Checking Build Dependencies ==="
-git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
+USE_TX_MIRROR=0
+if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
+  USE_TX_MIRROR=1
+fi
+
+echo "=== [1/6] Checking Mirrors & Build Dependencies (TencentMirror=${USE_TX_MIRROR}) ==="
+if [ "${USE_TX_MIRROR}" = "1" ]; then
+  git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
+fi
 mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
 NEED_PKGS=()
@@ -48,12 +56,14 @@ if [ ! -f /usr/include/infiniband/mlx5dv.h ] || [ ! -f /usr/include/infiniband/v
 fi
 
 if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
-  echo "  Installing missing system packages via Tencent Ubuntu mirror: ${NEED_PKGS[*]} ..."
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
-    if [ -f "$f" ]; then
-      sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
-    fi
-  done
+  echo "  Installing missing system packages: ${NEED_PKGS[*]} ..."
+  if [ "${USE_TX_MIRROR}" = "1" ]; then
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+      if [ -f "$f" ]; then
+        sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
+      fi
+    done
+  fi
   export DEBIAN_FRONTEND=noninteractive
   apt-get update && apt-get install -y --no-install-recommends "${NEED_PKGS[@]}" && rm -rf /var/lib/apt/lists/*
 fi
@@ -119,7 +129,10 @@ if ! ip link show bond1 >/dev/null 2>&1; then
   SOCK_IF="$(ip -4 -o addr show | awk -v ip="${MY_IP}" '$4 ~ ip {print $2; exit}')"
 fi
 
-# Auto-detect bonded RoCEv2 data-plane HCAs (exclude mlx5_bond_0 management bond & non-IPv4 SR-IOV slaves)
+# Auto-detect InfiniBand NDR/HDR vs RoCEv2 data-plane HCAs & GID index
+DET_IB_GID="3"
+ACTIVE_HCAS=""
+NVSHMEM_HCAS=""
 BOND_HCAS="$(for d in /sys/class/infiniband/mlx5_bond_*; do
   [ -d "$d" ] || continue
   b="$(basename "$d")"
@@ -128,7 +141,39 @@ BOND_HCAS="$(for d in /sys/class/infiniband/mlx5_bond_*; do
     echo "$b"
   fi
 done | sort -V | paste -sd, -)"
-IB_HCA_SPEC="${BOND_HCAS:+=}${BOND_HCAS}"
+
+if [ -n "${BOND_HCAS}" ]; then
+  ACTIVE_HCAS="${BOND_HCAS}"
+  DET_IB_GID="3"
+else
+  IB_PORTS="$(for d in /sys/class/infiniband/*; do
+    [ -d "$d/ports/1" ] || continue
+    grep -q "ACTIVE" "$d/ports/1/state" 2>/dev/null || continue
+    if grep -qi "InfiniBand" "$d/ports/1/link_layer" 2>/dev/null; then
+      basename "$d"
+    fi
+  done | sort -V | paste -sd, -)"
+  if [ -n "${IB_PORTS}" ]; then
+    ACTIVE_HCAS="${IB_PORTS}"
+    DET_IB_GID="0"
+  else
+    ROCE_PORTS="$(for d in /sys/class/infiniband/*; do
+      [ -d "$d/ports/1" ] || continue
+      b="$(basename "$d")"
+      [ "$b" = "mlx5_bond_0" ] && continue
+      grep -q "ACTIVE" "$d/ports/1/state" 2>/dev/null || continue
+      if grep -q '^0000:0000:0000:0000:0000:ffff:' "$d/ports/1/gids/"* 2>/dev/null; then
+        echo "$b"
+      fi
+    done | sort -V | paste -sd, -)"
+    ACTIVE_HCAS="${ROCE_PORTS}"
+    DET_IB_GID="3"
+  fi
+fi
+IB_HCA_SPEC="${ACTIVE_HCAS:+=}${ACTIVE_HCAS}"
+if [ -n "${ACTIVE_HCAS}" ]; then
+  NVSHMEM_HCAS="$(echo "${ACTIVE_HCAS}" | tr ',' '\n' | awk '{printf "%s%s:1", (NR>1?",":""), $1}')"
+fi
 
 cat > /etc/profile.d/vcomm.sh <<EOF
 export CUDA_HOME=${CUDA_HOME}
@@ -147,15 +192,24 @@ export VCOMM_POOL_OPT_SUPERSLAB=1
 export VCOMM_POOL_OPT_UMBRELLA=1
 export VCOMM_POOL_OPT_BATCH=1
 export SLIME_DESTROY_WORLD_PROCESS_GROUP=0
+export SLIME_ENABLE_EXPANDABLE_SEGMENTS=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export EP_NCCL_ROOT_DIR=/opt/vcomm
+export EP_SUPPRESS_NCCL_CHECK=1
 export NCCL_CUMEM_ENABLE=1
 export NCCL_NET_GDR_LEVEL=SYS
 export NCCL_NET_PLUGIN=none
 export NCCL_MNNVL_ENABLE=0
 export NCCL_SOCKET_IFNAME=${SOCK_IF}
 export GLOO_SOCKET_IFNAME=${SOCK_IF}
-export NCCL_IB_GID_INDEX=3
+export NCCL_IB_GID_INDEX=${DET_IB_GID}
 export NCCL_IB_TC=160
 export NCCL_IB_QPS_PER_CONNECTION=4
+export NVSHMEM_IB_GID_INDEX=${DET_IB_GID}
+export NVSHMEM_IB_ENABLE_IBGDA=1
+export NVSHMEM_IB_TRAFFIC_CLASS=160
+export NVSHMEM_ENABLE_NIC_PE_MAPPING=1
+export NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}
 export PYTHONDONTWRITEBYTECODE=1
 export VCOMM_OUT_DIR=${OUT_DIR}
 export LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_HOME}/lib64:\${LD_LIBRARY_PATH:-}
@@ -164,6 +218,9 @@ EOF
 
 if [ -n "${IB_HCA_SPEC}" ]; then
   echo "export NCCL_IB_HCA=\"${IB_HCA_SPEC}\"" >> /etc/profile.d/vcomm.sh
+fi
+if [ -n "${NVSHMEM_HCAS}" ]; then
+  echo "export NVSHMEM_HCA_LIST=\"${NVSHMEM_HCAS}\"" >> /etc/profile.d/vcomm.sh
 fi
 if [ -n "${NODE_TAG}" ]; then
   echo "export PS1=\"[Node-${NODE_TAG} ${MY_IP}] \\w# \"" >> /etc/profile.d/vcomm.sh

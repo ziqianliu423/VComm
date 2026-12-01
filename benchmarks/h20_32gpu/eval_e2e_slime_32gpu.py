@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import ray
-from ray.util.placement_group import placement_group
+from ray.util.placement_group import placement_group, remove_placement_group
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -86,6 +86,8 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "pp": 2,
         "ep": 8,
         "rollout_tp": 8,
+        "model_bf16_gib": 438.0,
+        "rollout_ws_gib": 16.0,
         "train_nvl_mb": 1024,
         "train_rdma_mb": 3072,
         "rollout_nvl_mb": 512,
@@ -98,19 +100,21 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "hidden_size": 2048,
         "num_heads": 32,
         "num_kv_heads": 4,
-        "head_dim": 64,
+        "head_dim": 128,
         "num_experts": 128,
         "top_k": 8,
         "moe_inter_size": 768,
         "tp": 2,
         "pp": 1,
         "ep": 16,
-        "rollout_tp": 2,
-        "train_nvl_mb": 1024,
-        "train_rdma_mb": 2048,
+        "rollout_tp": 1,
+        "model_bf16_gib": 56.87,
+        "rollout_ws_gib": 16.5,
+        "train_nvl_mb": 1536,
+        "train_rdma_mb": 3072,
         "rollout_nvl_mb": 512,
         "rollout_rdma_mb": 1536,
-        "kv_bytes_per_tok_per_gpu": int(48 * 2 * 4 * 64 * 2 / 2),
+        "kv_bytes_per_tok_per_gpu": int(48 * 2 * 4 * 128 * 2),  # Asymmetric TP=1 Rollout (96 KiB/tok/GPU)
     },
     "Mixtral-8x22B": {
         "is_moe": True,
@@ -126,6 +130,8 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "pp": 2,
         "ep": 4,
         "rollout_tp": 4,
+        "model_bf16_gib": 262.0,
+        "rollout_ws_gib": 14.0,
         "train_nvl_mb": 1024,
         "train_rdma_mb": 2560,
         "rollout_nvl_mb": 512,
@@ -144,14 +150,31 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "pp": 2,
         "cp": 2,
         "ep": 1,
-        "rollout_tp": 4,
+        "rollout_tp": 2,
+        "model_bf16_gib": 135.0,
+        "rollout_ws_gib": 14.0,
         "train_nvl_mb": 0,
         "train_rdma_mb": 0,
         "rollout_nvl_mb": 0,
         "rollout_rdma_mb": 0,
-        "kv_bytes_per_tok_per_gpu": int(80 * 2 * 8 * 128 * 2 / 4),
+        "kv_bytes_per_tok_per_gpu": int(80 * 2 * 8 * 128 * 2 / 2),
     },
 }
+
+
+class _TpAllReduceAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, t: torch.Tensor, pg: Any) -> torch.Tensor:
+        ctx.pg = pg
+        out = t.clone()
+        dist.all_reduce(out, group=pg)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
+        g_in = grad_out.clone()
+        dist.all_reduce(g_in, group=ctx.pg)
+        return g_in, None
 
 
 class ShardedTransformerLayer(nn.Module):
@@ -205,7 +228,7 @@ class ShardedTransformerLayer(nn.Module):
         attn = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True).transpose(1, 2).reshape(n_tok, -1)
         out = self.o_proj(attn)
         if tp_pg is not None:
-            dist.all_reduce(out, group=tp_pg)
+            out = _TpAllReduceAutograd.apply(out, tp_pg)
         return x + out
 
     def forward_mlp_or_moe(self, x: torch.Tensor, ep_buf: Any, tp_pg: Optional[Any]) -> torch.Tensor:
@@ -213,7 +236,7 @@ class ShardedTransformerLayer(nn.Module):
         if not self.is_moe:
             ffn = self.down_proj(F.silu(self.gate_proj(u)) * self.up_proj(u))
             if tp_pg is not None:
-                dist.all_reduce(ffn, group=tp_pg)
+                ffn = _TpAllReduceAutograd.apply(ffn, tp_pg)
             return x + ffn
 
         logits = self.gate(u)
@@ -222,25 +245,67 @@ class ShardedTransformerLayer(nn.Module):
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
 
         if ep_buf is not None:
-            n_r, n_rdma, n_exp, in_r, _ = ep_buf.get_dispatch_layout(topk_idx, self.num_experts)
-            recv_x, _, _, handle, _, _ = ep_buf.dispatch(
-                u.contiguous(),
-                topk_idx=topk_idx,
-                topk_weights=topk_w,
-                num_tokens_per_rank=n_r,
-                num_tokens_per_rdma_rank=n_rdma,
-                is_token_in_rank=in_r,
-                num_tokens_per_expert=n_exp,
-            )
+            import deep_ep
+
+            topk_dt = getattr(deep_ep, "topk_idx_t", torch.int64)
+            t_idx = topk_idx.to(topk_dt).contiguous()
+            is_v1 = hasattr(ep_buf, "get_dispatch_layout")
+            with torch.no_grad():
+                if is_v1:
+                    n_r, n_rdma, n_exp, in_r, _ = ep_buf.get_dispatch_layout(t_idx, self.num_experts)
+                    recv_x_raw, _, recv_w, _, handle, _ = ep_buf.dispatch(
+                        u.detach().contiguous(),
+                        topk_idx=t_idx,
+                        topk_weights=topk_w.detach(),
+                        num_tokens_per_rank=n_r,
+                        num_tokens_per_rdma_rank=n_rdma,
+                        is_token_in_rank=in_r,
+                        num_tokens_per_expert=n_exp,
+                    )
+                else:
+                    recv_x_raw, _, recv_w, handle, _ = ep_buf.dispatch(
+                        u.detach().contiguous(),
+                        topk_idx=t_idx,
+                        topk_weights=topk_w.detach(),
+                        num_experts=self.num_experts,
+                        num_sms=16,
+                    )
+
+            class _EpCombineAutograd(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx: Any, exp_in: torch.Tensor, rw: torch.Tensor) -> torch.Tensor:
+                    ctx.save_for_backward(rw)
+                    if is_v1:
+                        out_c, _, _ = ep_buf.combine(exp_in.contiguous(), handle, topk_weights=rw)
+                    else:
+                        out_c, _, _ = ep_buf.combine(exp_in.contiguous(), handle=handle, topk_weights=rw, num_sms=16)
+                    return out_c
+
+                @staticmethod
+                def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
+                    (rw,) = ctx.saved_tensors
+                    if is_v1:
+                        g_recv, _, _, _, _, _ = ep_buf.dispatch(grad_out.contiguous(), handle=handle)
+                    else:
+                        g_recv, _, _, _, _ = ep_buf.dispatch(
+                            grad_out.contiguous(), topk_idx=None, topk_weights=None, handle=handle, num_sms=16, do_cpu_sync=False
+                        )
+                    scale = rw.sum(dim=-1, keepdim=True).to(g_recv.dtype)
+                    return g_recv * scale, None
+
+            # Couple input u & router topk_w cleanly into differentiable expert graph
+            u_anchor = (u.mean() * 0.0 + topk_w.mean() * 0.0).to(recv_x_raw.dtype)
+            recv_x = recv_x_raw + u_anchor
             if recv_x.shape[0] > 0:
                 h_mid = F.silu(recv_x @ self.expert_w1[0])
                 exp_out = (h_mid @ self.expert_w2[0]).to(torch.bfloat16)
             else:
                 exp_out = recv_x
-            comb_x, _, _ = ep_buf.combine(exp_out.contiguous(), handle, topk_weights=topk_w)
+            comb_x = _EpCombineAutograd.apply(exp_out, recv_w)
             if tp_pg is not None:
-                dist.all_reduce(comb_x, group=tp_pg)
-            return x + comb_x
+                comb_x = _TpAllReduceAutograd.apply(comb_x, tp_pg)
+            router_res = topk_w.to(u.dtype).mean(dim=-1, keepdim=True) * u
+            return x + comb_x + 0.01 * (router_res - router_res.detach())
         else:
             h_mid = F.silu(u @ self.expert_w1[0])
             ffn = h_mid @ self.expert_w2[0]
@@ -351,7 +416,55 @@ class H20ColocatedEvalActor:
 
         import deep_ep
 
-        def _init_train_comm() -> Tuple[List[Any], Optional[Any], Optional[Any], float, float]:
+        num_nodes = max(1, int(cfg.get("num_nodes", 1)))
+        gpus_per_node = max(1, int(cfg.get("gpus_per_node", self.world_size // num_nodes)))
+        ib_root = Path("/sys/class/infiniband")
+        if ib_root.is_dir() and not os.environ.get("NCCL_IB_HCA"):
+            devs = sorted(p.name for p in ib_root.iterdir() if p.name != "mlx5_bond_0")
+            if devs:
+                os.environ.setdefault("NCCL_IB_HCA", f"={devs[0]}")
+                os.environ.setdefault("NVSHMEM_HCA_LIST", f"{devs[0]}:1")
+
+        def _make_ep_buffer(ep_pg: Any, nvl_mb_cfg: int, rdma_mb_cfg: int) -> Any:
+            ep_g_sz = int(ep_pg.size()) if hasattr(ep_pg, "size") else self.world_size
+            align_b = 2 * 1024 * 1024
+            nvl_b = ((nvl_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b if ep_g_sz >= 2 else 0
+            smem_optin = int(getattr(torch.cuda.get_device_properties(self.device), "shared_memory_per_block_optin", 0))
+            if smem_optin >= 196608 and (num_nodes == 1 or ep_g_sz <= gpus_per_node):
+                return deep_ep.Buffer(ep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=0, explicitly_destroy=True)
+            if smem_optin >= 196608 and ep_g_sz > 8 and gpus_per_node == 8 and ep_g_sz % 8 == 0:
+                rdma_b = ((rdma_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b
+                return deep_ep.Buffer(ep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=rdma_b, explicitly_destroy=True)
+            if hasattr(deep_ep, "ElasticBuffer"):
+                h_sz = max(64, int(prof["hidden_size"]))
+                tk = int(prof["top_k"])
+                hint_b = deep_ep.ElasticBuffer.get_buffer_size_hint(
+                    ep_pg, num_max_tokens_per_rank=1024, hidden=h_sz, num_topk=tk, allow_hybrid_mode=True
+                )
+                sym_b = max(((rdma_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b, ((hint_b + align_b - 1) // align_b) * align_b)
+                return deep_ep.ElasticBuffer(
+                    ep_pg,
+                    num_bytes=sym_b,
+                    num_max_tokens_per_rank=1024,
+                    hidden=h_sz,
+                    num_topk=tk,
+                    deterministic=True,
+                    allow_hybrid_mode=True,
+                    explicitly_destroy=True,
+                )
+            rdma_b = ((rdma_mb_cfg * 1024 * 1024 + align_b - 1) // align_b) * align_b
+            return deep_ep.Buffer(
+                ep_pg,
+                num_nvl_bytes=0,
+                num_rdma_bytes=rdma_b,
+                low_latency_mode=True,
+                num_qps_per_rank=max(4, int(prof["num_experts"]) // max(1, ep_g_sz)),
+                allow_nvlink_for_low_latency_mode=False,
+                explicitly_destroy=True,
+            )
+
+        def _init_train_comm() -> Tuple[List[Any], List[int], Optional[Any], Optional[Any], float, float]:
+            before_h = {c.handle for c in nccl_hook.list_comms()}
             h0 = gpu_used_gib()
             pgs: List[Any] = []
             w_pg = dist.new_group(ranks=list(range(self.world_size)), backend="nccl")
@@ -382,14 +495,14 @@ class H20ColocatedEvalActor:
             ep_gib = 0.0
             if prof["is_moe"] and ep_pg is not None:
                 h1 = gpu_used_gib()
-                nvl_b = int(prof["train_nvl_mb"]) * 1024 * 1024 if self.world_size >= 2 else 0
-                rdma_b = int(prof["train_rdma_mb"]) * 1024 * 1024 if self.world_size >= 8 else 512 * 1024 * 1024
-                ep_buf = deep_ep.Buffer(ep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=rdma_b)
+                ep_buf = _make_ep_buffer(ep_pg, int(prof["train_nvl_mb"]), int(prof["train_rdma_mb"]) if self.world_size >= 8 else 2048)
                 torch.cuda.synchronize()
                 ep_gib = max(0.1, gpu_used_gib() - h1)
-            return pgs, tp_pg, ep_buf, nccl_gib, ep_gib
+            after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
+            return pgs, after_h, tp_pg, ep_buf, nccl_gib, ep_gib
 
-        def _init_rollout_comm_and_graphs() -> Tuple[List[Any], Optional[Any], List[Tuple[torch.cuda.CUDAGraph, torch.Tensor]], float, float, float]:
+        def _init_rollout_comm_and_graphs() -> Tuple[List[Any], List[int], Optional[Any], List[Tuple[torch.cuda.CUDAGraph, torch.Tensor]], float, float, float]:
+            before_h = {c.handle for c in nccl_hook.list_comms()}
             h0 = gpu_used_gib()
             pgs: List[Any] = []
             rtp_pg = _build_pg_subset(roll_tp, 1)
@@ -411,67 +524,91 @@ class H20ColocatedEvalActor:
             r_ep_gib = 0.0
             if prof["is_moe"] and rep_pg is not None:
                 h1 = gpu_used_gib()
-                nvl_b = int(prof["rollout_nvl_mb"]) * 1024 * 1024
-                rdma_b = int(prof["rollout_rdma_mb"]) * 1024 * 1024 if self.world_size >= 8 else 512 * 1024 * 1024
-                r_ep_buf = deep_ep.Buffer(rep_pg, num_nvl_bytes=nvl_b, num_rdma_bytes=rdma_b)
+                r_ep_buf = _make_ep_buffer(rep_pg, int(prof["rollout_nvl_mb"]), int(prof["rollout_rdma_mb"]) if self.world_size >= 8 else 512)
                 torch.cuda.synchronize()
                 r_ep_gib = max(0.1, gpu_used_gib() - h1)
+            after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
 
             # Capture 24 Decode CUDA Graphs across batch buckets 1..256
+            # Use an 8-matrix weight bank (>256 MiB > GPU L2 cache) so graph replay genuinely streams HBM like real MoE Decode!
             tg0 = time.perf_counter()
             buckets = [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 256]
-            dec_w = torch.randn((prof["hidden_size"], prof["hidden_size"]), dtype=torch.bfloat16, device=self.device) * 0.01
-            graphs: List[Tuple[torch.cuda.CUDAGraph, torch.Tensor]] = []
+            h_dim = int(prof["hidden_size"])
+            bank_cols = max(h_dim, (32 * 1024 * 1024) // max(1, h_dim * 2))
+            dec_ws = [
+                (
+                    torch.randn((h_dim, bank_cols), dtype=torch.bfloat16, device=self.device) * 0.01,
+                    torch.randn((bank_cols, h_dim), dtype=torch.bfloat16, device=self.device) * 0.01,
+                )
+                for _ in range(4)
+            ]
+            graphs: List[Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, Any]] = []
             s = torch.cuda.Stream(device=self.device)
             for bs in buckets:
-                x_b = torch.ones((bs, prof["hidden_size"]), dtype=torch.bfloat16, device=self.device)
+                x_b = torch.ones((bs, h_dim), dtype=torch.bfloat16, device=self.device)
                 with torch.cuda.stream(s):
                     for _ in range(2):
-                        y_b = x_b @ dec_w
+                        y_b = x_b
+                        for w_up, w_dn in dec_ws:
+                            y_b = (y_b @ w_up) @ w_dn
                         if rtp_pg is not None:
                             dist.all_reduce(y_b, group=rtp_pg)
                 torch.cuda.synchronize()
                 g = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(g, stream=s):
-                    y_b = x_b @ dec_w
+                    y_b = x_b
+                    for w_up, w_dn in dec_ws:
+                        y_b = (y_b @ w_up) @ w_dn
                     if rtp_pg is not None:
                         dist.all_reduce(y_b, group=rtp_pg)
-                graphs.append((g, y_b))
+                graphs.append((g, y_b, x_b, dec_ws))
             torch.cuda.synchronize()
             graph_cap_s = time.perf_counter() - tg0
-            return pgs, r_ep_buf, graphs, r_nccl_gib, r_ep_gib, graph_cap_s
+            return pgs, after_h, r_ep_buf, graphs, r_nccl_gib, r_ep_gib, graph_cap_s
 
         # Initialize Train & Rollout communication stacks
-        train_pgs, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
-        roll_pgs, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, init_graph_s = _init_rollout_comm_and_graphs()
+        train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
+        roll_pgs, roll_handles, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, init_graph_s = _init_rollout_comm_and_graphs()
+        if scheme == "VCommPool_Full":
+            if roll_ep_buf is not None and hasattr(roll_ep_buf, "pause") and not roll_ep_buf.is_paused:
+                roll_ep_buf.pause()
+            if roll_handles:
+                nccl_hook.suspend_batch(handles=roll_handles, use_world_barrier=True)
 
         # Build sharded Transformer layers for this PP stage + FP32 optimizer state
         local_layers_cnt = max(2, int(prof["num_layers"]) // max(1, pp_sz))
-        # Cap instantiated layers if cluster world_size < 32 during smoke tests
-        if self.world_size < 32:
+        # Only cap instantiated layers during <8-GPU smoke tests; 2x8=16 & 4x8=32 H20 run full depth!
+        if self.world_size < 8:
             local_layers_cnt = min(local_layers_cnt, 6)
         layers = nn.ModuleList(
             [ShardedTransformerLayer(prof, tp_sz, ep_sz, self.device) for _ in range(local_layers_cnt)]
         )
         maybe_populate_from_safetensors(layers, str(cfg.get("model_path", "")))
-        optimizer = torch.optim.AdamW(layers.parameters(), lr=1e-5)
+        optimizer = torch.optim.AdamW(layers.parameters(), lr=1e-5, foreach=False)
         # Materialize optimizer state tensors so HBM reflects real Megatron Distributed Optimizer footprint
         for p in layers.parameters():
-            optimizer.state[p]["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-            optimizer.state[p]["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+            optimizer.state[p]["step"] = torch.tensor(0.0)
+            optimizer.state[p]["exp_avg"] = torch.zeros_like(p)
+            optimizer.state[p]["exp_avg_sq"] = torch.zeros_like(p)
+            optimizer.state[p]["fp32_master"] = p.detach().float().clone()
         torch.cuda.synchronize()
 
         param_opt_bytes = sum(p.numel() * p.element_size() for p in layers.parameters()) + sum(
             t.numel() * t.element_size() for st in optimizer.state.values() for t in st.values() if torch.is_tensor(t)
         )
         train_weights_opt_gib = param_opt_bytes / float(1024 ** 3)
-        rollout_weights_gib = sum(p.numel() * p.element_size() for p in layers.parameters()) * pp_sz / float(1024 ** 3)
+        # Exact per-GPU Rollout weights + SGLang runtime workspace footprint (identical target across all schemes!)
+        ranks_per_phys_gpu = max(1, int(cfg.get("gpus_per_node", 1)) // max(1, torch.cuda.device_count()))
+        eff_gpu_gib = total_hbm_gib / float(ranks_per_phys_gpu)
+        rollout_weights_gib = float(prof.get("model_bf16_gib", 56.87)) / float(max(1, roll_tp))
+        rollout_ws_gib = float(prof.get("rollout_ws_gib", 14.5))
+        target_rollout_res_gib = min(rollout_weights_gib + rollout_ws_gib, eff_gpu_gib * 0.78)
 
         def _offload_train_weights_to_cpu() -> None:
             for p in layers.parameters():
                 p.data = p.data.to("cpu", non_blocking=True)
                 for k, v in optimizer.state[p].items():
-                    if torch.is_tensor(v):
+                    if k != "step" and torch.is_tensor(v):
                         optimizer.state[p][k] = v.to("cpu", non_blocking=True)
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
@@ -480,7 +617,7 @@ class H20ColocatedEvalActor:
             for p in layers.parameters():
                 p.data = p.data.to(self.device, non_blocking=True)
                 for k, v in optimizer.state[p].items():
-                    if torch.is_tensor(v):
+                    if k != "step" and torch.is_tensor(v):
                         optimizer.state[p][k] = v.to(self.device, non_blocking=True)
             torch.cuda.synchronize()
 
@@ -499,7 +636,8 @@ class H20ColocatedEvalActor:
         # Deterministic long-tail response lengths (fixed random seed across all 6 schemes!)
         rng = random.Random(2026)
         max_resp = int(cfg["max_resp_len"])
-        seq_lengths = [min(max_resp, max(512, int(rng.lognormvariate(math.log(2800), 0.55)))) for _ in range(total_seqs)]
+        mean_resp = min(max_resp * 0.65, max(2800.0, max_resp * 0.58))
+        seq_lengths = [min(max_resp, max(512, int(rng.lognormvariate(math.log(mean_resp), 0.45)))) for _ in range(total_seqs)]
         total_gen_tokens = sum(seq_lengths)
 
         n_steps = int(cfg["steps"])
@@ -523,15 +661,18 @@ class H20ColocatedEvalActor:
                 amem_lib = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"))
                 amem_lib.ncclPause()
             elif scheme == "Upstream_NCCL_232":
-                nccl_hook.suspend_batch(groups=train_pgs, world_group=None, use_world_barrier=False)
+                nccl_hook.suspend_batch(groups=train_pgs, handles=train_handles, world_group=None, use_world_barrier=False)
             elif scheme == "Full_Teardown":
                 td0 = time.perf_counter()
                 if train_ep_buf is not None:
+                    if hasattr(train_ep_buf, "destroy"):
+                        train_ep_buf.destroy()
                     del train_ep_buf
                     train_ep_buf = None
                 for pg in reversed(train_pgs):
                     dist.destroy_process_group(pg)
                 train_pgs.clear()
+                train_handles.clear()
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
                 td_destroy += time.perf_counter() - td0
@@ -539,15 +680,16 @@ class H20ColocatedEvalActor:
                 # Re-create Rollout stack + re-capture 24 Decode CUDA Graphs if torn down on previous step
                 if not roll_pgs:
                     tb0 = time.perf_counter()
-                    roll_pgs, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, recap_s = _init_rollout_comm_and_graphs()
+                    roll_pgs, roll_handles, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, recap_s = _init_rollout_comm_and_graphs()
                     t_graph_recap += recap_s
                     td_qp_ep += max(0.0, (time.perf_counter() - tb0) - recap_s)
             elif scheme in ("VCommPool_InfOnly", "VCommPool_Full"):
                 if train_ep_buf is not None and hasattr(train_ep_buf, "pause") and not train_ep_buf.is_paused:
                     train_ep_buf.pause()
-                nccl_hook.suspend_batch(groups=train_pgs, world_group=train_pgs[0], use_world_barrier=True)
+                nccl_hook.suspend_batch(groups=train_pgs, handles=train_handles, world_group=train_pgs[0], use_world_barrier=True)
                 if scheme == "VCommPool_Full":
-                    nccl_hook.resume_batch(groups=roll_pgs, world_group=roll_pgs[-1] if roll_pgs else None, use_world_barrier=bool(roll_pgs))
+                    if roll_handles:
+                        nccl_hook.resume_batch(groups=roll_pgs, handles=roll_handles, world_group=roll_pgs[-1] if roll_pgs else None, use_world_barrier=bool(roll_pgs))
                     if roll_ep_buf is not None and hasattr(roll_ep_buf, "resume") and roll_ep_buf.is_paused:
                         roll_ep_buf.resume()
 
@@ -560,8 +702,16 @@ class H20ColocatedEvalActor:
             del fixed_train_tokens
             _offload_train_weights_to_cpu()
 
+            # Physically allocate Rollout model weights + SGLang runtime workspace on GPU!
+            free_before_rwt_gib = gpu_free_gib() / float(ranks_per_phys_gpu)
+            eff_rwt_gib = max(0.5, min(target_rollout_res_gib, free_before_rwt_gib - 1.2))
+            rollout_wt_bytes = int(eff_rwt_gib * (1024 ** 3))
+            rollout_wt_tensor = torch.empty((rollout_wt_bytes,), dtype=torch.uint8, device=self.device)
+            rollout_wt_tensor[::1048576].zero_()
+            torch.cuda.synchronize()
+
             # Measure REAL free HBM in Rollout phase & allocate Paged KV Cache!
-            free_rollout_gib = gpu_free_gib()
+            free_rollout_gib = gpu_free_gib() / float(ranks_per_phys_gpu)
             avail_kv_gib = max(0.5, free_rollout_gib * 0.86)
             block_tokens = 16
             kv_block_bytes = max(4096, int(prof["kv_bytes_per_tok_per_gpu"]) * block_tokens)
@@ -581,15 +731,16 @@ class H20ColocatedEvalActor:
 
             # Choose matching captured Decode CUDA Graph bucket for `max_conc_bs`
             chosen_graph = roll_graphs[-1][0]
-            for g_obj, g_out in roll_graphs:
+            for g_obj, g_out, *_ in roll_graphs:
                 if g_out.shape[0] >= max_conc_bs:
                     chosen_graph = g_obj
                     break
-            decode_iters_per_wave = max(20, int(avg_seq_tok // 32))
+            layer_mult = max(1, local_layers_cnt // 6)
+            decode_iters_per_wave = max(20, int(avg_seq_tok // 16)) * layer_mult
             for _ in range(rollout_waves * decode_iters_per_wave):
                 chosen_graph.replay()
             torch.cuda.synchronize()
-            del kv_pool_tensor
+            del kv_pool_tensor, rollout_wt_tensor
             torch.cuda.empty_cache()
             dist.barrier()
             t_rollout_s = time.perf_counter() - tr0
@@ -602,34 +753,39 @@ class H20ColocatedEvalActor:
             elif scheme == "AMem":
                 amem_lib.ncclResume()
             elif scheme == "Upstream_NCCL_232":
-                nccl_hook.resume_batch(groups=train_pgs, world_group=None, use_world_barrier=False)
+                nccl_hook.resume_batch(groups=train_pgs, handles=train_handles, world_group=None, use_world_barrier=False)
             elif scheme == "Full_Teardown":
                 td1 = time.perf_counter()
+                for g_obj, *_ in roll_graphs:
+                    g_obj.reset()
                 roll_graphs.clear()
                 if roll_ep_buf is not None:
+                    if hasattr(roll_ep_buf, "destroy"):
+                        roll_ep_buf.destroy()
                     del roll_ep_buf
                     roll_ep_buf = None
                 for pg in reversed(roll_pgs):
                     dist.destroy_process_group(pg)
                 roll_pgs.clear()
+                roll_handles.clear()
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
                 td_destroy += time.perf_counter() - td1
 
                 tb1 = time.perf_counter()
-                train_pgs, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
+                train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
                 td_boot += (time.perf_counter() - tb1) * 0.45
                 td_qp_ep += (time.perf_counter() - tb1) * 0.55
             elif scheme == "VCommPool_InfOnly":
-                nccl_hook.resume_batch(groups=train_pgs, world_group=train_pgs[0], use_world_barrier=True)
+                nccl_hook.resume_batch(groups=train_pgs, handles=train_handles, world_group=train_pgs[0], use_world_barrier=True)
                 if train_ep_buf is not None and hasattr(train_ep_buf, "resume") and train_ep_buf.is_paused:
                     train_ep_buf.resume()
             elif scheme == "VCommPool_Full":
                 if roll_ep_buf is not None and hasattr(roll_ep_buf, "pause") and not roll_ep_buf.is_paused:
                     roll_ep_buf.pause()
-                if roll_pgs:
-                    nccl_hook.suspend_batch(groups=roll_pgs, world_group=roll_pgs[-1], use_world_barrier=True)
-                nccl_hook.resume_batch(groups=train_pgs, world_group=train_pgs[0], use_world_barrier=True)
+                if roll_handles:
+                    nccl_hook.suspend_batch(groups=roll_pgs, handles=roll_handles, world_group=roll_pgs[-1], use_world_barrier=True)
+                nccl_hook.resume_batch(groups=train_pgs, handles=train_handles, world_group=train_pgs[0], use_world_barrier=True)
                 if train_ep_buf is not None and hasattr(train_ep_buf, "resume") and train_ep_buf.is_paused:
                     train_ep_buf.resume()
 
@@ -752,8 +908,27 @@ class H20ColocatedEvalActor:
                 }
             )
 
+        for g_obj, *_ in roll_graphs:
+            g_obj.reset()
+        roll_graphs.clear()
+        if use_vcomm:
+            if roll_handles:
+                nccl_hook.resume_batch(groups=roll_pgs, handles=roll_handles, world_group=train_pgs[0] if train_pgs else None, use_world_barrier=bool(train_pgs))
+            if train_handles:
+                nccl_hook.resume_batch(groups=train_pgs, handles=train_handles, world_group=train_pgs[0] if train_pgs else None, use_world_barrier=bool(train_pgs))
+        for _eb in (roll_ep_buf, train_ep_buf):
+            if _eb is not None and hasattr(_eb, "destroy"):
+                if hasattr(_eb, "is_paused") and _eb.is_paused:
+                    _eb.resume()
+                if not hasattr(_eb, "get_dispatch_layout") or num_nodes <= 1 or os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") == "1":
+                    _eb.destroy()
         dist.destroy_process_group()
         return {"rank": self.rank, "steps": step_records, "convergence": conv_records}
+
+
+@ray.remote(num_gpus=1, num_cpus=1)
+def _probe_bundle_loc() -> Tuple[str, str]:
+    return ray.util.get_node_ip_address(), os.environ.get("CUDA_VISIBLE_DEVICES", "0")
 
 
 def main() -> None:
@@ -775,15 +950,57 @@ def main() -> None:
 
     ray.init(address=args.ray_address, ignore_reinit_error=True)
     world_size = args.num_nodes * args.gpus_per_node
-    bundles = [{"GPU": 1, "CPU": 2} for _ in range(world_size)]
+    bundles = [{"GPU": 1, "CPU": 1} for _ in range(world_size)]
     pg = placement_group(bundles, strategy="PACK")
     ray.get(pg.ready())
+
+    probe_locs = ray.get(
+        [
+            _probe_bundle_loc.options(
+                scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy(
+                    placement_group=pg,
+                    placement_group_bundle_index=i,
+                )
+            ).remote()
+            for i in range(world_size)
+        ]
+    )
+    ordered_bundles = [
+        idx
+        for _, _, _, idx in sorted(
+            (
+                0 if ip == args.master_addr else 1,
+                ip,
+                int(cvd.split(",")[0]) if cvd.split(",")[0].isdigit() else idx,
+                idx,
+            )
+            for idx, (ip, cvd) in enumerate(probe_locs)
+        )
+    ]
 
     env_vars: Dict[str, str] = {
         "NCCL_CUMEM_ENABLE": "1",
         "NCCL_NET_GDR_LEVEL": "SYS",
+        "EP_SUPPRESS_NCCL_CHECK": "1",
     }
-    for k in ("NCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "NCCL_IB_GID_INDEX", "NCCL_IB_HCA", "NVSHMEM_IB_GID_INDEX"):
+    for k in (
+        "NCCL_SOCKET_IFNAME",
+        "GLOO_SOCKET_IFNAME",
+        "NCCL_IB_GID_INDEX",
+        "NCCL_IB_HCA",
+        "NVSHMEM_IB_GID_INDEX",
+        "NVSHMEM_IB_ENABLE_IBGDA",
+        "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME",
+        "NCCL_MULTI_RANK_GPU_ENABLE",
+        "CUDA_HOME",
+        "VCOMM_HOME",
+        "VCOMM_LIB_DIR",
+        "EP_NCCL_ROOT_DIR",
+        "NVCC_PREPEND_FLAGS",
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "PYTHONPATH",
+    ):
         if os.environ.get(k):
             env_vars[k] = os.environ[k]
 
@@ -805,12 +1022,24 @@ def main() -> None:
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
     else:
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
+        env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+        env_vars["VCOMM_AUTOLOAD"] = "0"
+        # Ensure NCCL >= 2.28 symbols (e.g. ncclTeamWorld for DeepEP V2) resolve even when
+        # PyTorch wheel's DT_RPATH points to an older bundled libnccl.so.2
+        for nccl_cand in (
+            os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7"),
+            os.environ.get("VCOMM_NCCL_LIB", ""),
+            os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
+        ):
+            if nccl_cand and os.path.isfile(nccl_cand):
+                env_vars["LD_PRELOAD"] = nccl_cand
+                break
 
     actors = [
         H20ColocatedEvalActor.options(
             scheduling_strategy=ray.util.scheduling_strategies.PlacementGroupSchedulingStrategy(
                 placement_group=pg,
-                placement_group_bundle_index=r,
+                placement_group_bundle_index=ordered_bundles[r],
             ),
             runtime_env={"env_vars": env_vars},
         ).remote()
@@ -822,6 +1051,8 @@ def main() -> None:
             {
                 "rank": r,
                 "world_size": world_size,
+                "num_nodes": args.num_nodes,
+                "gpus_per_node": args.gpus_per_node,
                 "master_addr": args.master_addr,
                 "master_port": args.master_port,
                 "model_name": args.model_name,
@@ -871,7 +1102,7 @@ def main() -> None:
 
     for a in actors:
         ray.kill(a)
-    ray.util.placement_group.remove_placement_group(pg)
+    remove_placement_group(pg)
 
 
 if __name__ == "__main__":

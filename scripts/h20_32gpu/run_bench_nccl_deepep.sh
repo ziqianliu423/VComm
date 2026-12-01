@@ -123,18 +123,15 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
-    echo ">>> [REBUILD] Updating libvcomm_pg_hook.so ..."
+     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable; then
+    echo ">>> [REBUILD] Updating libvcomm_pg_hook.so + libvcomm_symm_ep.so ..."
     mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
-    g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
-      "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
-      -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${CUDA_HOME_CUR}/include" \
-      -L/opt/vcomm/lib -L"${CUDA_HOME_CUR}/lib64" -L"${CUDA_HOME_CUR}/lib64/stubs" \
-      -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
-      -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
-      -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+    make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${CUDA_HOME_CUR}" || true
+    make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${CUDA_HOME_CUR}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so
   fi
   cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
 fi
@@ -194,6 +191,7 @@ COMMON_NET_ENV=(
   "OMP_NUM_THREADS=1"
   "PYTHONUNBUFFERED=1"
   "PYTHONDONTWRITEBYTECODE=1"
+  "EP_SUPPRESS_NCCL_CHECK=1"
   "NCCL_CUMEM_ENABLE=1"
   "NCCL_NET_GDR_LEVEL=SYS"
   "NCCL_NET_PLUGIN=none"

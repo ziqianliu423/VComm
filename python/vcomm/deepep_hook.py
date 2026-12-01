@@ -71,6 +71,18 @@ def _bind_deepep_hook_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.vcomm_deepep_untag_local_chunks.argtypes = [ctypes.c_int]
         lib.vcomm_deepep_untag_local_chunks.restype = ctypes.c_int
 
+    if hasattr(lib, "vcomm_tms_enter_disable"):
+        lib.vcomm_tms_enter_disable.argtypes = []
+        lib.vcomm_tms_enter_disable.restype = ctypes.c_int
+        lib.vcomm_tms_exit_disable.argtypes = []
+        lib.vcomm_tms_exit_disable.restype = ctypes.c_int
+
+    if hasattr(lib, "vcomm_deepep_suspend_init_capture"):
+        lib.vcomm_deepep_suspend_init_capture.argtypes = []
+        lib.vcomm_deepep_suspend_init_capture.restype = ctypes.c_int
+        lib.vcomm_deepep_resume_init_capture.argtypes = []
+        lib.vcomm_deepep_resume_init_capture.restype = ctypes.c_int
+
     lib.vcomm_deepep_pause_unmap_peers.argtypes = [ctypes.c_int]
     lib.vcomm_deepep_pause_unmap_peers.restype = ctypes.c_int
 
@@ -198,6 +210,7 @@ class VCommLiveDeepEPAdapter:
         self.group = group
         self.nccl_comm_handle = int(nccl_comm_handle)
         self._v2_paused = False
+        self._local_paused_flag = False
         self._initial_nvl_ptr = self._query_ptr(use_rdma=False)
         self._initial_rdma_ptr = self._query_ptr(use_rdma=True)
 
@@ -292,6 +305,7 @@ class VCommLiveDeepEPAdapter:
             if rc2 != 0:
                 raise RuntimeError(f"vcomm_deepep_pause_release_local failed (rc={rc2})")
             _host_group_barrier(self.group, self.buffer_id)
+            self._local_paused_flag = True
             dt_ms = (time.perf_counter() - t0) * 1e3
             return {
                 "elapsed_ms": dt_ms,
@@ -309,6 +323,7 @@ class VCommLiveDeepEPAdapter:
             if rc != 0:
                 raise RuntimeError(f"V2 DeepEP ncclCommSuspend failed (rc={rc})")
         self._v2_paused = True
+        self._local_paused_flag = True
         dt_ms = (time.perf_counter() - t0) * 1e3
         return {"elapsed_ms": dt_ms, "reclaimed_bytes": 0, "backend": self.backend}
 
@@ -316,6 +331,7 @@ class VCommLiveDeepEPAdapter:
         t0 = time.perf_counter()
         if self.backend == "v1_nvshmem":
             if not self.is_paused:
+                self._local_paused_flag = False
                 return {
                     "elapsed_ms": 0.0,
                     "restored_bytes": 0,
@@ -337,6 +353,7 @@ class VCommLiveDeepEPAdapter:
             if rc2 != 0:
                 raise RuntimeError(f"vcomm_deepep_resume_peers failed (rc={rc2})")
             _host_group_barrier(self.group, self.buffer_id)
+            self._local_paused_flag = False
             nvl_after = self._query_ptr(use_rdma=False)
             rdma_after = self._query_ptr(use_rdma=True)
             va_ok = (nvl_after == self._initial_nvl_ptr) and (rdma_after == self._initial_rdma_ptr)
@@ -357,6 +374,7 @@ class VCommLiveDeepEPAdapter:
             if rc != 0:
                 raise RuntimeError(f"V2 DeepEP ncclCommResume failed (rc={rc})")
         self._v2_paused = False
+        self._local_paused_flag = False
         dt_ms = (time.perf_counter() - t0) * 1e3
         return {
             "elapsed_ms": dt_ms,
@@ -490,6 +508,37 @@ def _patch_v1_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
     cls.vcomm_pause = lambda self: self._vcomm_adapter.pause()
     cls.vcomm_resume = lambda self: self._vcomm_adapter.resume()
     cls.vcomm_stats = lambda self: self._vcomm_adapter.get_stats()
+    if not hasattr(cls, "pause"):
+        cls.pause = cls.vcomm_pause
+    if not hasattr(cls, "resume"):
+        cls.resume = cls.vcomm_resume
+    if not hasattr(cls, "is_paused"):
+        cls.is_paused = property(lambda self: self._vcomm_adapter.is_paused)
+    for _mname in ("dispatch", "low_latency_dispatch"):
+        _orig_m = getattr(cls, _mname, None)
+        if callable(_orig_m) and not getattr(_orig_m, "_vcomm_wrapped", False):
+            def _make_auto_resume(fn: Any) -> Any:
+                def _wrapped(self: Any, *a: Any, **kw: Any) -> Any:
+                    ad = getattr(self, "_vcomm_adapter", None)
+                    if ad is not None and ad._local_paused_flag:
+                        ad.resume()
+                    return fn(self, *a, **kw)
+                _wrapped._vcomm_wrapped = True  # type: ignore[attr-defined]
+                return _wrapped
+            setattr(cls, _mname, _make_auto_resume(_orig_m))
+    if hasattr(cls, "destroy"):
+        _orig_v1_destroy = cls.destroy
+        if not getattr(_orig_v1_destroy, "_vcomm_wrapped", False):
+            def _vcomm_v1_destroy(self: Any, *a: Any, **kw: Any) -> Any:
+                ad = getattr(self, "_vcomm_adapter", None)
+                if ad is not None:
+                    if ad.is_paused:
+                        ad.resume()
+                    if ad in _LIVE_ADAPTERS:
+                        _LIVE_ADAPTERS.remove(ad)
+                return _orig_v1_destroy(self, *a, **kw)
+            _vcomm_v1_destroy._vcomm_wrapped = True  # type: ignore[attr-defined]
+            cls.destroy = _vcomm_v1_destroy
     cls._vcomm_patched = True
 
 
@@ -512,7 +561,14 @@ def _patch_v2_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
             w = int(lib.vcomm_pg_list_comms(-1, cbuf, n_before))
             before = {int(cbuf[i].handle) for i in range(w)}
 
-        orig_init(self, *args, **kwargs)
+        has_tms_guard = hasattr(lib, "vcomm_tms_enter_disable")
+        if has_tms_guard:
+            lib.vcomm_tms_enter_disable()
+        try:
+            orig_init(self, *args, **kwargs)
+        finally:
+            if has_tms_guard:
+                lib.vcomm_tms_exit_disable()
 
         comm_h = int(getattr(self, "nccl_comm", 0) or getattr(self, "_nccl_comm", 0) or 0)
         if comm_h == 0:
@@ -554,6 +610,35 @@ def _patch_v2_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
     cls.vcomm_pause = lambda self: self._vcomm_adapter.pause()
     cls.vcomm_resume = lambda self: self._vcomm_adapter.resume()
     cls.vcomm_stats = lambda self: self._vcomm_adapter.get_stats()
+    if not hasattr(cls, "pause"):
+        cls.pause = cls.vcomm_pause
+    if not hasattr(cls, "resume"):
+        cls.resume = cls.vcomm_resume
+    if not hasattr(cls, "is_paused"):
+        cls.is_paused = property(lambda self: self._vcomm_adapter.is_paused)
+    if hasattr(cls, "dispatch"):
+        _orig_v2_disp = cls.dispatch
+        if callable(_orig_v2_disp) and not getattr(_orig_v2_disp, "_vcomm_wrapped", False):
+            def _vcomm_v2_dispatch(self: Any, *a: Any, **kw: Any) -> Any:
+                ad = getattr(self, "_vcomm_adapter", None)
+                if ad is not None and ad._local_paused_flag:
+                    ad.resume()
+                return _orig_v2_disp(self, *a, **kw)
+            _vcomm_v2_dispatch._vcomm_wrapped = True  # type: ignore[attr-defined]
+            cls.dispatch = _vcomm_v2_dispatch
+    if hasattr(cls, "destroy"):
+        _orig_v2_destroy = cls.destroy
+        if not getattr(_orig_v2_destroy, "_vcomm_wrapped", False):
+            def _vcomm_v2_destroy(self: Any, *a: Any, **kw: Any) -> Any:
+                ad = getattr(self, "_vcomm_adapter", None)
+                if ad is not None:
+                    if ad.is_paused:
+                        ad.resume()
+                    if ad in _LIVE_ADAPTERS:
+                        _LIVE_ADAPTERS.remove(ad)
+                return _orig_v2_destroy(self, *a, **kw)
+            _vcomm_v2_destroy._vcomm_wrapped = True  # type: ignore[attr-defined]
+            cls.destroy = _vcomm_v2_destroy
     cls._vcomm_patched = True
 
 

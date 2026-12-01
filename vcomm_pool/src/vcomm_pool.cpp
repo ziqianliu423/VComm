@@ -1990,8 +1990,22 @@ vcommResult_t vcommPoolTryDeregMr(struct ibv_mr* ibv_mr) {
 // =========================================================================
 // Unified Pool-Level SuspendBatch & ResumeBatch (Cleanly Isolating Opt 1..4)
 // =========================================================================
-vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
-  if (n_pools <= 0 || !pools) return VCOMM_SUCCESS;
+vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
+  if (in_n_pools <= 0 || !in_pools) return VCOMM_SUCCESS;
+  std::vector<vcommPool_t> uniq_pools;
+  uniq_pools.reserve((size_t)in_n_pools);
+  for (int k = 0; k < in_n_pools; k++) {
+    vcommPool_t p = in_pools[k];
+    if (!p) continue;
+    std::lock_guard<std::mutex> lk(p->mtx);
+    if (p->is_suspended) continue;
+    if (std::find(uniq_pools.begin(), uniq_pools.end(), p) == uniq_pools.end()) {
+      uniq_pools.push_back(p);
+    }
+  }
+  if (uniq_pools.empty()) return VCOMM_SUCCESS;
+  vcommPool_t* pools = uniq_pools.data();
+  int n_pools = (int)uniq_pools.size();
   int cuda_dev = pools[0]->cfg.cuda_dev;
   if (!pools[0]->cfg.enable_offload) return VCOMM_SUCCESS;
 
@@ -2187,8 +2201,22 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools) {
   return VCOMM_SUCCESS;
 }
 
-vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools) {
-  if (n_pools <= 0 || !pools) return VCOMM_SUCCESS;
+vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
+  if (in_n_pools <= 0 || !in_pools) return VCOMM_SUCCESS;
+  std::vector<vcommPool_t> uniq_pools;
+  uniq_pools.reserve((size_t)in_n_pools);
+  for (int k = 0; k < in_n_pools; k++) {
+    vcommPool_t p = in_pools[k];
+    if (!p) continue;
+    std::lock_guard<std::mutex> lk(p->mtx);
+    if (!p->is_suspended) continue;
+    if (std::find(uniq_pools.begin(), uniq_pools.end(), p) == uniq_pools.end()) {
+      uniq_pools.push_back(p);
+    }
+  }
+  if (uniq_pools.empty()) return VCOMM_SUCCESS;
+  vcommPool_t* pools = uniq_pools.data();
+  int n_pools = (int)uniq_pools.size();
   int cuda_dev = pools[0]->cfg.cuda_dev;
   if (!pools[0]->cfg.enable_offload) return VCOMM_SUCCESS;
 

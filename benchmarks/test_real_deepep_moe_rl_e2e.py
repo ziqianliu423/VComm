@@ -618,17 +618,26 @@ def main() -> None:
     parser.add_argument("--rollout-kv-mb", type=int, default=1024, help="Simulated Rollout KV-Cache MiB")
     args = parser.parse_args()
 
-    dist.init_process_group(backend="nccl")
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(min(world_size, max(1, torch.cuda.device_count())))))
-    cuda_dev = local_rank % torch.cuda.device_count()
+    cuda_dev = local_rank % max(1, torch.cuda.device_count())
     torch.cuda.set_device(cuda_dev)
     device = torch.device(f"cuda:{cuda_dev}")
 
+    dist.init_process_group(backend="nccl")
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(min(world_size, max(1, torch.cuda.device_count())))))
+
     if args.backend == "auto":
-        args.backend = "legacy_hybrid" if world_size > local_world_size else "legacy_nvl"
+        smem_optin = int(getattr(torch.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0))
+        if smem_optin >= 196608 and world_size <= local_world_size:
+            args.backend = "legacy_nvl"
+        elif smem_optin >= 196608 and world_size > 8 and local_world_size == 8 and world_size % 8 == 0:
+            args.backend = "legacy_hybrid"
+        elif hasattr(deep_ep, "ElasticBuffer"):
+            args.backend = "elastic"
+        else:
+            args.backend = "legacy_ll"
 
     torch.manual_seed(1234 + rank)
     torch.cuda.manual_seed_all(1234 + rank)

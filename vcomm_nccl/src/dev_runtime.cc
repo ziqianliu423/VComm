@@ -2810,36 +2810,52 @@ ncclResult_t ncclDevrResumeWindowsBatch(struct ncclComm** comms, int nComms) {
   CUDACHECK(cudaThreadExchangeStreamCaptureMode(&captureMode));
   ncclResult_t ret = ncclSuccess;
 
-  // 1. Recreate & map deduplicated external ncclMemAlloc segments at their exact original VAs
+  // 1. Recreate & map deduplicated external ncclMemAlloc segments referenced by this `comms` batch
   {
-    std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
-    for (auto& kv : g_vcommSymSegs) {
-      VCommExtSymSegment& seg = kv.second;
-      if (!seg.unmapped) continue;
-      // Only resume segments belonging to this batch's CUDA device
-      if (seg.cudaDev != comms[0]->cudaDev) continue;
-      CUmemGenericAllocationHandle newH = 0;
-      NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(seg.size, seg.cudaDev, seg.handleType, seg.gpuDirectRdma, &newH),
-                    ret, exit);
-      if (cuMemMap(seg.base, seg.size, 0, newH, 0) != CUDA_SUCCESS) {
-        CUCHECKIGNORE(cuMemRelease(newH));
-        ret = ncclUnhandledCudaError;
-        goto exit;
-      }
-      vcommSetPeerAccessForSymSegment(seg.base, seg.size, seg.cudaDev);
-      if (seg.hostHeaderBackup != nullptr && seg.headerBytes > 0) {
-        CUDACHECKGOTO(cudaMemcpy((void*)(uintptr_t)seg.base, seg.hostHeaderBackup, seg.headerBytes,
-                                 cudaMemcpyHostToDevice),
-                      ret, exit);
-        if (seg.size > seg.headerBytes) {
-          CUDACHECKGOTO(cudaMemset((char*)(uintptr_t)seg.base + seg.headerBytes, 0, seg.size - seg.headerBytes), ret,
-                        exit);
+    std::vector<uint64_t> neededExtBases;
+    for (int k = 0; k < nComms; k++) {
+      struct ncclComm* c = comms[k];
+      if (!c || c->devrState.bigSize == 0 || c->devrState.memHead == nullptr) continue;
+      for (struct ncclDevrMemory* m = c->devrState.memHead; m != nullptr; m = m->next) {
+        if (!m->vcommSuspended || !m->vcommHasExtUserMapping) continue;
+        size_t off = 0;
+        for (int s = 0; s < m->numSegments; s++) {
+          neededExtBases.push_back((uint64_t)((char*)m->primaryAddr + off));
+          off += m->segmentSizes[s];
         }
-      } else {
-        CUDACHECKGOTO(cudaMemset((void*)(uintptr_t)seg.base, 0, seg.size), ret, exit);
       }
-      CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
-      seg.unmapped = false;
+    }
+    if (!neededExtBases.empty()) {
+      std::sort(neededExtBases.begin(), neededExtBases.end());
+      neededExtBases.erase(std::unique(neededExtBases.begin(), neededExtBases.end()), neededExtBases.end());
+      std::lock_guard<std::mutex> lk(g_vcommSymSegMtx);
+      for (uint64_t key : neededExtBases) {
+        auto it = g_vcommSymSegs.find(key);
+        if (it == g_vcommSymSegs.end() || !it->second.unmapped) continue;
+        VCommExtSymSegment& seg = it->second;
+        CUmemGenericAllocationHandle newH = 0;
+        NCCLCHECKGOTO(vcommCreateDeviceSegmentHandle(seg.size, seg.cudaDev, seg.handleType, seg.gpuDirectRdma, &newH),
+                      ret, exit);
+        if (cuMemMap(seg.base, seg.size, 0, newH, 0) != CUDA_SUCCESS) {
+          CUCHECKIGNORE(cuMemRelease(newH));
+          ret = ncclUnhandledCudaError;
+          goto exit;
+        }
+        vcommSetPeerAccessForSymSegment(seg.base, seg.size, seg.cudaDev);
+        if (seg.hostHeaderBackup != nullptr && seg.headerBytes > 0) {
+          CUDACHECKGOTO(cudaMemcpy((void*)(uintptr_t)seg.base, seg.hostHeaderBackup, seg.headerBytes,
+                                   cudaMemcpyHostToDevice),
+                        ret, exit);
+          if (seg.size > seg.headerBytes) {
+            CUDACHECKGOTO(cudaMemset((char*)(uintptr_t)seg.base + seg.headerBytes, 0, seg.size - seg.headerBytes), ret,
+                          exit);
+          }
+        } else {
+          CUDACHECKGOTO(cudaMemset((void*)(uintptr_t)seg.base, 0, seg.size), ret, exit);
+        }
+        CUDACHECKGOTO(cudaDeviceSynchronize(), ret, exit);
+        seg.unmapped = false;
+      }
     }
   }
 

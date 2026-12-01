@@ -90,7 +90,9 @@ else
   exit 1
 fi
 
-git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
+if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
+  git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/"
+fi
 
 # 0. Automatically release any leftover GPU compute & Ray/Torch processes before starting
 echo "=== [0/4] 自动清理残留 GPU / Ray / Torch 进程 (Node-${NODE_TAG}: ${MY_IP}) ==="
@@ -111,9 +113,10 @@ if [ -n "${GPU_PIDS}" ]; then
   sleep 2
 fi
 
-# 1. Ensure VComm is installed & synced with latest scripts
-if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || [ ! -f /etc/profile.d/vcomm.sh ]; then
-  echo "=== [1/4] VComm 未安装，自动编译安装 (Node-${NODE_TAG}: ${MY_IP}) ==="
+# 1. Ensure VComm is installed & synced with ALL latest C++ / Python fixes
+if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || [ ! -f /etc/profile.d/vcomm.sh ] || \
+   [ "${REPO_ROOT}/vcomm_nccl/src/dev_runtime.cc" -nt /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
+  echo "=== [1/4] VComm 未安装或 VComm-NCCL 有更新，自动完整编译安装 (Node-${NODE_TAG}: ${MY_IP}) ==="
   bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${NODE_TAG}"
 else
   echo "=== [1/4] VComm 已就绪 (Node-${NODE_TAG}: ${MY_IP})，同步最新 Python/Pool/Hook/评测脚本到 /opt/vcomm ==="
@@ -138,18 +141,15 @@ else
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
-    echo "  [REBUILD] 检测到 vcomm_pg_hook.cpp 有更新，快速增量编译 libvcomm_pg_hook.so ..."
+     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable; then
+    echo "  [REBUILD] 检测到 vcomm_pg_hook.cpp 有更新，快速增量编译 libvcomm_pg_hook.so + libvcomm_symm_ep.so ..."
     mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
-    g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
-      "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
-      -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${CUDA_HOME_CUR}/include" \
-      -L/opt/vcomm/lib -L"${CUDA_HOME_CUR}/lib64" -L"${CUDA_HOME_CUR}/lib64/stubs" \
-      -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
-      -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
-      -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+    make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${CUDA_HOME_CUR}" || true
+    make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${CUDA_HOME_CUR}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so
   fi
   cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${REPO_ROOT}/scripts/h20_32gpu/"*.sh /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
@@ -221,6 +221,7 @@ export VCOMM_POOL_OPT_UMBRELLA=1
 export VCOMM_POOL_OPT_BATCH=1
 export SLIME_DESTROY_WORLD_PROCESS_GROUP=0
 export EP_NCCL_ROOT_DIR=/opt/vcomm
+export EP_SUPPRESS_NCCL_CHECK=1
 export NCCL_CUMEM_ENABLE=1
 export NCCL_NET_GDR_LEVEL=SYS
 export NCCL_NET_PLUGIN=none
@@ -292,7 +293,7 @@ echo "========================================================================"
 echo ">>> 主节点 Ray Head 已就绪！本机主节点 IP: ${MASTER_IP} (共 ${NUM_NODES} 台机器 = ${EXPECTED_GPUS} 卡)"
 echo ">>> 请去另外 $((NUM_NODES - 1)) 台从节点的容器里，整行复制粘贴下面这条命令："
 echo "------------------------------------------------------------------------"
-echo "git config --global url.\"https://mirrors.tencent.com/github.com/\".insteadOf \"https://github.com/\" && mkdir -p /root/workspace && cd /root/workspace && ([ -d VComm ] || git clone https://github.com/ziqianliu423/VComm.git) && cd VComm && git fetch origin main && git reset --hard origin/main && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/auto_slime_rl.sh worker ${MASTER_IP}"
+echo "([ -d /root/workspace/VComm ] && cd /root/workspace/VComm || (mkdir -p /root/workspace && cd /root/workspace && git clone https://github.com/ziqianliu423/VComm.git && cd VComm)) && git fetch origin main && git reset --hard origin/main && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/auto_slime_rl.sh worker ${MASTER_IP}"
 echo "========================================================================"
 echo ">>> 等待所有 ${EXPECTED_GPUS} 张 H20 GPU 加入 Ray 集群..."
 
@@ -319,10 +320,14 @@ python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_slime_deepep_rl_2node.py" \
   --num-nodes="${NUM_NODES}" \
   --gpus-per-node="${GPUS_PER_NODE}" \
   --deepep-backend="${DEEPEP_BACKEND}" \
+  --profile="${RL_PROFILE:-auto}" \
+  --nvl-mb="${NVL_MB:-0}" \
+  --rdma-mb="${RDMA_MB:-0}" \
   --steps="${STEPS}" \
   --rollout-gpu-util="${ROLLOUT_GPU_UTIL:-0.90}" \
-  --rollout-runtime-mb="${ROLLOUT_RUNTIME_MB:-14336}" \
+  --rollout-runtime-mb="${ROLLOUT_RUNTIME_MB:-0}" \
   --rollout-ctx-len="${ROLLOUT_CTX_LEN:-16384}" \
+  --trajectories-per-gpu="${TRAJECTORIES_PER_GPU:-16}" \
   --out-csv="${CSV_OUT}"
 
 echo ""

@@ -239,12 +239,13 @@ class VCommProcessGroupHook:
         use_world_barrier: bool = True,
         flags: int = NCCL_SUSPEND_MEM,
         exclude_handles: Optional[Sequence[int]] = None,
+        handles: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """Suspend NCCL dynamic HBM across tracked ProcessGroups in one coalesced batch."""
         t0 = time.perf_counter()
 
         # If PyTorch was built with patches/pytorch_pg_nccl_vcomm.patch and explicit groups are passed, use it directly
-        if groups is not None:
+        if groups is not None and handles is None:
             try:
                 from torch.distributed import ProcessGroupNCCL  # type: ignore
 
@@ -259,8 +260,13 @@ class VCommProcessGroupHook:
         excl = set(self.excluded_handles)
         if exclude_handles:
             excl.update(int(h) for h in exclude_handles)
-        if excl:
-            active = [c for c in self.list_comms() if not c.suspended and c.handle not in excl]
+        allow = {int(h) for h in handles} if handles is not None else None
+        if excl or allow is not None:
+            active = [
+                c
+                for c in self.list_comms()
+                if not c.suspended and c.handle not in excl and (allow is None or c.handle in allow)
+            ]
             if not active:
                 return {"elapsed_ms": 0.0, "mode": "filtered_noop", "stats": self.get_mem_stats()}
             arr = (ctypes.c_uint64 * len(active))(*(c.handle for c in active))
@@ -310,11 +316,12 @@ class VCommProcessGroupHook:
         world_group: Optional[Any] = None,
         use_world_barrier: bool = True,
         exclude_handles: Optional[Sequence[int]] = None,
+        handles: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """Resume suspended NCCL ProcessGroups with SuperSlab VMM + Umbrella DMA-BUF MR."""
         t0 = time.perf_counter()
 
-        if groups is not None:
+        if groups is not None and handles is None:
             try:
                 from torch.distributed import ProcessGroupNCCL  # type: ignore
 
@@ -329,8 +336,13 @@ class VCommProcessGroupHook:
         excl = set(self.excluded_handles)
         if exclude_handles:
             excl.update(int(h) for h in exclude_handles)
-        if excl:
-            susp = [c for c in self.list_comms() if c.suspended and c.handle not in excl]
+        allow = {int(h) for h in handles} if handles is not None else None
+        if excl or allow is not None:
+            susp = [
+                c
+                for c in self.list_comms()
+                if c.suspended and c.handle not in excl and (allow is None or c.handle in allow)
+            ]
             if not susp:
                 return {"elapsed_ms": 0.0, "mode": "filtered_noop", "stats": self.get_mem_stats()}
             arr = (ctypes.c_uint64 * len(susp))(*(c.handle for c in susp))

@@ -35,6 +35,39 @@ logger = logging.getLogger(__name__)
 
 _PROCESS_VCOMM_MGR: Optional[VCommColocatedManager] = None
 _AUTO_ACTIVATED = False
+_IN_SLIME_WEIGHT_UPDATE_DEPTH = 0
+
+
+def _discover_cuda_runtime_lib_dirs() -> list[str]:
+    dirs: list[str] = []
+    for cand in (
+        os.environ.get("CUDA_HOME", ""),
+        "/usr/local/cuda",
+        "/usr/local/cuda-12.9",
+        "/usr/local/cuda-12.8",
+        "/tmp/nccl_rdma_test/cuda128",
+    ):
+        if not cand:
+            continue
+        for sub in ("lib64", "targets/x86_64-linux/lib"):
+            p = Path(cand) / sub
+            if p.is_dir() and str(p) not in dirs:
+                dirs.append(str(p))
+    for sp in list(sys.path):
+        if not sp:
+            continue
+        p = Path(sp) / "nvidia" / "cuda_runtime" / "lib"
+        if p.is_dir() and str(p) not in dirs:
+            dirs.append(str(p))
+    return dirs
+
+
+def _sync_expandable_segments_alloc_conf(env: MutableMapping[str, str]) -> None:
+    if (env.get("SLIME_ENABLE_EXPANDABLE_SEGMENTS") or os.environ.get("SLIME_ENABLE_EXPANDABLE_SEGMENTS", "0")) != "1":
+        return
+    cur_conf = env.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    if "expandable_segments" not in cur_conf.lower():
+        env["PYTORCH_CUDA_ALLOC_CONF"] = f"{cur_conf},expandable_segments:True" if cur_conf else "expandable_segments:True"
 
 
 def is_vcomm_enabled() -> bool:
@@ -104,15 +137,31 @@ def ensure_vcomm_runtime_env(env: MutableMapping[str, str], vcomm_lib_dir: Optio
     if not is_vcomm_enabled():
         return
     lib_dir = vcomm_lib_dir or os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib")
+    vcomm_home = os.environ.get("VCOMM_HOME") or str(Path(lib_dir).parent)
     cur_preload = env.get("LD_PRELOAD") or os.environ.get("LD_PRELOAD", "")
     chained = build_chained_ld_preload(cur_preload, vcomm_lib_dir=lib_dir)
     if chained:
         env["LD_PRELOAD"] = chained
+
+    ld_front: list[str] = []
     if Path(lib_dir).is_dir():
-        cur_ld = env.get("LD_LIBRARY_PATH") or os.environ.get("LD_LIBRARY_PATH", "")
-        parts = [lib_dir] + [p for p in cur_ld.split(":") if p and p != lib_dir]
-        env["LD_LIBRARY_PATH"] = ":".join(parts)
+        ld_front.append(lib_dir)
+    for cdir in _discover_cuda_runtime_lib_dirs():
+        if cdir not in ld_front:
+            ld_front.append(cdir)
+    cur_ld = env.get("LD_LIBRARY_PATH") or os.environ.get("LD_LIBRARY_PATH", "")
+    for p in cur_ld.split(":"):
+        if p and p not in ld_front:
+            ld_front.append(p)
+    if ld_front:
+        env["LD_LIBRARY_PATH"] = ":".join(ld_front)
+
     env["NCCL_CUMEM_ENABLE"] = "1"
+    env.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
+    if (Path(vcomm_home) / "include" / "nccl.h").is_file() and (Path(lib_dir) / "libnccl.so.2.32.7").is_file():
+        env.setdefault("EP_NCCL_ROOT_DIR", vcomm_home)
+    if "NVCC_PREPEND_FLAGS" in os.environ and os.environ["NVCC_PREPEND_FLAGS"]:
+        env.setdefault("NVCC_PREPEND_FLAGS", os.environ["NVCC_PREPEND_FLAGS"])
     env.setdefault("NCCL_NET_GDR_LEVEL", "SYS")
     env.setdefault("VCOMM_ENABLE_OFFLOAD", "1")
     env.setdefault("VCOMM_POOL_ENABLE_OFFLOAD", "1")
@@ -122,6 +171,7 @@ def ensure_vcomm_runtime_env(env: MutableMapping[str, str], vcomm_lib_dir: Optio
     env.setdefault("VCOMM_POOL_OPT_UMBRELLA", "1")
     env.setdefault("VCOMM_POOL_OPT_BATCH", "1")
     env.setdefault("SLIME_DESTROY_WORLD_PROCESS_GROUP", "0")
+    _sync_expandable_segments_alloc_conf(env)
 
 
 def vcomm_slime_comm_suspend(role_label: str = "actor") -> Dict[str, Any]:
@@ -130,7 +180,7 @@ def vcomm_slime_comm_suspend(role_label: str = "actor") -> Dict[str, Any]:
     rank_str = os.environ.get("RANK", "0")
     if rank_str == "0" or os.environ.get("VCOMM_VERBOSE_LOG", "0") == "1":
         print(
-            f"[VComm-Slime {role_label}] Offloaded NCCL+DeepEP-V1: "
+            f"[VComm-Slime {role_label}] Offloaded NCCL+DeepEP: "
             f"reclaimed={res['hbm_reclaimed_mb']:.1f} MB | "
             f"nccl={res['nccl_ms']:.2f} ms + ep={res['ep_ms']:.2f} ms",
             flush=True,
@@ -138,13 +188,13 @@ def vcomm_slime_comm_suspend(role_label: str = "actor") -> Dict[str, Any]:
     return res
 
 
-def vcomm_slime_comm_resume(role_label: str = "actor") -> Dict[str, Any]:
+def vcomm_slime_comm_resume(role_label: str = "actor", skip_deepep: bool = False) -> Dict[str, Any]:
     mgr = get_process_vcomm_manager()
-    res = mgr.onload_actor()
+    res = mgr.onload_actor(skip_deepep=skip_deepep)
     rank_str = os.environ.get("RANK", "0")
     if rank_str == "0" or os.environ.get("VCOMM_VERBOSE_LOG", "0") == "1":
         print(
-            f"[VComm-Slime {role_label}] Onloaded NCCL+DeepEP-V1: "
+            f"[VComm-Slime {role_label}] Onloaded NCCL+DeepEP: "
             f"nccl={res['nccl_ms']:.2f} ms + ep={res['ep_ms']:.2f} ms "
             f"(rkey_invariant={res['all_rkeys_invariant']}, va_invariant={res['all_vas_invariant']})",
             flush=True,
@@ -175,7 +225,10 @@ def _patch_slime_reloadable_pg(mod: Any) -> None:
 
     def _vcomm_reload_pgs() -> None:
         if is_train_vcomm_enabled():
-            vcomm_slime_comm_resume(role_label="megatron-actor")
+            vcomm_slime_comm_resume(
+                role_label="megatron-actor",
+                skip_deepep=(_IN_SLIME_WEIGHT_UPDATE_DEPTH > 0),
+            )
 
     mod.monkey_patch_torch_dist = _vcomm_monkey_patch_torch_dist
     mod.register_default_process_group = _vcomm_register_default_pg
@@ -218,7 +271,8 @@ def _patch_slime_reloadable_pg(mod: Any) -> None:
 def _patch_slime_actor_module(mod: Any) -> None:
     if getattr(mod, "_vcomm_patched", False) or not is_vcomm_enabled():
         return
-    if not hasattr(mod, "MegatronTrainRayActor"):
+    cls = getattr(mod, "MegatronTrainRayActor", None)
+    if cls is None:
         return
     rpg = sys.modules.get("slime.utils.reloadable_process_group")
     if rpg is not None and getattr(rpg, "_vcomm_patched", False):
@@ -226,30 +280,44 @@ def _patch_slime_actor_module(mod: Any) -> None:
         mod.register_default_process_group = rpg.register_default_process_group
         mod.destroy_process_groups = rpg.destroy_process_groups
         mod.reload_process_groups = rpg.reload_process_groups
+
+        orig_uw = getattr(cls, "update_weights", None)
+        if callable(orig_uw) and not getattr(orig_uw, "_vcomm_wrapped_uw", False):
+
+            @wraps(orig_uw)
+            def _wrapped_actor_uw(self: Any, *args: Any, **kwargs: Any) -> Any:
+                global _IN_SLIME_WEIGHT_UPDATE_DEPTH
+                _IN_SLIME_WEIGHT_UPDATE_DEPTH += 1
+                try:
+                    return orig_uw(self, *args, **kwargs)
+                finally:
+                    _IN_SLIME_WEIGHT_UPDATE_DEPTH = max(0, _IN_SLIME_WEIGHT_UPDATE_DEPTH - 1)
+
+            _wrapped_actor_uw._vcomm_wrapped_uw = True  # type: ignore[attr-defined]
+            cls.update_weights = _wrapped_actor_uw
         mod._vcomm_patched = True
 
 
-def _patch_slime_actor_group(mod: Any) -> None:
-    if getattr(mod, "_vcomm_patched", False) or not is_vcomm_enabled():
+def _patch_slime_ray_env_module(mod: Any) -> None:
+    if getattr(mod, "_vcomm_patched_env", False) or not is_vcomm_enabled():
         return
-    cls = getattr(mod, "RayTrainGroup", None)
-    if cls is None:
-        return
-
-    # Intercept `add_default_ray_env_vars` inside `slime.ray.actor_group` so right after
-    # `_allocate_gpus_for_actor` sets `env_vars["LD_PRELOAD"] = dynlib_path` (TMS), we chain
-    # `libvcomm_pg_hook.so` + `libnccl.so.2.32.7` and enforce `NCCL_CUMEM_ENABLE=1`!
     orig_add_env = getattr(mod, "add_default_ray_env_vars", None)
-    if callable(orig_add_env):
+    if not callable(orig_add_env):
+        return
 
-        @wraps(orig_add_env)
-        def _wrapped_add_env(env_vars: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-            out = dict(orig_add_env(env_vars))
-            ensure_vcomm_runtime_env(out)
-            return out
+    @wraps(orig_add_env)
+    def _wrapped_add_env(env_vars: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        out = dict(orig_add_env(env_vars))
+        ensure_vcomm_runtime_env(out)
+        return out
 
-        mod.add_default_ray_env_vars = _wrapped_add_env
+    mod.add_default_ray_env_vars = _wrapped_add_env
+    mod._vcomm_patched_env = True
     mod._vcomm_patched = True
+
+
+def _patch_slime_actor_group(mod: Any) -> None:
+    _patch_slime_ray_env_module(mod)
 
 
 def _patch_slime_sglang_runtime(mod: Any) -> None:
@@ -272,20 +340,42 @@ def _patch_slime_sglang_runtime(mod: Any) -> None:
     mod._vcomm_patched = True
 
 
+def _wrap_fn_with_exclude_scope(fn: Any) -> Any:
+    if getattr(fn, "_vcomm_excl_wrapped", False):
+        return fn
+
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with exclude_new_comms_scope():
+            return fn(*args, **kwargs)
+
+    _wrapped._vcomm_excl_wrapped = True  # type: ignore[attr-defined]
+    return _wrapped
+
+
 def _patch_slime_weight_sync(mod: Any) -> None:
     if getattr(mod, "_vcomm_patched", False) or not is_vcomm_enabled():
         return
-    orig_conn = getattr(mod, "connect_rollout_engines_from_distributed", None)
-    if not callable(orig_conn):
-        return
+    patched_any = False
+    for fn_name in (
+        "connect_rollout_engines_from_distributed",
+        "update_weights_from_distributed",
+    ):
+        orig_fn = getattr(mod, fn_name, None)
+        if callable(orig_fn):
+            setattr(mod, fn_name, _wrap_fn_with_exclude_scope(orig_fn))
+            patched_any = True
 
-    @wraps(orig_conn)
-    def _wrapped_conn(*args: Any, **kwargs: Any) -> Any:
-        with exclude_new_comms_scope():
-            return orig_conn(*args, **kwargs)
+    uw_cls = getattr(mod, "UpdateWeightFromDistributed", None)
+    if uw_cls is not None:
+        for m_name in ("connect_rollout_engines", "update_weights"):
+            orig_m = getattr(uw_cls, m_name, None)
+            if callable(orig_m):
+                setattr(uw_cls, m_name, _wrap_fn_with_exclude_scope(orig_m))
+                patched_any = True
 
-    mod.connect_rollout_engines_from_distributed = _wrapped_conn
-    mod._vcomm_patched = True
+    if patched_any:
+        mod._vcomm_patched = True
 
 
 def _should_toggle_sglang_vcomm(recv_req: Any) -> bool:
@@ -333,18 +423,15 @@ def _patch_sglang_release_resume_cls(cls: Any) -> bool:
 def _patch_sglang_init_weight_group_cls(cls: Any) -> bool:
     if cls is None or getattr(cls, "_vcomm_patched_wg", False) or not is_vcomm_enabled():
         return False
-    orig_init_wg = getattr(cls, "init_weights_update_group", None)
-    if not callable(orig_init_wg):
-        return False
-
-    @wraps(orig_init_wg)
-    def _wrapped_init_wg(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with exclude_new_comms_scope():
-            return orig_init_wg(self, *args, **kwargs)
-
-    cls.init_weights_update_group = _wrapped_init_wg
-    cls._vcomm_patched_wg = True
-    return True
+    patched = False
+    for m_name in ("init_weights_update_group", "update_weights_from_distributed"):
+        orig_m = getattr(cls, m_name, None)
+        if callable(orig_m):
+            setattr(cls, m_name, _wrap_fn_with_exclude_scope(orig_m))
+            patched = True
+    if patched:
+        cls._vcomm_patched_wg = True
+    return patched
 
 
 def _try_patch_loaded_targets() -> None:
@@ -356,9 +443,10 @@ def _try_patch_loaded_targets() -> None:
     if m is not None:
         _patch_slime_actor_module(m)
 
-    m = sys.modules.get("slime.ray.actor_group")
-    if m is not None:
-        _patch_slime_actor_group(m)
+    for ray_mod_name in ("slime.ray.utils", "slime.ray.actor_group", "slime.ray.placement_group"):
+        m = sys.modules.get(ray_mod_name)
+        if m is not None:
+            _patch_slime_ray_env_module(m)
 
     m = sys.modules.get("slime.backends.sglang_utils.runtime")
     if m is not None:
@@ -448,7 +536,12 @@ def auto_activate() -> bool:
         return False
 
     os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
+    os.environ.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
     os.environ.setdefault("SLIME_DESTROY_WORLD_PROCESS_GROUP", "0")
+    vcomm_home = os.environ.get("VCOMM_HOME", "/opt/vcomm")
+    if (Path(vcomm_home) / "include" / "nccl.h").is_file():
+        os.environ.setdefault("EP_NCCL_ROOT_DIR", vcomm_home)
+    _sync_expandable_segments_alloc_conf(os.environ)
     try:
         enable_deepep_hook()
     except Exception:

@@ -100,7 +100,13 @@ def get_process_vcomm_manager() -> VCommColocatedManager:
 
 
 def build_chained_ld_preload(existing_preload: str = "", vcomm_lib_dir: Optional[str] = None) -> str:
-    """Keep `torch_memory_saver` FIRST (if present), followed by `libvcomm_pg_hook.so` and `libnccl.so.2.32.7`."""
+    """Keep `torch_memory_saver` and system/RDMA preload shims BEFORE `libvcomm_pg_hook.so` and `libnccl.so.2.32.7`.
+
+    IMPORTANT: `libvcomm_pg_hook.so` interposes `dlsym()`. Any external preload shim (such as Tencent H20's
+    `/opt/rdma-fork-fix/fix_fork_unneeded.so`) that calls `dlsym(RTLD_NEXT, ...)` MUST appear BEFORE
+    `libvcomm_pg_hook.so` in `LD_PRELOAD`; otherwise `rdlsym(RTLD_NEXT, ...)` invoked from `libvcomm_pg_hook.so`
+    searches after `libvcomm_pg_hook.so` and resolves back to the shim itself, causing infinite recursion / SIGSEGV!
+    """
     pkg_dir = Path(__file__).resolve().parent
     lib_dir = Path(vcomm_lib_dir or os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"))
     hook_cands = [
@@ -129,7 +135,7 @@ def build_chained_ld_preload(existing_preload: str = "", vcomm_lib_dir: Optional
                 other_items.append(item)
 
     vcomm_items = [p for p in (hook_so, nccl_so) if p]
-    ordered = tms_items + vcomm_items + other_items
+    ordered = tms_items + other_items + vcomm_items
     return ":".join(ordered)
 
 

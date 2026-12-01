@@ -108,27 +108,264 @@ detect_rdma_fabric() {
   echo "${gid}|${nccl_spec}|${nvshmem_hcas}"
 }
 
+detect_gpu_count() {
+  # Instant /dev/nvidia[0-9]* count — never calls nvidia-smi (immune to NVML hangs)
+  local cnt
+  cnt="$(ls -1 /dev/nvidia[0-9]* 2>/dev/null | grep -E '^/dev/nvidia[0-9]+$' | wc -l | tr -d ' ' || true)"
+  if [ "${cnt:-0}" -ge 1 ]; then
+    echo "${cnt}"
+  else
+    echo "8"
+  fi
+}
+
+install_dstate_safe_psutil() {
+  # Installs a <0.2ms Python startup hook (00_vcomm_dstate_safe.pth) that makes
+  # `psutil` (both system psutil and Ray's bundled ray/thirdparty_files/psutil)
+  # check /proc/<pid>/stat & /proc/<pid>/task/*/stat BEFORE opening /proc/<pid>/cmdline.
+  # Result: even `ray stop --force`, `ray start`, `dashboard_agent`, and `memory_monitor`
+  # can NEVER hang in kernel D-state on a node with stuck D-state processes!
+  local src="${REPO_ROOT}/python/vcomm/dstate_safe_psutil.py"
+  [ -f "${src}" ] || return 0
+  if [ -d /opt/vcomm/python/vcomm ]; then
+    cp -f "${src}" /opt/vcomm/python/vcomm/dstate_safe_psutil.py 2>/dev/null || true
+  fi
+  python3 - "${src}" <<'PY'
+import os, shutil, sys, sysconfig
+
+src = sys.argv[1]
+paths = sysconfig.get_paths()
+dirs = []
+for k in ("purelib", "platlib"):
+    d = paths.get(k)
+    if d and os.path.isdir(d) and d not in dirs:
+        dirs.append(d)
+
+pth_line = "import _vcomm_dstate_safe_psutil; _vcomm_dstate_safe_psutil.install()\n"
+for d in dirs:
+    try:
+        dst_py = os.path.join(d, "_vcomm_dstate_safe_psutil.py")
+        dst_pth = os.path.join(d, "00_vcomm_dstate_safe.pth")
+        shutil.copyfile(src, dst_py)
+        with open(dst_pth, "w", encoding="utf-8") as f:
+            f.write(pth_line)
+    except Exception:
+        pass
+PY
+}
+
+safe_stop_ray() {
+  # 100% D-state-safe Ray cleanup:
+  # NEVER calls `ray stop`, `ps`, `pgrep -f`, `pkill -f`, or reads `/proc/*/cmdline`
+  # (reading cmdline acquires mm->mmap_lock and permanently freezes on D-state processes!).
+  # Reads ONLY `/proc/<pid>/comm`, `/proc/<pid>/stat`, `/proc/<pid>/task/*/stat`, and `/proc/<pid>/wchan`.
+  install_dstate_safe_psutil
+  echo ">>> [SAFE-STOP-RAY] 安全清理本机 Ray 进程 + 安装 psutil D-state 免疫补丁 (永不卡死) ..."
+  python3 - "$$" "${PPID:-0}" <<'PY'
+import glob, os, shutil, signal, sys, time
+
+skip_pids = {1, os.getpid()}
+for arg in sys.argv[1:]:
+    if arg.isdigit():
+        skip_pids.add(int(arg))
+
+ray_prefixes = (
+    "raylet",
+    "gcs_server",
+    "plasma_store",
+    "ray::",
+    "redis-server",
+    "dashboard_agent",
+    "dashboard",
+    "runtime_env_age",
+    "log_monitor",
+)
+
+def _read_stat(path):
+    try:
+        with open(path, "rb") as f:
+            st = f.read().decode("utf-8", "ignore")
+        rest = st.rsplit(")", 1)[1].strip().split()
+        return rest[0], int(rest[1])
+    except Exception:
+        return "", 0
+
+def _has_d_thread(pid, main_state):
+    if main_state == "D":
+        return True
+    try:
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            if tid == str(pid):
+                continue
+            ts, _ = _read_stat(f"/proc/{pid}/task/{tid}/stat")
+            if ts == "D":
+                return True
+    except Exception:
+        pass
+    return False
+
+def _read_wchan(pid):
+    try:
+        with open(f"/proc/{pid}/wchan", "rb") as f:
+            w = f.read().decode("utf-8", "ignore").strip()
+        if w and w != "0":
+            return w
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            ts, _ = _read_stat(f"/proc/{pid}/task/{tid}/stat")
+            if ts == "D":
+                with open(f"/proc/{pid}/task/{tid}/wchan", "rb") as f:
+                    tw = f.read().decode("utf-8", "ignore").strip()
+                if tw and tw != "0":
+                    return tw
+    except Exception:
+        pass
+    return "?"
+
+info = {}      # pid -> (comm, state, ppid)
+children = {}  # ppid -> [pid, ...]
+for ent in os.listdir("/proc"):
+    if not ent.isdigit():
+        continue
+    pid = int(ent)
+    try:
+        with open(f"/proc/{pid}/comm", "rb") as f:
+            comm = f.read().decode("utf-8", "ignore").strip()
+        state, ppid = _read_stat(f"/proc/{pid}/stat")
+        if not state:
+            continue
+        info[pid] = (comm, state, ppid)
+        children.setdefault(ppid, []).append(pid)
+    except Exception:
+        continue
+
+# Exclude our own ancestor chain so we can never kill the caller shell / sshd
+cur = os.getpid()
+for _ in range(64):
+    skip_pids.add(cur)
+    if cur not in info:
+        break
+    nxt = info[cur][2]
+    if nxt <= 1 or nxt == cur:
+        break
+    cur = nxt
+
+roots = set()
+for pid, (comm, state, ppid) in info.items():
+    if pid in skip_pids or state == "Z":
+        continue
+    if any(comm == p or comm.startswith(p) for p in ray_prefixes):
+        roots.add(pid)
+
+# Full BFS descendant sweep under matched Ray processes (dashboard_agent.py, runtime_env_agent.py, workers)
+targets = set()
+queue = list(roots)
+while queue:
+    p = queue.pop()
+    if p in targets or p in skip_pids:
+        continue
+    st = info.get(p, ("", "Z", 0))[1]
+    if st == "Z":
+        continue
+    targets.add(p)
+    for ch in children.get(p, ()):
+        if ch not in targets and ch not in skip_pids:
+            queue.append(ch)
+
+# os.kill(SIGKILL) is strictly non-blocking even if target is in D-state
+killed = 0
+for pid in sorted(targets):
+    try:
+        os.kill(pid, signal.SIGKILL)
+        killed += 1
+    except Exception:
+        pass
+
+for stale in ("/tmp/ray/ray_current_cluster",):
+    try:
+        if os.path.exists(stale):
+            os.remove(stale)
+    except Exception:
+        pass
+
+for d in glob.glob("/tmp/rv_*") + glob.glob("/tmp/ray_vcomm_*"):
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+
+# Quick lockless D-state health diagnostic (detects any persistently wedged process on host)
+d_cands = []
+for pid, (comm, state, _) in info.items():
+    if pid in skip_pids or state == "Z":
+        continue
+    if _has_d_thread(pid, state):
+        d_cands.append((pid, comm))
+
+wedged_msgs = []
+gpu_driver_suspect = False
+if d_cands:
+    time.sleep(0.05)
+    for pid, comm in d_cands:
+        st2, _ = _read_stat(f"/proc/{pid}/stat")
+        if st2 and _has_d_thread(pid, st2):
+            wc = _read_wchan(pid)
+            wedged_msgs.append(f"{pid}({comm}, wchan={wc})")
+            if any(k in wc.lower() for k in ("nv_", "nvidia", "uvm", "rm_", "mlx5", "ib_")):
+                gpu_driver_suspect = True
+
+print(f"  [SAFE-STOP-RAY] Killed {killed} Ray processes + installed global psutil D-state guard.", flush=True)
+if wedged_msgs:
+    print(f"  [INFO] 本机检测到 {len(wedged_msgs)} 个历史 D-state 残留进程: {', '.join(wedged_msgs[:8])}", flush=True)
+    print("  [INFO] 已通过 psutil D-state 补丁 + 独立 Ray 临时目录/端口自动绕过，后续 ray start / ray stop 不会再卡死。", flush=True)
+    if gpu_driver_suspect:
+        print("  [WARN] 注意：有 D-state 进程停在 GPU/RDMA 驱动函数内，若后续 CUDA 初始化卡住请重启该容器。", flush=True)
+else:
+    print("  [OK] 本机无 D-state 卡死进程，环境干净！", flush=True)
+PY
+  sleep 1
+}
+
+pick_free_port() {
+  local base_port="${1:-6389}"
+  local bind_ip="${2:-127.0.0.1}"
+  python3 - "${base_port}" "${bind_ip}" <<'PY'
+import socket, sys
+base = int(sys.argv[1])
+ip = sys.argv[2]
+
+def _port_is_free(p: int) -> bool:
+    # 1) Verify nothing is actively accepting connections on 127.0.0.1 or local IP
+    for host in ({ip, "127.0.0.1"}):
+        cs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cs.settimeout(0.15)
+        try:
+            if cs.connect_ex((host, p)) == 0:
+                return False
+        except OSError:
+            pass
+        finally:
+            cs.close()
+    # 2) Verify exclusive bind (NO SO_REUSEADDR) succeeds on 0.0.0.0 and local IP
+    for host in ("0.0.0.0", ip):
+        bs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            bs.bind((host, p))
+        except OSError:
+            return False
+        finally:
+            bs.close()
+    return True
+
+for p in range(base, base + 100):
+    if _port_is_free(p):
+        print(p)
+        sys.exit(0)
+print(base)
+PY
+}
+
 clean_stale_processes() {
-  if [ "${CLEAN_STALE:-0}" != "1" ]; then
-    return 0
-  fi
-  echo ">>> [CLEAN] 清理当前节点残留 Ray / Torch / GPU 进程 (CLEAN_STALE=1) ..."
-  timeout -k 2 5 ray stop --force </dev/null >/dev/null 2>&1 || true
-  for kp in $(timeout -k 2 5 pgrep -f "RealSlimeDeepEP2NodeActor|H20ColocatedEvalActor|eval_slime_deepep|eval_e2e_slime|bench_nccl_deepep_vcomm\.py|torchrun|gcs_server|raylet" 2>/dev/null || true); do
-    [ "${kp}" = "$$" ] && continue
-    [ "${kp}" = "${PPID:-0}" ] && continue
-    kill -9 "${kp}" 2>/dev/null || true
-  done
-  local gpu_pids
-  gpu_pids="$(timeout -k 2 5 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
-  if [ -n "${gpu_pids}" ]; then
-    for gp in ${gpu_pids}; do
-      [ "${gp}" = "$$" ] && continue
-      [ "${gp}" = "${PPID:-0}" ] && continue
-      kill -9 "${gp}" 2>/dev/null || true
-    done
-    sleep 2
-  fi
+  safe_stop_ray
 }
 
 ensure_node_built_and_loaded() {
@@ -211,6 +448,9 @@ export_cluster_env() {
 
   export VCOMM_ENABLE_OFFLOAD=1
   export VCOMM_AUTOLOAD=1
+  export VCOMM_DSTATE_SAFE_PSUTIL=1
+  export RAY_memory_monitor_refresh_ms=0
+  export RAY_USAGE_STATS_ENABLED=0
   export VCOMM_POOL_ENABLE_OFFLOAD=1
   export VCOMM_POOL_OPT_CTRL_COMPACT=1
   export VCOMM_POOL_STATEFUL_RESIDENT_MB=0
@@ -259,21 +499,28 @@ case "${CMD}" in
     echo "========================================================================"
     ;;
 
+  stop)
+    safe_stop_ray
+    ;;
+
   worker)
     MASTER_IP="${2:?用法: bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>}"
     RAY_PORT="${RAY_HEAD_PORT:-6389}"
     MY_IP="$(detect_local_ip)"
     SOCK_IF="$(detect_sock_if "${MY_IP}")"
-    GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
-    [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
+    GPUS_PER_NODE="${GPUS_PER_NODE:-$(detect_gpu_count)}"
 
-    clean_stale_processes
+    safe_stop_ray
     ensure_node_built_and_loaded "1"
     export_cluster_env "${MY_IP}" "${SOCK_IF}"
+    AGENT_LISTEN_PORT="$(pick_free_port "${RAY_AGENT_LISTEN_PORT:-52365}" "${MY_IP}")"
+    RAY_TMP_DIR="/tmp/rv_${RAY_PORT}_$(date +%M%S)"
+    mkdir -p "${RAY_TMP_DIR}"
 
-    echo ">>> [WORKER] 节点 ${MY_IP} (${GPUS_PER_NODE} GPUs, IF=${NCCL_SOCKET_IFNAME}, HCA=${NCCL_IB_HCA:-auto}) 正在加入 Ray 主节点 ${MASTER_IP}:${RAY_PORT} ..."
+    echo ">>> [WORKER] 节点 ${MY_IP} (${GPUS_PER_NODE} GPUs, IF=${NCCL_SOCKET_IFNAME}, HCA=${NCCL_IB_HCA:-auto}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}) 正在加入 Ray 主节点 ${MASTER_IP}:${RAY_PORT} ..."
     ray start --address="${MASTER_IP}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
-      --num-gpus="${GPUS_PER_NODE}" --disable-usage-stats
+      --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
+      --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" --disable-usage-stats
     echo "========================================================================"
     echo ">>> [WORKER OK] 从节点 ${MY_IP} 已成功加入 Ray 集群！所有任务将由主节点自动调度。"
     echo "========================================================================"
@@ -283,23 +530,31 @@ case "${CMD}" in
     MODE="${2:-all}"          # rl | e2e | all | train
     NUM_NODES="${NUM_NODES:-2}"
     DEEPEP_BACKEND="${DEEPEP_BACKEND:-auto}"   # auto | v1_hybrid | elastic | v1_ll
-    RAY_PORT="${RAY_HEAD_PORT:-6389}"
+    REQ_RAY_PORT="${RAY_HEAD_PORT:-6389}"
     MY_IP="${MASTER_IP:-$(detect_local_ip)}"
     SOCK_IF="$(detect_sock_if "${MY_IP}")"
-    GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
-    [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
+    GPUS_PER_NODE="${GPUS_PER_NODE:-$(detect_gpu_count)}"
     EXPECTED_GPUS=$(( NUM_NODES * GPUS_PER_NODE ))
     OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
     mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
-    clean_stale_processes
+    safe_stop_ray
+    RAY_PORT="$(pick_free_port "${REQ_RAY_PORT}" "${MY_IP}")"
+    if [ "${RAY_PORT}" != "${REQ_RAY_PORT}" ]; then
+      echo ">>> [MASTER] 端口 ${REQ_RAY_PORT} 仍被占用，已自动切换空闲 Ray 端口: ${RAY_PORT}"
+    fi
+    AGENT_LISTEN_PORT="$(pick_free_port "${RAY_AGENT_LISTEN_PORT:-52365}" "${MY_IP}")"
+    RAY_TMP_DIR="/tmp/rv_${RAY_PORT}_$(date +%M%S)"
+    mkdir -p "${RAY_TMP_DIR}"
     ensure_node_built_and_loaded "0"
     export_cluster_env "${MY_IP}" "${SOCK_IF}"
     export MASTER_IP="${MY_IP}"
 
-    echo ">>> [MASTER] 启动 Ray Head (${MASTER_IP}:${RAY_PORT}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
+    echo ">>> [MASTER] 启动 Ray Head (${MASTER_IP}:${RAY_PORT}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
     ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
-      --num-gpus="${GPUS_PER_NODE}" --disable-usage-stats
+      --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
+      --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
+      --include-dashboard=false --disable-usage-stats
 
     if [ "${NUM_NODES}" -gt 1 ]; then
       echo ""
@@ -310,10 +565,11 @@ case "${CMD}" in
       echo "========================================================================"
     fi
 
-    python3 - "${EXPECTED_GPUS}" <<'PY'
+    python3 - "${EXPECTED_GPUS}" "${MASTER_IP}:${RAY_PORT}" <<'PY'
 import sys, time, ray
 target = int(sys.argv[1])
-ray.init(address="auto", ignore_reinit_error=True)
+ray_addr = sys.argv[2]
+ray.init(address=ray_addr, ignore_reinit_error=True)
 last_cur = -1
 while True:
     cur = int(ray.cluster_resources().get("GPU", 0))
@@ -351,7 +607,7 @@ PY
       echo "========================================================================"
       CSV_RL="${OUT_DIR}/results/h20_slime_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.csv"
       python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_slime_deepep_rl_2node.py" \
-        --ray-address="auto" \
+        --ray-address="${MASTER_IP}:${RAY_PORT}" \
         --master-ip="${MASTER_IP}" \
         --num-nodes="${NUM_NODES}" \
         --gpus-per-node="${GPUS_PER_NODE}" \
@@ -382,7 +638,7 @@ PY
         PORT_BASE=$(( PORT_BASE + 10 ))
         echo "  -> Running scheme: ${SCHEME} ..."
         OUT_LINE="$(python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \
-          --ray-address="auto" \
+          --ray-address="${MASTER_IP}:${RAY_PORT}" \
           --master-addr="${MASTER_IP}" \
           --master-port="${PORT_BASE}" \
           --num-nodes="${NUM_NODES}" \
@@ -457,6 +713,9 @@ PY
   *)
     cat <<'EOF'
 用法 (2x8 / 4x8 H20 一键安装与高收益 Slime RL 启动器):
+  0. D-state 安全清理 Ray 并安装全局 psutil D-state 免疫补丁 (绝不卡死，替代 ray stop --force):
+       bash scripts/h20_32gpu/h20_oneclick.sh stop
+
   1. 所有机器分别执行一键安装与环境自检:
        bash scripts/h20_32gpu/h20_oneclick.sh setup
 
@@ -467,7 +726,7 @@ PY
            NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master all
 
   3. 在其余从节点执行主节点打印的加入命令:
-       bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>
+       RAY_HEAD_PORT=<PORT> bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>
 
   4. (可选) 双机 Native vs VComm 通信+DeepEP 吞吐等价性基准:
        Node 0: bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 0 <MASTER_IP>

@@ -411,7 +411,8 @@ ensure_node_built_and_loaded() {
 for pkg in ("ray", "torch_memory_saver", "slime", "deep_ep"):
     try:
         m = __import__(pkg)
-        print(f"  [PY-OK] {pkg}: {getattr(m, \"__version__\", getattr(m, \"__file__\", \"ok\"))}")
+        val = getattr(m, "__version__", None) or getattr(m, "__file__", "ok")
+        print(f"  [PY-OK] {pkg}: {val}")
     except Exception as e:
         print(f"  [PY-INFO] {pkg}: not installed ({e})")
 '

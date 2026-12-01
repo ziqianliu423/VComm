@@ -466,6 +466,7 @@ export_cluster_env() {
   export NCCL_NET_GDR_LEVEL=SYS
   export NCCL_NET_PLUGIN=none
   export NCCL_MNNVL_ENABLE=0
+  export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
   export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${sock_if}}"
   export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${sock_if}}"
   export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-${det_gid}}"
@@ -538,31 +539,39 @@ case "${CMD}" in
     OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
     mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
-    safe_stop_ray
-    RAY_PORT="$(pick_free_port "${REQ_RAY_PORT}" "${MY_IP}")"
-    if [ "${RAY_PORT}" != "${REQ_RAY_PORT}" ]; then
-      echo ">>> [MASTER] 端口 ${REQ_RAY_PORT} 仍被占用，已自动切换空闲 Ray 端口: ${RAY_PORT}"
-    fi
-    AGENT_LISTEN_PORT="$(pick_free_port "${RAY_AGENT_LISTEN_PORT:-52365}" "${MY_IP}")"
-    RAY_TMP_DIR="/tmp/rv_${RAY_PORT}_$(date +%M%S)"
-    mkdir -p "${RAY_TMP_DIR}"
-    ensure_node_built_and_loaded "0"
-    export_cluster_env "${MY_IP}" "${SOCK_IF}"
-    export MASTER_IP="${MY_IP}"
+    if [ "${REUSE_RAY:-0}" = "1" ]; then
+      RAY_PORT="${REQ_RAY_PORT}"
+      ensure_node_built_and_loaded "0"
+      export_cluster_env "${MY_IP}" "${SOCK_IF}"
+      export MASTER_IP="${MY_IP}"
+      echo ">>> [MASTER] REUSE_RAY=1：直接复用现有 Ray 集群 (${MASTER_IP}:${RAY_PORT})，无需重启从节点 ..."
+    else
+      safe_stop_ray
+      RAY_PORT="$(pick_free_port "${REQ_RAY_PORT}" "${MY_IP}")"
+      if [ "${RAY_PORT}" != "${REQ_RAY_PORT}" ]; then
+        echo ">>> [MASTER] 端口 ${REQ_RAY_PORT} 仍被占用，已自动切换空闲 Ray 端口: ${RAY_PORT}"
+      fi
+      AGENT_LISTEN_PORT="$(pick_free_port "${RAY_AGENT_LISTEN_PORT:-52365}" "${MY_IP}")"
+      RAY_TMP_DIR="/tmp/rv_${RAY_PORT}_$(date +%M%S)"
+      mkdir -p "${RAY_TMP_DIR}"
+      ensure_node_built_and_loaded "0"
+      export_cluster_env "${MY_IP}" "${SOCK_IF}"
+      export MASTER_IP="${MY_IP}"
 
-    echo ">>> [MASTER] 启动 Ray Head (${MASTER_IP}:${RAY_PORT}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
-    ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
-      --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
-      --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
-      --include-dashboard=false --disable-usage-stats
+      echo ">>> [MASTER] 启动 Ray Head (${MASTER_IP}:${RAY_PORT}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
+      ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
+        --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
+        --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
+        --include-dashboard=false --disable-usage-stats
 
-    if [ "${NUM_NODES}" -gt 1 ]; then
-      echo ""
-      echo "========================================================================"
-      echo ">>> Ray Head 已启动！请在另外 $((NUM_NODES - 1)) 台 H20 从节点执行下面这一行命令："
-      echo "------------------------------------------------------------------------"
-      echo "cd ${REPO_ROOT} && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/h20_oneclick.sh worker ${MASTER_IP}"
-      echo "========================================================================"
+      if [ "${NUM_NODES}" -gt 1 ]; then
+        echo ""
+        echo "========================================================================"
+        echo ">>> Ray Head 已启动！请在另外 $((NUM_NODES - 1)) 台 H20 从节点执行下面这一行命令："
+        echo "------------------------------------------------------------------------"
+        echo "cd ${REPO_ROOT} && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/h20_oneclick.sh worker ${MASTER_IP}"
+        echo "========================================================================"
+      fi
     fi
 
     python3 - "${EXPECTED_GPUS}" "${MASTER_IP}:${RAY_PORT}" <<'PY'

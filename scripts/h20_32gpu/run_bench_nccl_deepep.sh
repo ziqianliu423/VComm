@@ -89,23 +89,27 @@ if [ -n "${BOND_LIST}" ]; then
   NVSHMEM_HCAS="$(echo "${BOND_LIST}" | awk '{printf "%s%s:1", (NR>1?",":""), $1}')"
 fi
 
-# Automatically release any leftover GPU compute & Ray/Torch processes before benchmarking
-echo ">>> [CLEAN] 清理残留 GPU / Ray / Torch 进程 ..."
-ray stop --force >/dev/null 2>&1 || true
-for kp in $(pgrep -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep_vcomm\.py|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true); do
-  [ "${kp}" = "$$" ] && continue
-  [ "${kp}" = "${PPID:-0}" ] && continue
-  kill -9 "${kp}" 2>/dev/null || true
-done
-GPU_PIDS="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
-if [ -n "${GPU_PIDS}" ]; then
-  echo "  [CLEAN] 释放残留 GPU 进程: $(echo "${GPU_PIDS}" | tr '\n' ' ')"
-  for gp in ${GPU_PIDS}; do
-    [ "${gp}" = "$$" ] && continue
-    [ "${gp}" = "${PPID:-0}" ] && continue
-    kill -9 "${gp}" 2>/dev/null || true
+# Optional cleanup of leftover processes (disabled by default to avoid hanging on ray/nvidia-smi;
+# pass SKIP_CLEAN=0 to enable a bounded non-blocking cleanup)
+SKIP_CLEAN="${SKIP_CLEAN:-1}"
+if [ "${SKIP_CLEAN}" = "0" ]; then
+  echo ">>> [CLEAN] 清理残留 GPU / Ray / Torch 进程 ..."
+  timeout 5 env VCOMM_AUTOLOAD=0 ray stop --force >/dev/null 2>&1 || true
+  for kp in $(pgrep -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep_vcomm\.py|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true); do
+    [ "${kp}" = "$$" ] && continue
+    [ "${kp}" = "${PPID:-0}" ] && continue
+    kill -9 "${kp}" 2>/dev/null || true
   done
-  sleep 2
+  GPU_PIDS="$(timeout 5 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
+  if [ -n "${GPU_PIDS}" ]; then
+    echo "  [CLEAN] 释放残留 GPU 进程: $(echo "${GPU_PIDS}" | tr '\n' ' ')"
+    for gp in ${GPU_PIDS}; do
+      [ "${gp}" = "$$" ] && continue
+      [ "${gp}" = "${PPID:-0}" ] && continue
+      kill -9 "${gp}" 2>/dev/null || true
+    done
+    sleep 2
+  fi
 fi
 
 # Ensure libvcomm_pool.so & libvcomm_pg_hook.so are up-to-date

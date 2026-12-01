@@ -1475,6 +1475,12 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
             num_topk,
             min(num_experts, int(round(num_experts * (1.0 - (1.0 - float(num_topk) / num_experts) ** bsz)))),
         )
+        m_exp = max(1, min(bsz, int(round(float(bsz * num_topk) / float(e_act)))))
+        h_exp = h_dec[:m_exp]
+        gu_rows = e_act * (2 * local_moe_inter)
+        gu_elems = gu_rows * h
+        dn_rows = e_act * local_moe_inter
+        dn_elems = dn_rows * h
 
         def _one_decode_step() -> None:
             full_i = 0
@@ -1516,16 +1522,11 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
                 _ = F.linear(h_dec, w_sh)
                 off += shared_elems
 
-                # Routed active experts GEMMs (chunked <= 32 experts per cuBLAS call)
-                rem_e = e_act
-                while rem_e > 0:
-                    blk_e = min(rem_e, 32)
-                    blk_rows = blk_e * per_exp_rows
-                    blk_elems = blk_rows * h
-                    w_exp = rollout_wt[off : off + blk_elems].view(blk_rows, h)
-                    _ = F.linear(h_dec, w_exp)
-                    off += blk_elems
-                    rem_e -= blk_e
+                # Routed active experts GroupedGEMM-equivalent (`gate_up` + `down` reading 100% of `e_act` weights)
+                w_gu = rollout_wt[off : off + gu_elems].view(gu_rows, h)
+                _ = F.linear(h_exp, w_gu)
+                w_dn = rollout_wt[off + gu_elems : off + gu_elems + dn_elems].view(dn_rows, h)
+                _ = F.linear(h_exp, w_dn)
 
         _one_decode_step()
         torch.cuda.synchronize(device)

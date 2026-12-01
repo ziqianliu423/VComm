@@ -982,6 +982,14 @@ def run_tp1_rollout_kv_benchmark(
         h_dec = torch.randn((bsz, hidden_size), dtype=torch.bfloat16, device=device)
         # Expected distinct active experts per layer at batch size `bsz` (128 experts, Top-8)
         e_act = max(num_topk, min(num_experts, int(round(num_experts * (1.0 - (1.0 - float(num_topk) / num_experts) ** bsz)))))
+        # Exact GroupedGEMM token count per active expert (`bsz * top_k` routed pairs across `e_act` experts,
+        # avoiding artificial `bsz * e_act` dense FLOPs hitting H20's 148 TFLOPS compute wall + launch steps)
+        m_exp = max(1, min(bsz, int(round(float(bsz * num_topk) / float(e_act)))))
+        h_exp = h_dec[:m_exp]
+        gu_rows = e_act * (2 * moe_inter)
+        gu_elems = gu_rows * hidden_size
+        dn_rows = e_act * moe_inter
+        dn_elems = dn_rows * hidden_size
 
         def _one_decode_step() -> None:
             for l_idx in range(num_layers):
@@ -998,17 +1006,11 @@ def run_tp1_rollout_kv_benchmark(
                     v_e = v_l[:, :, None, :, :].expand(bsz, num_kv_heads, grp, eff_ctx_len, head_dim).reshape(bsz, num_heads, eff_ctx_len, head_dim)
                     _ = F.scaled_dot_product_attention(q_dec, k_e, v_e)
                 e_base = base + attn_elems
-                # Chunk active expert GEMMs into <=16-expert slices (<=36,864 rows) for clean Hopper cuBLASLt paths
-                rem_e = e_act
-                cur_off = e_base
-                while rem_e > 0:
-                    blk_e = min(rem_e, 16)
-                    blk_rows = blk_e * per_exp_cols
-                    blk_elems = blk_rows * hidden_size
-                    w_exp = rollout_tp1_wt[cur_off : cur_off + blk_elems].view(blk_rows, hidden_size)
-                    _ = F.linear(h_dec, w_exp)
-                    cur_off += blk_elems
-                    rem_e -= blk_e
+                # Two fused GroupedGEMM-equivalent launches (`gate_up` + `down`) reading 100% of `e_act` expert weights
+                w_gu = rollout_tp1_wt[e_base : e_base + gu_elems].view(gu_rows, hidden_size)
+                _ = F.linear(h_exp, w_gu)
+                w_dn = rollout_tp1_wt[e_base + gu_elems : e_base + gu_elems + dn_elems].view(dn_rows, hidden_size)
+                _ = F.linear(h_exp, w_dn)
 
         for _ in range(1):
             _one_decode_step()
@@ -2548,8 +2550,8 @@ def main() -> None:
             "num_topk": 8,
             "train_tp": 4,
             "rollout_tp": 1,
-            "rollout_ctx_len": 16384,
-            "trajectories_per_gpu": 16,
+            "rollout_ctx_len": 32768,
+            "trajectories_per_gpu": 32,
         }
         model_display = "Qwen3-30B-A3B"
     for k, dv in arch_defaults.items():

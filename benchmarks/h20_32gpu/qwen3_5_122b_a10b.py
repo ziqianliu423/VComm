@@ -696,7 +696,10 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         return out_tokens
 
     def _run_local_experts_sparse(self, recv_x: torch.Tensor, recv_topk_idx: torch.Tensor) -> torch.Tensor:
-        out_tokens = torch.zeros_like(recv_x)
+        # Seed from `recv_x` (not zeros_like) so the autograd edge to the DeepEP dispatch Fn always
+        # exists: EP ranks that receive ZERO tokens must still run the collective DeepEP combine in
+        # backward, otherwise every other rank hangs ("DeepEP timeout check failed").
+        out_tokens = recv_x * 0
         for le_idx, expert in enumerate(self.experts):
             tok_idx = (recv_topk_idx == le_idx).any(dim=-1).nonzero(as_tuple=True)[0]
             if tok_idx.numel() > 0:

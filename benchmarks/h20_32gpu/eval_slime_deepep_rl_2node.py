@@ -484,7 +484,13 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 
     def _run_local_experts_sparse(self, recv_x: torch.Tensor, recv_topk_idx: torch.Tensor) -> torch.Tensor:
         """Exact sparse per-expert dispatch for fast 48-layer Qwen3-30B-A3B forward/backward."""
-        out_tokens = torch.zeros_like(recv_x)
+        # IMPORTANT: seed the accumulator FROM `recv_x` (not `zeros_like`) so the autograd edge
+        # to `_V1NormalDispatchFn` / `_ElasticDispatchFn` always exists. With random-init weights
+        # the router often collapses onto a few experts, so whole EP ranks receive ZERO tokens;
+        # with `zeros_like` their recv_x had no differentiable consumer, autograd pruned the
+        # dispatch node and those ranks SKIPPED the collective DeepEP combine in backward while
+        # every other rank waited in it -> "DeepEP timeout check failed" -> unspecified launch failure.
+        out_tokens = recv_x * 0
         for le_idx, expert in enumerate(self.experts):
             tok_idx = (recv_topk_idx == le_idx).any(dim=-1).nonzero(as_tuple=True)[0]
             if tok_idx.numel() > 0:

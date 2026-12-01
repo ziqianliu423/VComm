@@ -110,14 +110,14 @@ detect_rdma_fabric() {
 
 clean_stale_processes() {
   echo ">>> [CLEAN] 清理当前节点残留 Ray / Torch / GPU 进程 ..."
-  ray stop --force >/dev/null 2>&1 || true
+  timeout 10 ray stop --force >/dev/null 2>&1 || true
   for kp in $(pgrep -f "RealSlimeDeepEP2NodeActor|H20ColocatedEvalActor|eval_slime_deepep|eval_e2e_slime|bench_nccl_deepep_vcomm\.py|torchrun|gcs_server|raylet" 2>/dev/null || true); do
     [ "${kp}" = "$$" ] && continue
     [ "${kp}" = "${PPID:-0}" ] && continue
     kill -9 "${kp}" 2>/dev/null || true
   done
   local gpu_pids
-  gpu_pids="$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
+  gpu_pids="$(timeout 8 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
   if [ -n "${gpu_pids}" ]; then
     for gp in ${gpu_pids}; do
       [ "${gp}" = "$$" ] && continue
@@ -323,25 +323,43 @@ while True:
 print(f"  [OK] 全部 {cur}/{target} 张 H20 GPU 已在线！", flush=True)
 PY
 
+    if [ "${NUM_NODES}" -ge 4 ]; then
+      MODEL_ARCH="${MODEL_ARCH:-qwen3_5_122b_a10b}"
+      MODEL_NAME="${MODEL_NAME:-Qwen3.5-122B-A10B}"
+      ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-4}"
+      ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
+      TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
+      MAX_RESP_LEN="${MAX_RESP_LEN:-32768}"
+    else
+      MODEL_ARCH="${MODEL_ARCH:-qwen3_30b_a3b}"
+      MODEL_NAME="${MODEL_NAME:-Qwen3-30B-A3B}"
+      ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
+      ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-16384}"
+      TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-16}"
+      MAX_RESP_LEN="${MAX_RESP_LEN:-16384}"
+    fi
+
     if [ "${MODE}" = "rl" ] || [ "${MODE}" = "all" ]; then
       echo ""
       echo "========================================================================"
-      echo ">>> [1] 运行真实 THUDM/slime + Qwen3-30B-A3B + DeepEP + VComm (High-Gain Long-CoT GRPO)"
+      echo ">>> [1] 运行真实 THUDM/slime + ${MODEL_NAME} (${MODEL_ARCH}) + DeepEP + VComm (High-Gain Long-CoT GRPO)"
       echo "========================================================================"
-      CSV_RL="${OUT_DIR}/results/h20_slime_high_gain_${NUM_NODES}x${GPUS_PER_NODE}.csv"
+      CSV_RL="${OUT_DIR}/results/h20_slime_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.csv"
       python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_slime_deepep_rl_2node.py" \
         --ray-address="auto" \
         --master-ip="${MASTER_IP}" \
         --num-nodes="${NUM_NODES}" \
         --gpus-per-node="${GPUS_PER_NODE}" \
         --deepep-backend="${DEEPEP_BACKEND}" \
+        --model-arch="${MODEL_ARCH}" \
+        --rollout-tp="${ROLLOUT_TP_SIZE}" \
         --profile="${RL_PROFILE:-h20_high_gain}" \
         --nvl-mb="${NVL_MB:-1536}" \
         --rdma-mb="${RDMA_MB:-3072}" \
         --rollout-gpu-util="${ROLLOUT_GPU_UTIL:-0.90}" \
         --rollout-runtime-mb="${ROLLOUT_RUNTIME_MB:-15872}" \
-        --rollout-ctx-len="${ROLLOUT_CTX_LEN:-16384}" \
-        --trajectories-per-gpu="${TRAJECTORIES_PER_GPU:-16}" \
+        --rollout-ctx-len="${ROLLOUT_CTX_LEN}" \
+        --trajectories-per-gpu="${TRAJECTORIES_PER_GPU}" \
         --steps="${STEPS:-3}" \
         --out-csv="${CSV_RL}"
     fi
@@ -349,9 +367,9 @@ PY
     if [ "${MODE}" = "e2e" ] || [ "${MODE}" = "all" ]; then
       echo ""
       echo "========================================================================"
-      echo ">>> [2] 运行双向共置 RL 端到端对比 (No-Offload vs Full_Teardown vs VCommPool_Full)"
+      echo ">>> [2] 运行双向共置 RL 端到端对比 (${MODEL_NAME}: No-Offload vs Full_Teardown vs VCommPool_Full)"
       echo "========================================================================"
-      E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
+      E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
       rm -f "${E2E_LOG}"
       PORT_BASE=29610
       for SCHEME in No-Offload Full_Teardown VCommPool_Full; do
@@ -363,25 +381,26 @@ PY
           --master-port="${PORT_BASE}" \
           --num-nodes="${NUM_NODES}" \
           --gpus-per-node="${GPUS_PER_NODE}" \
-          --model-name="${MODEL_NAME:-Qwen3-30B-A3B}" \
+          --model-name="${MODEL_NAME}" \
           --scheme="${SCHEME}" \
           --steps="${E2E_STEPS:-4}" \
           --num-prompts="${NUM_PROMPTS:-32}" \
           --group-size="${GROUP_SIZE:-8}" \
-          --max-resp-len="${MAX_RESP_LEN:-16384}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
+          --max-resp-len="${MAX_RESP_LEN}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
         echo "${OUT_LINE#JSON_E2E_SUMMARY,}" >> "${E2E_LOG}"
       done
 
-      python3 - "${E2E_LOG}" <<'PY'
+      python3 - "${E2E_LOG}" "${NUM_NODES}x${GPUS_PER_NODE}" <<'PY'
 import json, sys
 from pathlib import Path
 
 rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+cluster_lbl = sys.argv[2]
 base_no = next((r for r in rows if r["scheme"] == "No-Offload"), rows[0])
 base_td = next((r for r in rows if r["scheme"] == "Full_Teardown"), rows[0])
 
 print("\n" + "=" * 114)
-print(f"=== [2x8 H20 E2E RL SUMMARY] Model={rows[0]['model']} | Long-CoT Online GRPO ===")
+print(f"=== [{cluster_lbl} H20 E2E RL SUMMARY] Model={rows[0]['model']} | Long-CoT Online GRPO ===")
 print(f"{'Scheme':<18} | {'E2E tok/s':>11} | {'vs NoOff':>9} | {'vs Teardn':>9} | {'Avail KV':>9} | {'Waves':>6} | {'Roll(s)':>8} | {'Switch+Graph(s)':>15}")
 print("-" * 114)
 for r in rows:
@@ -429,14 +448,17 @@ PY
 
   *)
     cat <<'EOF'
-用法 (2x8 H20 一键安装与高收益 Slime RL 启动器):
-  1. 两台机器分别执行一键安装与环境自检:
+用法 (2x8 / 4x8 H20 一键安装与高收益 Slime RL 启动器):
+  1. 所有机器分别执行一键安装与环境自检:
        bash scripts/h20_32gpu/h20_oneclick.sh setup
 
   2. 在主节点 (Node 0) 启动 (支持 rl | e2e | all | train):
-       bash scripts/h20_32gpu/h20_oneclick.sh master all
+       - 2x8 H20 (默认 Qwen3-30B-A3B):
+           bash scripts/h20_32gpu/h20_oneclick.sh master all
+       - 4x8 H20 (自动启用精确 Qwen3.5-122B-A10B, TP=2+EP=32+DP=16 <-> Rollout TP=4):
+           NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master all
 
-  3. 在从节点 (Node 1) 执行主节点打印的加入命令:
+  3. 在其余从节点执行主节点打印的加入命令:
        bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>
 
   4. (可选) 双机 Native vs VComm 通信+DeepEP 吞吐等价性基准:

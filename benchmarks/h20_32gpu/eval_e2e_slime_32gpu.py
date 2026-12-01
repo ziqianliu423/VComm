@@ -94,6 +94,39 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "rollout_rdma_mb": 2048,
         "kv_bytes_per_tok_per_gpu": int(94 * 2 * 4 * 64 * 2 / 8),  # BF16 KV sharded across rollout_tp=8
     },
+    "Qwen3.5-122B-A10B": {
+        "is_moe": True,
+        "is_hybrid_qwen3_5": True,
+        "num_layers": 48,
+        "full_attention_interval": 4,
+        "hidden_size": 3072,
+        "num_heads": 32,
+        "num_kv_heads": 2,
+        "head_dim": 256,
+        "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128,
+        "linear_num_value_heads": 64,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 256,
+        "top_k": 8,
+        "moe_inter_size": 1024,
+        "shared_expert_inter_size": 1024,
+        "tp": 2,
+        "pp": 1,
+        "ep": 32,
+        "rollout_tp": 4,
+        "model_bf16_gib": 227.45,
+        "rollout_ws_gib": 15.5,
+        "train_nvl_mb": 1536,
+        "train_rdma_mb": 3072,
+        "rollout_nvl_mb": 512,
+        "rollout_rdma_mb": 1536,
+        # 12 Full-Attn layers (1 KV head/rank under TP=4, hd=256, K+V, BF16 = 12 KiB/tok)
+        "kv_bytes_per_tok_per_gpu": int(12 * 2 * 1 * 256 * 2),
+        # 36 Gated DeltaNet layers (16 V heads/rank under TP=4, 128x128 FP32 SSM + conv1d rolling state = 36.6 MiB/seq)
+        "deltanet_state_bytes_per_seq": int(36 * 16 * 128 * 128 * 4 + 36 * 3072 * 3 * 2),
+    },
     "Qwen3-30B-A3B": {
         "is_moe": True,
         "num_layers": 48,
@@ -178,32 +211,90 @@ class _TpAllReduceAutograd(torch.autograd.Function):
 
 
 class ShardedTransformerLayer(nn.Module):
-    """TP + PP + EP sharded MoE or Dense Transformer block running real DeepEP + NCCL."""
+    """TP + PP + EP sharded MoE, Hybrid Qwen3.5 (DeltaNet+GatedAttn), or Dense Transformer block running real DeepEP + NCCL."""
 
-    def __init__(self, prof: Dict[str, Any], tp_size: int, ep_size: int, device: torch.device) -> None:
+    def __init__(self, prof: Dict[str, Any], tp_size: int, ep_size: int, device: torch.device, layer_idx: int = 0) -> None:
         super().__init__()
         self.is_moe = bool(prof["is_moe"])
+        self.is_hybrid_qwen3_5 = bool(prof.get("is_hybrid_qwen3_5", False))
+        self.layer_idx = layer_idx
         h = int(prof["hidden_size"])
         self.hidden_size = h
         self.tp_size = max(1, tp_size)
-        q_dim = max(64, (int(prof["num_heads"]) * int(prof["head_dim"])) // self.tp_size)
-        kv_dim = max(64, (int(prof["num_kv_heads"]) * int(prof["head_dim"])) // max(1, min(self.tp_size, int(prof["num_kv_heads"]))))
-
         self.ln1 = nn.RMSNorm(h, eps=1e-6, device=device, dtype=torch.bfloat16)
-        self.q_proj = nn.Linear(h, q_dim, bias=False, device=device, dtype=torch.bfloat16)
-        self.k_proj = nn.Linear(h, kv_dim, bias=False, device=device, dtype=torch.bfloat16)
-        self.v_proj = nn.Linear(h, kv_dim, bias=False, device=device, dtype=torch.bfloat16)
-        self.o_proj = nn.Linear(q_dim, h, bias=False, device=device, dtype=torch.bfloat16)
         self.ln2 = nn.RMSNorm(h, eps=1e-6, device=device, dtype=torch.bfloat16)
+
+        full_interval = int(prof.get("full_attention_interval", 4))
+        self.is_linear_attn = self.is_hybrid_qwen3_5 and ((layer_idx + 1) % full_interval != 0)
+
+        if self.is_linear_attn:
+            # Exact Qwen3.5-122B-A10B Gated DeltaNet linear-attention projections (TP-sharded)
+            self.lin_nk = max(1, int(prof["linear_num_key_heads"]) // self.tp_size)
+            self.lin_nv = max(1, int(prof["linear_num_value_heads"]) // self.tp_size)
+            self.lin_dk = int(prof["linear_key_head_dim"])
+            self.lin_dv = int(prof["linear_value_head_dim"])
+            self.lin_conv_k = int(prof["linear_conv_kernel_dim"])
+            self.lin_key_dim = self.lin_nk * self.lin_dk
+            self.lin_val_dim = self.lin_nv * self.lin_dv
+            self.lin_conv_dim = 2 * self.lin_key_dim + self.lin_val_dim
+            self.in_proj_qkv = nn.Linear(h, self.lin_conv_dim, bias=False, device=device, dtype=torch.bfloat16)
+            self.in_proj_z = nn.Linear(h, self.lin_val_dim, bias=False, device=device, dtype=torch.bfloat16)
+            self.in_proj_b = nn.Linear(h, self.lin_nv, bias=False, device=device, dtype=torch.bfloat16)
+            self.in_proj_a = nn.Linear(h, self.lin_nv, bias=False, device=device, dtype=torch.bfloat16)
+            self.conv1d = nn.Conv1d(
+                self.lin_conv_dim,
+                self.lin_conv_dim,
+                kernel_size=self.lin_conv_k,
+                groups=self.lin_conv_dim,
+                padding=self.lin_conv_k - 1,
+                bias=False,
+                device=device,
+                dtype=torch.bfloat16,
+            )
+            self.dt_bias = nn.Parameter(torch.ones((self.lin_nv,), device=device, dtype=torch.bfloat16))
+            self.A_log = nn.Parameter(torch.zeros((self.lin_nv,), device=device, dtype=torch.bfloat16))
+            self.lin_norm_w = nn.Parameter(torch.ones((self.lin_dv,), device=device, dtype=torch.bfloat16))
+            self.out_proj = nn.Linear(self.lin_val_dim, h, bias=False, device=device, dtype=torch.bfloat16)
+        else:
+            q_dim = max(64, (int(prof["num_heads"]) * int(prof["head_dim"])) // self.tp_size)
+            kv_dim = max(
+                64,
+                (int(prof["num_kv_heads"]) * int(prof["head_dim"])) // max(1, min(self.tp_size, int(prof["num_kv_heads"]))),
+            )
+            self.q_out_mult = 2 if self.is_hybrid_qwen3_5 else 1
+            self.q_dim = q_dim
+            self.q_proj = nn.Linear(h, q_dim * self.q_out_mult, bias=False, device=device, dtype=torch.bfloat16)
+            self.k_proj = nn.Linear(h, kv_dim, bias=False, device=device, dtype=torch.bfloat16)
+            self.v_proj = nn.Linear(h, kv_dim, bias=False, device=device, dtype=torch.bfloat16)
+            self.o_proj = nn.Linear(q_dim, h, bias=False, device=device, dtype=torch.bfloat16)
+            if self.is_hybrid_qwen3_5:
+                hd = int(prof["head_dim"])
+                self.q_norm = nn.RMSNorm(hd, eps=1e-6, device=device, dtype=torch.bfloat16)
+                self.k_norm = nn.RMSNorm(hd, eps=1e-6, device=device, dtype=torch.bfloat16)
 
         if self.is_moe:
             self.num_experts = max(ep_size, int(prof["num_experts"]))
             self.top_k = int(prof["top_k"])
             self.local_experts = max(1, self.num_experts // max(1, ep_size))
-            inter = max(128, int(prof["moe_inter_size"]) // self.tp_size)
             self.gate = nn.Linear(h, self.num_experts, bias=False, device=device, dtype=torch.bfloat16)
-            self.expert_w1 = nn.Parameter(torch.randn((self.local_experts, h, inter), device=device, dtype=torch.bfloat16) * 0.02)
-            self.expert_w2 = nn.Parameter(torch.randn((self.local_experts, inter, h), device=device, dtype=torch.bfloat16) * 0.02)
+            if self.is_hybrid_qwen3_5:
+                # Exact Qwen3.5-122B-A10B SwiGLU routed experts (EP-sharded, 3 matrices) + Gated Shared Expert (TP-sharded)
+                inter = int(prof["moe_inter_size"])
+                self.expert_gate_up = nn.Parameter(
+                    torch.randn((self.local_experts, h, inter * 2), device=device, dtype=torch.bfloat16) * 0.02
+                )
+                self.expert_down = nn.Parameter(
+                    torch.randn((self.local_experts, inter, h), device=device, dtype=torch.bfloat16) * 0.02
+                )
+                sh_inter = max(128, int(prof["shared_expert_inter_size"]) // self.tp_size)
+                self.shared_gate_proj = nn.Linear(h, sh_inter, bias=False, device=device, dtype=torch.bfloat16)
+                self.shared_up_proj = nn.Linear(h, sh_inter, bias=False, device=device, dtype=torch.bfloat16)
+                self.shared_down_proj = nn.Linear(sh_inter, h, bias=False, device=device, dtype=torch.bfloat16)
+                self.shared_expert_gate = nn.Linear(h, 1, bias=False, device=device, dtype=torch.bfloat16)
+            else:
+                inter = max(128, int(prof["moe_inter_size"]) // self.tp_size)
+                self.expert_w1 = nn.Parameter(torch.randn((self.local_experts, h, inter), device=device, dtype=torch.bfloat16) * 0.02)
+                self.expert_w2 = nn.Parameter(torch.randn((self.local_experts, inter, h), device=device, dtype=torch.bfloat16) * 0.02)
         else:
             inter = max(256, int(prof["ffn_inter_size"]) // self.tp_size)
             self.up_proj = nn.Linear(h, inter, bias=False, device=device, dtype=torch.bfloat16)
@@ -213,23 +304,80 @@ class ShardedTransformerLayer(nn.Module):
     def forward_attn(self, x: torch.Tensor, tp_pg: Optional[Any]) -> torch.Tensor:
         n_tok, _ = x.shape
         u = self.ln1(x)
-        q = self.q_proj(u)
-        k = self.k_proj(u)
-        v = self.v_proj(u)
-        # Chunked SDPA over 128-token windows
         win = min(128, n_tok)
-        qh = q.view(-1, win, 1, q.shape[-1]).transpose(1, 2)
-        kh = k.view(-1, win, 1, k.shape[-1]).transpose(1, 2)
-        vh = v.view(-1, win, 1, v.shape[-1]).transpose(1, 2)
-        if qh.shape[-1] != kh.shape[-1]:
-            rep = qh.shape[-1] // kh.shape[-1]
-            kh = kh.repeat(1, 1, 1, rep)
-            vh = vh.repeat(1, 1, 1, rep)
-        attn = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True).transpose(1, 2).reshape(n_tok, -1)
+        if self.is_linear_attn:
+            for _mp in (str(REPO_ROOT / "benchmarks" / "h20_32gpu"), "/opt/vcomm/benchmarks/h20_32gpu"):
+                if os.path.isdir(_mp) and _mp not in sys.path:
+                    sys.path.insert(0, _mp)
+            from qwen3_5_122b_a10b import torch_chunk_gated_delta_rule
+
+            u_b = u.view(-1, win, self.hidden_size)
+            bsz, seqlen, _ = u_b.shape
+            mixed = self.in_proj_qkv(u_b).transpose(1, 2)
+            mixed = F.silu(self.conv1d(mixed)[..., :seqlen]).transpose(1, 2)
+            q, k, v = torch.split(mixed, [self.lin_key_dim, self.lin_key_dim, self.lin_val_dim], dim=-1)
+            q = q.view(bsz, seqlen, self.lin_nk, self.lin_dk)
+            k = k.view(bsz, seqlen, self.lin_nk, self.lin_dk)
+            v = v.view(bsz, seqlen, self.lin_nv, self.lin_dv)
+            z = self.in_proj_z(u_b).view(bsz, seqlen, self.lin_nv, self.lin_dv)
+            beta = self.in_proj_b(u_b).float().sigmoid()
+            g = -self.A_log.float().exp() * F.softplus(self.in_proj_a(u_b).float() + self.dt_bias.float())
+            rep = self.lin_nv // self.lin_nk
+            if rep > 1:
+                q = q.repeat_interleave(rep, dim=2)
+                k = k.repeat_interleave(rep, dim=2)
+            core = torch_chunk_gated_delta_rule(q, k, v, g, beta, chunk_size=64)
+            cf = core.float()
+            normed = (cf * torch.rsqrt(cf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(core.dtype) * self.lin_norm_w
+            gated = (normed.float() * F.silu(z.float())).to(core.dtype).reshape(n_tok, self.lin_val_dim)
+            out = self.out_proj(gated)
+            if tp_pg is not None:
+                out = _TpAllReduceAutograd.apply(out, tp_pg)
+            return x + out
+
+        q_raw = self.q_proj(u)
+        if self.q_out_mult == 2:
+            hd = 256
+            q, gate = torch.chunk(q_raw.view(n_tok, -1, hd * 2), 2, dim=-1)
+            local_nh = q.shape[1]
+            q = self.q_norm(q)
+            gate = gate.reshape(n_tok, self.q_dim)
+            k = self.k_norm(self.k_proj(u).view(n_tok, -1, hd))
+            v = self.v_proj(u).view(n_tok, -1, hd)
+            local_nkv = k.shape[1]
+            qh = q.view(-1, win, local_nh, hd).transpose(1, 2)
+            kh = k.view(-1, win, local_nkv, hd).transpose(1, 2)
+            vh = v.view(-1, win, local_nkv, hd).transpose(1, 2)
+            if local_nh != local_nkv:
+                grp = local_nh // local_nkv
+                kh = kh[:, :, None, :, :].expand(-1, local_nkv, grp, win, hd).reshape(-1, local_nh, win, hd)
+                vh = vh[:, :, None, :, :].expand(-1, local_nkv, grp, win, hd).reshape(-1, local_nh, win, hd)
+            attn = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True).transpose(1, 2).reshape(n_tok, self.q_dim)
+            attn = attn * torch.sigmoid(gate.float()).to(attn.dtype)
+        else:
+            q = q_raw
+            k = self.k_proj(u)
+            v = self.v_proj(u)
+            # Chunked SDPA over 128-token windows
+            qh = q.view(-1, win, 1, q.shape[-1]).transpose(1, 2)
+            kh = k.view(-1, win, 1, k.shape[-1]).transpose(1, 2)
+            vh = v.view(-1, win, 1, v.shape[-1]).transpose(1, 2)
+            if qh.shape[-1] != kh.shape[-1]:
+                rep = qh.shape[-1] // kh.shape[-1]
+                kh = kh.repeat(1, 1, 1, rep)
+                vh = vh.repeat(1, 1, 1, rep)
+            attn = F.scaled_dot_product_attention(qh, kh, vh, is_causal=True).transpose(1, 2).reshape(n_tok, -1)
         out = self.o_proj(attn)
         if tp_pg is not None:
             out = _TpAllReduceAutograd.apply(out, tp_pg)
         return x + out
+
+    def _run_expert0(self, inp: torch.Tensor) -> torch.Tensor:
+        if self.is_hybrid_qwen3_5:
+            gu = inp @ self.expert_gate_up[0]
+            g_part, u_part = torch.chunk(gu, 2, dim=-1)
+            return ((F.silu(g_part) * u_part) @ self.expert_down[0]).to(torch.bfloat16)
+        return (F.silu(inp @ self.expert_w1[0]) @ self.expert_w2[0]).to(torch.bfloat16)
 
     def forward_mlp_or_moe(self, x: torch.Tensor, ep_buf: Any, tp_pg: Optional[Any]) -> torch.Tensor:
         u = self.ln2(x)
@@ -243,6 +391,13 @@ class ShardedTransformerLayer(nn.Module):
         scores = torch.softmax(logits.float(), dim=-1)
         topk_w, topk_idx = torch.topk(scores, k=self.top_k, dim=-1)
         topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+
+        shared_out = None
+        if self.is_hybrid_qwen3_5:
+            sh = self.shared_down_proj(F.silu(self.shared_gate_proj(u)) * self.shared_up_proj(u))
+            if tp_pg is not None:
+                sh = _TpAllReduceAutograd.apply(sh, tp_pg)
+            shared_out = torch.sigmoid(self.shared_expert_gate(u).float()).to(u.dtype) * sh
 
         if ep_buf is not None:
             import deep_ep
@@ -297,18 +452,19 @@ class ShardedTransformerLayer(nn.Module):
             u_anchor = (u.mean() * 0.0 + topk_w.mean() * 0.0).to(recv_x_raw.dtype)
             recv_x = recv_x_raw + u_anchor
             if recv_x.shape[0] > 0:
-                h_mid = F.silu(recv_x @ self.expert_w1[0])
-                exp_out = (h_mid @ self.expert_w2[0]).to(torch.bfloat16)
+                exp_out = self._run_expert0(recv_x)
             else:
                 exp_out = recv_x
             comb_x = _EpCombineAutograd.apply(exp_out, recv_w)
-            if tp_pg is not None:
+            if tp_pg is not None and not self.is_hybrid_qwen3_5:
                 comb_x = _TpAllReduceAutograd.apply(comb_x, tp_pg)
             router_res = topk_w.to(u.dtype).mean(dim=-1, keepdim=True) * u
-            return x + comb_x + 0.01 * (router_res - router_res.detach())
+            total_moe = comb_x + shared_out if shared_out is not None else comb_x
+            return x + total_moe + 0.01 * (router_res - router_res.detach())
         else:
-            h_mid = F.silu(u @ self.expert_w1[0])
-            ffn = h_mid @ self.expert_w2[0]
+            ffn = self._run_expert0(u)
+            if shared_out is not None:
+                ffn = ffn + shared_out
             return x + ffn
 
 
@@ -326,7 +482,7 @@ def maybe_populate_from_safetensors(layers: nn.ModuleList, model_dir: str) -> in
             keys = list(f.keys())
             for l_idx, lyr in enumerate(layers):
                 q_key = f"model.layers.{l_idx}.self_attn.q_proj.weight"
-                if q_key in keys:
+                if q_key in keys and hasattr(lyr, "q_proj"):
                     t = f.get_tensor(q_key).to(dtype=torch.bfloat16)
                     rs = min(lyr.q_proj.weight.shape[0], t.shape[0])
                     cs = min(lyr.q_proj.weight.shape[1], t.shape[1])
@@ -576,12 +732,15 @@ class H20ColocatedEvalActor:
                 nccl_hook.suspend_batch(handles=roll_handles, use_world_barrier=True)
 
         # Build sharded Transformer layers for this PP stage + FP32 optimizer state
-        local_layers_cnt = max(2, int(prof["num_layers"]) // max(1, pp_sz))
+        eff_pp_layers = max(1, pp_sz)
+        if prof.get("is_hybrid_qwen3_5") and self.world_size < 32 and eff_pp_layers < 2:
+            eff_pp_layers = 2  # keep 16-GPU smoke runs within 95.6 GiB HBM; 4x8=32 GPUs runs full 48 layers!
+        local_layers_cnt = max(2, int(prof["num_layers"]) // eff_pp_layers)
         # Only cap instantiated layers during <8-GPU smoke tests; 2x8=16 & 4x8=32 H20 run full depth!
         if self.world_size < 8:
             local_layers_cnt = min(local_layers_cnt, 6)
         layers = nn.ModuleList(
-            [ShardedTransformerLayer(prof, tp_sz, ep_sz, self.device) for _ in range(local_layers_cnt)]
+            [ShardedTransformerLayer(prof, tp_sz, ep_sz, self.device, layer_idx=li) for li in range(local_layers_cnt)]
         )
         maybe_populate_from_safetensors(layers, str(cfg.get("model_path", "")))
         optimizer = torch.optim.AdamW(layers.parameters(), lr=1e-5, foreach=False)
@@ -710,7 +869,7 @@ class H20ColocatedEvalActor:
             rollout_wt_tensor[::1048576].zero_()
             torch.cuda.synchronize()
 
-            # Measure REAL free HBM in Rollout phase & allocate Paged KV Cache!
+            # Measure REAL free HBM in Rollout phase & allocate Paged KV (+ DeltaNet SSM) Cache!
             free_rollout_gib = gpu_free_gib() / float(ranks_per_phys_gpu)
             avail_kv_gib = max(0.5, free_rollout_gib * 0.86)
             block_tokens = 16
@@ -719,7 +878,12 @@ class H20ColocatedEvalActor:
             avg_seq_tok = sum(seq_lengths) / len(seq_lengths)
             rollout_replicas = max(1, self.world_size // roll_tp)
             seqs_per_replica = max(1, total_seqs // rollout_replicas)
-            max_conc_bs = max(1, min(256, int((rollout_kv_blocks * block_tokens) // max(256.0, avg_seq_tok))))
+            deltanet_seq_bytes = int(prof.get("deltanet_state_bytes_per_seq", 0))
+            if deltanet_seq_bytes > 0:
+                seq_cache_bytes = max(4096.0, avg_seq_tok * float(prof["kv_bytes_per_tok_per_gpu"]) + float(deltanet_seq_bytes))
+                max_conc_bs = max(1, min(256, int((avail_kv_gib * (1024 ** 3)) // seq_cache_bytes)))
+            else:
+                max_conc_bs = max(1, min(256, int((rollout_kv_blocks * block_tokens) // max(256.0, avg_seq_tok))))
             rollout_waves = int(math.ceil(seqs_per_replica / float(max_conc_bs)))
             rollout_preemptions = max(0, (rollout_waves - 1) * max(1, max_conc_bs // 6))
 

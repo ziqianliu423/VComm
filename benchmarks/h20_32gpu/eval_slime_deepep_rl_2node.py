@@ -1035,7 +1035,7 @@ def run_tp1_rollout_kv_benchmark(
 class CPUStateOffloader:
     """Pinned-CPU weight & AdamW optimizer state offloader (used when torch_memory_saver is absent)."""
 
-    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer) -> None:
+    def __init__(self, model: nn.Module, optimizer: Any) -> None:
         self.model = model
         self.optimizer = optimizer
         self._cpu_params: Dict[str, torch.Tensor] = {}
@@ -1050,17 +1050,20 @@ class CPUStateOffloader:
             if p.grad is not None:
                 p.grad = None
 
-        for idx, p in enumerate(self.model.parameters()):
-            st = self.optimizer.state.get(p, None)
-            if not st:
-                continue
-            for k, v in list(st.items()):
-                if torch.is_tensor(v) and v.is_cuda:
-                    key = (idx, k)
-                    if key not in self._cpu_opt:
-                        self._cpu_opt[key] = torch.empty_like(v, device="cpu", pin_memory=True)
-                    self._cpu_opt[key].copy_(v, non_blocking=True)
-                    st[k] = torch.empty((0,), dtype=v.dtype, device=v.device)
+        if hasattr(self.optimizer, "offload_state_to_cpu"):
+            self.optimizer.offload_state_to_cpu(self._cpu_opt)
+        else:
+            for idx, p in enumerate(self.model.parameters()):
+                st = self.optimizer.state.get(p, None)
+                if not st:
+                    continue
+                for k, v in list(st.items()):
+                    if torch.is_tensor(v) and v.is_cuda:
+                        key = (idx, k)
+                        if key not in self._cpu_opt:
+                            self._cpu_opt[key] = torch.empty_like(v, device="cpu", pin_memory=True)
+                        self._cpu_opt[key].copy_(v, non_blocking=True)
+                        st[k] = torch.empty((0,), dtype=v.dtype, device=v.device)
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
@@ -1071,17 +1074,20 @@ class CPUStateOffloader:
             gpu_t.copy_(cpu_t, non_blocking=True)
             p.data = gpu_t
 
-        for idx, p in enumerate(self.model.parameters()):
-            st = self.optimizer.state.get(p, None)
-            if not st:
-                continue
-            for k, v in list(st.items()):
-                key = (idx, k)
-                if key in self._cpu_opt:
-                    cpu_v = self._cpu_opt[key]
-                    gpu_v = torch.empty_like(cpu_v, device=device)
-                    gpu_v.copy_(cpu_v, non_blocking=True)
-                    st[k] = gpu_v
+        if hasattr(self.optimizer, "onload_state_to_gpu"):
+            self.optimizer.onload_state_to_gpu(self._cpu_opt, device)
+        else:
+            for idx, p in enumerate(self.model.parameters()):
+                st = self.optimizer.state.get(p, None)
+                if not st:
+                    continue
+                for k, v in list(st.items()):
+                    key = (idx, k)
+                    if key in self._cpu_opt:
+                        cpu_v = self._cpu_opt[key]
+                        gpu_v = torch.empty_like(cpu_v, device=device)
+                        gpu_v.copy_(cpu_v, non_blocking=True)
+                        st[k] = gpu_v
         torch.cuda.synchronize()
 
 
@@ -1150,12 +1156,15 @@ from slime.utils.reloadable_process_group import (  # noqa: E402
 )
 
 
-def _build_orthogonal_groups(rank: int, world_size: int, gpus_per_node: int) -> Dict[str, Any]:
+def _build_orthogonal_groups(
+    rank: int, world_size: int, gpus_per_node: int, tp_size_override: int = 0
+) -> Dict[str, Any]:
     """Create realistic 4D MoE RL groups spanning BOTH intra-node P2P and cross-node RDMA."""
     groups: Dict[str, Any] = {}
 
-    # 1. Pure intra-node NVLink P2P TP groups (tp=4 inside each 8-GPU node)
-    tp_size = min(4, gpus_per_node, world_size)
+    # 1. Pure intra-node NVLink P2P TP groups (tp=4 for Qwen3-30B-A3B, tp=2 for Qwen3.5-122B-A10B)
+    req_tp = tp_size_override if tp_size_override > 0 else 4
+    tp_size = min(req_tp, gpus_per_node, world_size)
     my_tp = None
     for base in range(0, world_size, tp_size):
         sub = list(range(base, min(base + tp_size, world_size)))
@@ -1165,7 +1174,7 @@ def _build_orthogonal_groups(rank: int, world_size: int, gpus_per_node: int) -> 
                 my_tp = g
     groups["tp"] = my_tp
 
-    # 2. Pure cross-node RoCEv2 RDMA PP groups (pairs [r, r + gpus_per_node])
+    # 2. Pure cross-node RoCEv2 RDMA PP groups (across all nodes at identical local GPU index)
     my_pp = None
     if world_size >= 2 * gpus_per_node:
         for local_r in range(gpus_per_node):
@@ -1188,7 +1197,7 @@ def _build_orthogonal_groups(rank: int, world_size: int, gpus_per_node: int) -> 
                 my_dp = g
     groups["dp"] = my_dp if my_dp is not None else dist.new_group(ranks=list(range(world_size)), backend="nccl")
 
-    # 4. Full-cluster EP group (16 GPUs across 2 nodes: NVLink P2P + RoCEv2 RDMA)
+    # 4. Full-cluster EP group (16/32 GPUs across 2/4 nodes: NVLink P2P + RoCEv2 RDMA)
     groups["ep"] = dist.new_group(ranks=list(range(world_size)), backend="nccl")
     return groups
 
@@ -1271,9 +1280,14 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         torch.manual_seed(1234 + dist.get_rank())
         torch.cuda.manual_seed_all(1234 + dist.get_rank())
         self.baseline_hbm_mb = gpu_used_mb()
+        self.model_arch = str(getattr(args, "model_arch", "qwen3_30b_a3b"))
+        self.rollout_tp = int(getattr(args, "rollout_tp", 4 if self.model_arch == "qwen3_5_122b_a10b" else 1))
 
         # 1. Create orthogonal NCCL ProcessGroups (WORLD + TP[P2P] + PP[RDMA] + DP + EP)
-        ortho = _build_orthogonal_groups(rk, ws, gpn)
+        req_train_tp = int(getattr(args, "train_tp", 0))
+        if req_train_tp <= 0:
+            req_train_tp = 2 if self.model_arch == "qwen3_5_122b_a10b" else 4
+        ortho = _build_orthogonal_groups(rk, ws, gpn, tp_size_override=req_train_tp)
         self.tp_group = ortho["tp"]
         self.pp_group = ortho["pp"]
         self.dp_group = ortho["dp"]
@@ -1369,8 +1383,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         torch.cuda.synchronize()
         self.after_deepep_hbm_mb = gpu_used_mb()
 
-        # Prime cuBLAS/cuBLASLt & SDPA workspaces OUTSIDE torch_memory_saver so Rollout GEMMs
-        # never dereference a TMS-paused cuBLAS workspace while Train Actor is asleep!
+        # Prime cuBLAS/cuBLASLt, cuDNN depthwise conv1d, batched TRSM & SDPA workspaces OUTSIDE
+        # torch_memory_saver so Rollout GEMMs/DeltaNet kernels never dereference a TMS-paused workspace!
         with _tms_ctx(self.use_tms), torch.no_grad():
             _pa = torch.ones((16, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
             _pb = torch.ones((16384, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
@@ -1378,72 +1392,185 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             _pq = torch.ones((1, 4, 1, int(args.head_dim)), dtype=torch.bfloat16, device=self.device)
             _pk = torch.ones((1, 4, 64, int(args.head_dim)), dtype=torch.bfloat16, device=self.device)
             _po = F.scaled_dot_product_attention(_pq, _pk, _pk)
+            _cx = torch.ones((1, 64, 64), dtype=torch.bfloat16, device=self.device)
+            _cw = torch.ones((64, 1, 4), dtype=torch.bfloat16, device=self.device)
+            _co = F.conv1d(_cx, _cw, padding=3, groups=64)
+            _te = torch.eye(64, dtype=torch.float32, device=self.device).unsqueeze(0).expand(4, 64, 64).contiguous()
+            _to = torch.linalg.solve_triangular(_te, _te, upper=False, unitriangular=True)
+            _mf = torch.matmul(
+                torch.ones((2, 4, 1, 128), dtype=torch.float32, device=self.device),
+                torch.ones((2, 4, 128, 128), dtype=torch.float32, device=self.device),
+            )
             torch.cuda.synchronize(self.device)
-            del _pa, _pb, _pc, _pq, _pk, _po
+            del _pa, _pb, _pc, _pq, _pk, _po, _cx, _cw, _co, _te, _to, _mf
             torch.cuda.empty_cache()
 
-        # 3. Build Exact Official `Qwen/Qwen3-30B-A3B` Policy Actor directly on GPU (0 GB CPU RAM spike!)
+        # 3. Build Exact Official Zero-Weight Policy Actor directly on GPU (0 GB CPU RAM spike!)
         self.tp_size = dist.get_world_size(group=self.tp_group) if self.tp_group is not None else 1
         self.tp_rank = dist.get_rank(group=self.tp_group) if self.tp_group is not None else 0
+        self.dp_size = dist.get_world_size(group=self.dp_group) if self.dp_group is not None else 1
         self.dp_rank = rk // max(1, self.tp_size)
         self.vocab_size = int(args.vocab_size)
+        self.qwen3_5_cfg: Optional[Dict[str, Any]] = None
+        self.use_dist_fp32_opt = False
 
-        with torch.device(self.device):
-            self.model = Qwen3Moe30BA3BActor(
-                backend_mode=self.backend_mode,
-                vocab_size=self.vocab_size,
-                hidden_size=int(args.hidden_size),
-                moe_intermediate_size=int(args.intermediate_size),
-                num_layers=int(args.num_moe_layers),
-                num_attention_heads=int(args.num_attention_heads),
-                num_key_value_heads=int(args.num_key_value_heads),
-                head_dim=int(args.head_dim),
-                num_experts=self.num_experts,
-                num_topk=int(args.num_topk),
-                max_tokens_per_rank=self.max_tokens,
-                ep_buffer=self.ep_buf,
-                ep_rank=rk,
-                ep_size=ws,
-                tp_group=self.tp_group,
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
-                rms_norm_eps=1e-6,
-                rope_theta=1_000_000.0,
-                num_sms=int(args.num_sms),
-            )
-            self.model.init_weights_fast_gpu(rk)
-
-        self.local_params, self.global_total_params, self.global_active_params = self.model.count_exact_global_params()
-        is_exact_30b_a3b = (
-            int(args.num_moe_layers) == 48
-            and int(args.hidden_size) == 2048
-            and int(args.intermediate_size) == 768
-            and self.num_experts == 128
-            and int(args.num_topk) == 8
-            and int(args.num_attention_heads) == 32
-            and int(args.num_key_value_heads) == 4
-            and int(args.head_dim) == 128
-            and self.vocab_size == 151936
-        )
-        if is_exact_30b_a3b:
-            assert self.global_total_params == QWEN3_30B_A3B_EXACT_TOTAL_PARAMS, (
-                f"Qwen3-30B-A3B total param mismatch: got {self.global_total_params}, "
-                f"expected {QWEN3_30B_A3B_EXACT_TOTAL_PARAMS}"
-            )
-            assert self.global_active_params == QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS, (
-                f"Qwen3-30B-A3B active param mismatch: got {self.global_active_params}, "
-                f"expected {QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS}"
+        if self.model_arch == "qwen3_5_122b_a10b":
+            for _mp in (str(REPO_ROOT / "benchmarks" / "h20_32gpu"), "/opt/vcomm/benchmarks/h20_32gpu"):
+                if os.path.isdir(_mp) and _mp not in sys.path:
+                    sys.path.insert(0, _mp)
+            from qwen3_5_122b_a10b import (
+                DistributedMixedPrecisionFP32AdamW,
+                QWEN3_5_122B_A10B_CONFIG,
+                QWEN3_5_122B_A10B_EXACT_ACTIVE_PARAMS,
+                QWEN3_5_122B_A10B_EXACT_TOTAL_PARAMS,
+                Qwen3_5Moe122BA10BActor,
             )
 
-        self.use_fp32_opt = bool(getattr(args, "mixed_precision_fp32", True) and self.use_tms)
-        if self.use_fp32_opt:
-            # Real Megatron/Slime GRPO training memory: BF16 Ref Policy (4.11 GiB) + FP32 Master (8.22 GiB) + FP32 AdamW (16.44 GiB)
-            self.ref_policy_weights = torch.empty((self.local_params,), dtype=torch.bfloat16, device=self.device)
-            self.ref_policy_weights.fill_(0.01)
-            self.optimizer: Any = MixedPrecisionFP32AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01)
+            self.qwen3_5_cfg = dict(QWEN3_5_122B_A10B_CONFIG)
+            self.qwen3_5_cfg["num_experts"] = self.num_experts
+            self.qwen3_5_cfg["num_hidden_layers"] = int(args.num_moe_layers)
+            self.qwen3_5_cfg["hidden_size"] = int(args.hidden_size)
+            self.qwen3_5_cfg["num_attention_heads"] = int(args.num_attention_heads)
+            self.qwen3_5_cfg["num_key_value_heads"] = int(args.num_key_value_heads)
+            self.qwen3_5_cfg["head_dim"] = int(args.head_dim)
+            self.qwen3_5_cfg["moe_intermediate_size"] = int(args.intermediate_size)
+            self.qwen3_5_cfg["shared_expert_intermediate_size"] = int(args.intermediate_size)
+            self.qwen3_5_cfg["num_experts_per_tok"] = int(args.num_topk)
+            self.qwen3_5_cfg["vocab_size"] = self.vocab_size
+
+            with torch.device(self.device):
+                self.model = Qwen3_5Moe122BA10BActor(
+                    backend_mode=self.backend_mode,
+                    max_tokens_per_rank=self.max_tokens,
+                    ep_buffer=self.ep_buf,
+                    ep_rank=rk,
+                    ep_size=ws,
+                    tp_group=self.tp_group,
+                    tp_rank=self.tp_rank,
+                    tp_size=self.tp_size,
+                    num_sms=int(args.num_sms),
+                    cfg=self.qwen3_5_cfg,
+                    selective_recompute=bool(getattr(args, "selective_recompute", True)),
+                )
+                self.model.init_weights_fast_gpu(rk)
+
+            self.local_params, self.global_total_params, self.global_active_params = self.model.count_exact_global_params()
+            is_exact_122b = (
+                int(args.num_moe_layers) == 48
+                and int(args.hidden_size) == 3072
+                and int(args.intermediate_size) == 1024
+                and self.num_experts == 256
+                and int(args.num_topk) == 8
+                and int(args.num_attention_heads) == 32
+                and int(args.num_key_value_heads) == 2
+                and int(args.head_dim) == 256
+                and self.vocab_size == 248320
+            )
+            if is_exact_122b:
+                assert self.global_total_params == QWEN3_5_122B_A10B_EXACT_TOTAL_PARAMS, (
+                    f"Qwen3.5-122B-A10B total param mismatch: got {self.global_total_params}, "
+                    f"expected {QWEN3_5_122B_A10B_EXACT_TOTAL_PARAMS}"
+                )
+                assert self.global_active_params == QWEN3_5_122B_A10B_EXACT_ACTIVE_PARAMS, (
+                    f"Qwen3.5-122B-A10B active param mismatch: got {self.global_active_params}, "
+                    f"expected {QWEN3_5_122B_A10B_EXACT_ACTIVE_PARAMS}"
+                )
+
+            _, total_hbm_b = torch.cuda.mem_get_info(self.device)
+            total_hbm_gib = total_hbm_b / float(1024 ** 3)
+            # Estimate Megatron Distributed FP32 Optimizer HBM (`experts` local + `non-experts` / DP)
+            est_exp_params = sum(p.numel() for n, p in self.model.named_parameters() if ".mlp.experts." in n)
+            est_nonexp_params = self.local_params - est_exp_params
+            est_opt_params = est_exp_params + (est_nonexp_params // max(1, self.dp_size))
+            est_wt_gib = (self.local_params * 2.0) / float(1024 ** 3)
+            est_dist_fp32_gib = (est_opt_params * 12.0) / float(1024 ** 3)
+            cur_comm_gib = self.after_deepep_hbm_mb / 1024.0
+            # Require safe peak headroom (weights + grads + dist FP32 opt + comm + 8 GiB margin < total HBM)
+            can_fit_dist_fp32 = (cur_comm_gib + est_wt_gib * 2.0 + est_dist_fp32_gib + 8.0) < total_hbm_gib
+
+            self.use_fp32_opt = bool(getattr(args, "mixed_precision_fp32", True) and can_fit_dist_fp32)
+            if self.use_fp32_opt:
+                self.use_dist_fp32_opt = True
+                # Keep GPU Ref Policy when HBM >= 120 GiB (H20-141GB); on H20-96GB use Slime `--offload-ref` style
+                if (cur_comm_gib + est_wt_gib * 3.0 + est_dist_fp32_gib + 10.0) < total_hbm_gib:
+                    self.ref_policy_weights = torch.empty((self.local_params,), dtype=torch.bfloat16, device=self.device)
+                    self.ref_policy_weights.fill_(0.01)
+                else:
+                    self.ref_policy_weights = None
+                self.optimizer = DistributedMixedPrecisionFP32AdamW(
+                    self.model.named_parameters(),
+                    dp_group=self.dp_group,
+                    tp_group=self.tp_group,
+                    lr=2e-4,
+                    weight_decay=0.01,
+                )
+            else:
+                if rk == 0:
+                    print(
+                        f"  [INFO] Qwen3.5-122B-A10B on {ws} GPUs ({total_hbm_gib:.1f} GiB/GPU): "
+                        f"est Dist-FP32 peak={cur_comm_gib + est_wt_gib * 2.0 + est_dist_fp32_gib:.1f} GiB; "
+                        f"using BF16 AdamW so 16-GPU runs fit cleanly (32 GPUs uses full Dist-FP32 Master+AdamW).",
+                        flush=True,
+                    )
+                self.ref_policy_weights = None
+                self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01, foreach=False)
         else:
-            self.ref_policy_weights = None
-            self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01, foreach=False)
+            with torch.device(self.device):
+                self.model = Qwen3Moe30BA3BActor(
+                    backend_mode=self.backend_mode,
+                    vocab_size=self.vocab_size,
+                    hidden_size=int(args.hidden_size),
+                    moe_intermediate_size=int(args.intermediate_size),
+                    num_layers=int(args.num_moe_layers),
+                    num_attention_heads=int(args.num_attention_heads),
+                    num_key_value_heads=int(args.num_key_value_heads),
+                    head_dim=int(args.head_dim),
+                    num_experts=self.num_experts,
+                    num_topk=int(args.num_topk),
+                    max_tokens_per_rank=self.max_tokens,
+                    ep_buffer=self.ep_buf,
+                    ep_rank=rk,
+                    ep_size=ws,
+                    tp_group=self.tp_group,
+                    tp_rank=self.tp_rank,
+                    tp_size=self.tp_size,
+                    rms_norm_eps=1e-6,
+                    rope_theta=1_000_000.0,
+                    num_sms=int(args.num_sms),
+                )
+                self.model.init_weights_fast_gpu(rk)
+
+            self.local_params, self.global_total_params, self.global_active_params = self.model.count_exact_global_params()
+            is_exact_30b_a3b = (
+                int(args.num_moe_layers) == 48
+                and int(args.hidden_size) == 2048
+                and int(args.intermediate_size) == 768
+                and self.num_experts == 128
+                and int(args.num_topk) == 8
+                and int(args.num_attention_heads) == 32
+                and int(args.num_key_value_heads) == 4
+                and int(args.head_dim) == 128
+                and self.vocab_size == 151936
+            )
+            if is_exact_30b_a3b:
+                assert self.global_total_params == QWEN3_30B_A3B_EXACT_TOTAL_PARAMS, (
+                    f"Qwen3-30B-A3B total param mismatch: got {self.global_total_params}, "
+                    f"expected {QWEN3_30B_A3B_EXACT_TOTAL_PARAMS}"
+                )
+                assert self.global_active_params == QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS, (
+                    f"Qwen3-30B-A3B active param mismatch: got {self.global_active_params}, "
+                    f"expected {QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS}"
+                )
+
+            self.use_fp32_opt = bool(getattr(args, "mixed_precision_fp32", True) and self.use_tms)
+            if self.use_fp32_opt:
+                # Real Megatron/Slime GRPO training memory: BF16 Ref Policy (4.11 GiB) + FP32 Master (8.22 GiB) + FP32 AdamW (16.44 GiB)
+                self.ref_policy_weights = torch.empty((self.local_params,), dtype=torch.bfloat16, device=self.device)
+                self.ref_policy_weights.fill_(0.01)
+                self.optimizer = MixedPrecisionFP32AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01)
+            else:
+                self.ref_policy_weights = None
+                self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01, foreach=False)
 
         # Synchronized seed per DP group so all TP ranks process identical input sequences!
         g_tok = torch.Generator(device=self.device)
@@ -1456,20 +1583,26 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         loss0.backward()
         del init_tokens, logits0, aux0, loss0
         torch.cuda.empty_cache()
-        expert_grad_norm = 0.0
-        for name, p in self.model.named_parameters():
-            if p.grad is not None:
-                if ".mlp.experts." not in name:
-                    if self.tp_group is not None and (".q_norm." in name or ".k_norm." in name):
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
-                else:
-                    expert_grad_norm += float(p.grad.float().norm().item())
-        assert expert_grad_norm > 0.0, f"Expert gradients through real DeepEP ({self.backend_mode}) were zero!"
-        if self.use_fp32_opt:
-            self.optimizer.step(max_grad_norm=1.0)
+        if self.use_dist_fp32_opt:
+            expert_grad_norm = float(self.optimizer.step(max_grad_norm=1.0))
+            assert expert_grad_norm > 0.0, f"Expert gradients through real DeepEP ({self.backend_mode}) were zero!"
         else:
-            self.optimizer.step()
+            expert_grad_norm = 0.0
+            for name, p in self.model.named_parameters():
+                if p.grad is not None:
+                    if ".mlp.experts." not in name:
+                        if self.tp_group is not None and any(
+                            k in name for k in (".q_norm.", ".k_norm.", ".linear_attn.norm.")
+                        ):
+                            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
+                    else:
+                        expert_grad_norm += float(p.grad.float().norm().item())
+            assert expert_grad_norm > 0.0, f"Expert gradients through real DeepEP ({self.backend_mode}) were zero!"
+            if self.use_fp32_opt:
+                self.optimizer.step(max_grad_norm=1.0)
+            else:
+                self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
@@ -1488,7 +1621,7 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             ).contiguous()
             self.static_out = torch.empty_like(self.static_x)
 
-            self.moe_layer0: Qwen3MoeSparseMoeBlock = self.model.layers[0].mlp  # type: ignore
+            self.moe_layer0: Any = self.model.layers[0].mlp
             self.graph_experts = nn.ModuleList(
                 [
                     Qwen3MoeMLP(int(args.hidden_size), int(args.intermediate_size)).to(self.device)
@@ -1558,24 +1691,43 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.nccl_stats_init = vcomm.slime_integration.get_process_vcomm_manager().nccl_hook.get_mem_stats()
 
         if rk == 0:
+            if self.model_arch == "qwen3_5_122b_a10b":
+                arch_desc = (
+                    f"Exact Qwen3.5-122B-A10B (48L Hybrid 3:1 = 36x GatedDeltaNet[16QK/64V d=128 k=4] + "
+                    f"12x GatedAttn[{args.num_attention_heads}Q/{args.num_key_value_heads}KV hd={args.head_dim} "
+                    f"QK-Norm+PartialRoPE0.25], H={args.hidden_size}, "
+                    f"{self.num_experts}E Top-{args.num_topk}+1Shared inter={args.intermediate_size}, V={self.vocab_size} untied)"
+                )
+                opt_desc = (
+                    f"Dist-FP32 Master+AdamW (DP{self.dp_size} sharded"
+                    f"{'+Ref' if self.ref_policy_weights is not None else ', Ref-CPU-Offload'})"
+                    if self.use_dist_fp32_opt
+                    else "BF16 AdamW"
+                )
+            else:
+                arch_desc = (
+                    f"Exact Qwen3-30B-A3B ({args.num_moe_layers}L, H={args.hidden_size}, "
+                    f"{args.num_attention_heads}Q/{args.num_key_value_heads}KV hd={args.head_dim} QK-Norm+RoPE(1e6), "
+                    f"{self.num_experts}E Top-{args.num_topk} moe_inter={args.intermediate_size}, V={self.vocab_size} untied)"
+                )
+                opt_desc = "FP32 Master+AdamW+Ref" if self.use_fp32_opt else "BF16 AdamW"
+            pp_sz_lbl = dist.get_world_size(group=self.pp_group) if self.pp_group is not None else 1
+            roll_wt_gib = (self.global_total_params * 2.0 / float(max(1, self.rollout_tp))) / float(1024 ** 3)
             print(
                 f"\n================================================================================\n"
                 f"=== [Real THUDM/slime + Real DeepEP ({self.backend_mode}) + VComm Full-Stack RL] ===\n"
                 f"  World Size       : {ws} GPUs ({ws // gpn} nodes x {gpn} GPUs/node)\n"
-                f"  Model Arch       : Exact Qwen3-30B-A3B ({args.num_moe_layers}L, H={args.hidden_size}, "
-                f"{args.num_attention_heads}Q/{args.num_key_value_heads}KV hd={args.head_dim} QK-Norm+RoPE(1e6), "
-                f"{self.num_experts}E Top-{args.num_topk} moe_inter={args.intermediate_size}, V={self.vocab_size} untied)\n"
+                f"  Model Arch       : {arch_desc}\n"
                 f"  Exact Param Count: Total={self.global_total_params / 1e9:.2f}B ({self.global_total_params:,}) | "
                 f"Active={self.global_active_params / 1e9:.2f}B/tok ({self.global_active_params:,}) | "
                 f"Local/GPU={self.local_params / 1e9:.2f}B\n"
-                f"  Asymmetric Setup : Train TP={self.tp_size}+EP={ws}+DP={ws // self.tp_size} "
-                f"({'FP32 Master+AdamW+Ref' if self.use_fp32_opt else 'BF16 AdamW'}) <-> "
-                f"Rollout TP=1 ({self.global_total_params * 2 / (1024**3):.2f} GiB wt/GPU, util={args.rollout_gpu_util:.2f}, ctx={args.rollout_ctx_len})\n"
+                f"  Asymmetric Setup : Train TP={self.tp_size}+EP={ws}+DP={self.dp_size} ({opt_desc}) <-> "
+                f"Rollout TP={self.rollout_tp} ({roll_wt_gib:.2f} GiB wt/GPU, util={args.rollout_gpu_util:.2f}, ctx={args.rollout_ctx_len})\n"
                 f"  Weight Offloader : {'torch_memory_saver (TMS)' if self.use_tms else 'Pinned-CPU Offloader'}\n"
-                f"  NCCL Groups      : WORLD({ws}) + TP({self.tp_size}, NVLink P2P) + PP(2, RDMA) + DP({ws // self.tp_size}) + EP({ws}) + WeightSync(excluded)\n"
+                f"  NCCL Groups      : WORLD({ws}) + TP({self.tp_size}, NVLink P2P) + PP({pp_sz_lbl}, RDMA) + DP({self.dp_size}) + EP({ws}) + WeightSync(excluded)\n"
                 f"  CUDA Graph Mode  : {self.graph_mode}\n"
                 f"  HBM Breakdown    : Base={self.baseline_hbm_mb:.1f} MB -> +NCCL={self.after_nccl_hbm_mb:.1f} MB"
-                f" -> +DeepEP={self.after_deepep_hbm_mb:.1f} MB -> +Actor+Opt+Ref+Graph={self.active_full_hbm_mb:.1f} MB\n"
+                f" -> +DeepEP={self.after_deepep_hbm_mb:.1f} MB -> +Actor+Opt+Graph={self.active_full_hbm_mb:.1f} MB\n"
                 f"  VComm-NCCL Stats : {json.dumps(self.nccl_stats_init)}\n"
                 f"  VComm-DeepEP     : {json.dumps(self.ep_stats_init)}\n"
                 f"================================================================================\n",
@@ -1662,25 +1814,41 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         return self._last_wake
 
     def train(self, rollout_id: int, rollout_data_ref: Any = None, *extra_args: Any, **extra_kwargs: Any) -> Dict[str, Any]:
-        # 1. Asymmetric Colocated Rollout Phase (Qwen3-30B-A3B TP=1, 56.9 GiB wt/GPU) WHILE Train Actor is ASLEEP!
+        # 1. Asymmetric Colocated Rollout Phase WHILE Train Actor is ASLEEP!
         with _tms_ctx(self.use_tms), torch.no_grad():
-            rollout_info = run_tp1_rollout_kv_benchmark(
-                device=self.device,
-                global_total_params=self.global_total_params,
-                num_layers=int(self.args.num_moe_layers),
-                num_heads=int(self.args.num_attention_heads),
-                num_kv_heads=int(self.args.num_key_value_heads),
-                head_dim=int(self.args.head_dim),
-                hidden_size=int(self.args.hidden_size),
-                moe_inter=int(self.args.intermediate_size),
-                num_experts=self.num_experts,
-                num_topk=int(self.args.num_topk),
-                rollout_gpu_util=float(self.args.rollout_gpu_util),
-                rollout_runtime_mb=int(self.args.rollout_runtime_mb),
-                ctx_len=int(self.args.rollout_ctx_len),
-                vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
-                trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 16)),
-            )
+            if self.model_arch == "qwen3_5_122b_a10b":
+                from qwen3_5_122b_a10b import run_qwen3_5_122b_rollout_kv_benchmark
+
+                assert self.qwen3_5_cfg is not None
+                rollout_info = run_qwen3_5_122b_rollout_kv_benchmark(
+                    device=self.device,
+                    global_total_params=self.global_total_params,
+                    cfg=self.qwen3_5_cfg,
+                    rollout_tp=self.rollout_tp,
+                    rollout_gpu_util=float(self.args.rollout_gpu_util),
+                    rollout_runtime_mb=int(self.args.rollout_runtime_mb),
+                    ctx_len=int(self.args.rollout_ctx_len),
+                    vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
+                    trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 32)),
+                )
+            else:
+                rollout_info = run_tp1_rollout_kv_benchmark(
+                    device=self.device,
+                    global_total_params=self.global_total_params,
+                    num_layers=int(self.args.num_moe_layers),
+                    num_heads=int(self.args.num_attention_heads),
+                    num_kv_heads=int(self.args.num_key_value_heads),
+                    head_dim=int(self.args.head_dim),
+                    hidden_size=int(self.args.hidden_size),
+                    moe_inter=int(self.args.intermediate_size),
+                    num_experts=self.num_experts,
+                    num_topk=int(self.args.num_topk),
+                    rollout_gpu_util=float(self.args.rollout_gpu_util),
+                    rollout_runtime_mb=int(self.args.rollout_runtime_mb),
+                    ctx_len=int(self.args.rollout_ctx_len),
+                    vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
+                    trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 16)),
+                )
 
         # 2. Wake up Slime Actor via VComm
         wake_info = self.wake_up()
@@ -1732,7 +1900,7 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             del fresh_x, got, ref
         assert graph_err == 0.0, f"Slime Step {rollout_id}: CUDA Graph replay mismatch={graph_err}!"
 
-        # 4. Run 2 inner GRPO policy optimization steps through EXACT Qwen3-30B-A3B (DeepEP + TP + DP + AdamW)!
+        # 4. Run 2 inner GRPO policy optimization steps through EXACT Policy Actor (DeepEP + TP + DP + AdamW)!
         g_tok = torch.Generator(device=self.device)
         g_tok.manual_seed(2026 + rollout_id * 100 + self.dp_rank)
         tokens = torch.randint(
@@ -1755,16 +1923,21 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             total_loss = pg_loss + 0.002 * aux_loss
             total_loss.backward()
             del logits, aux_loss, pg_loss, total_loss
-            for name, p in self.model.named_parameters():
-                if p.grad is not None and ".mlp.experts." not in name:
-                    if self.tp_group is not None and (".q_norm." in name or ".k_norm." in name):
-                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
-                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
-            if self.use_fp32_opt:
+            if self.use_dist_fp32_opt:
                 self.optimizer.step(max_grad_norm=1.0)
             else:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
-                self.optimizer.step()
+                for name, p in self.model.named_parameters():
+                    if p.grad is not None and ".mlp.experts." not in name:
+                        if self.tp_group is not None and any(
+                            k in name for k in (".q_norm.", ".k_norm.", ".linear_attn.norm.")
+                        ):
+                            dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.tp_group)
+                        dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=self.dp_group)
+                if self.use_fp32_opt:
+                    self.optimizer.step(max_grad_norm=1.0)
+                else:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                    self.optimizer.step()
             assert math.isfinite(val), f"Non-finite GRPO loss {val} at step {rollout_id}!"
             step_losses.append(round(val, 5))
 
@@ -1861,28 +2034,36 @@ def build_node_ordered_placement_group(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Real THUDM/slime + Real DeepEP + VComm 2-Node Zero-Weight RL E2E")
+    parser = argparse.ArgumentParser(description="Real THUDM/slime + Real DeepEP + VComm Multi-Node Zero-Weight RL E2E")
     parser.add_argument("--ray-address", type=str, default="auto")
     parser.add_argument("--master-ip", type=str, default=os.environ.get("MASTER_IP", ""))
     parser.add_argument("--num-nodes", type=int, default=2)
     parser.add_argument("--gpus-per-node", type=int, default=8)
     parser.add_argument("--deepep-backend", choices=["auto", "elastic", "v1_hybrid", "v1_ll"], default="auto")
     parser.add_argument(
+        "--model-arch",
+        choices=["qwen3_30b_a3b", "qwen3_5_122b_a10b"],
+        default="qwen3_30b_a3b",
+        help="Exact zero-weight model architecture: qwen3_30b_a3b (2x8 H20) or qwen3_5_122b_a10b (4x8 H20)",
+    )
+    parser.add_argument(
         "--profile",
         choices=["auto", "standard", "h20_high_gain"],
         default="auto",
-        help="RL workload profile: h20_high_gain uses realistic 2x8 H20 EP=16 DeepEP buffers + Long-CoT GRPO waves",
+        help="RL workload profile: h20_high_gain uses realistic multi-node H20 DeepEP buffers + Long-CoT GRPO waves",
     )
-    # Exact Official Qwen/Qwen3-30B-A3B Architecture Defaults (30.53B total / 3.35B active)
-    parser.add_argument("--vocab-size", type=int, default=151936)
-    parser.add_argument("--num-moe-layers", type=int, default=48)
-    parser.add_argument("--hidden-size", type=int, default=2048)
-    parser.add_argument("--num-attention-heads", type=int, default=32)
-    parser.add_argument("--num-key-value-heads", type=int, default=4)
-    parser.add_argument("--head-dim", type=int, default=128)
-    parser.add_argument("--intermediate-size", type=int, default=768)
-    parser.add_argument("--num-experts", type=int, default=128)
-    parser.add_argument("--num-topk", type=int, default=8)
+    # 0 = auto-resolved to exact official HuggingFace dimensions for the selected `--model-arch`
+    parser.add_argument("--vocab-size", type=int, default=0)
+    parser.add_argument("--num-moe-layers", type=int, default=0)
+    parser.add_argument("--hidden-size", type=int, default=0)
+    parser.add_argument("--num-attention-heads", type=int, default=0)
+    parser.add_argument("--num-key-value-heads", type=int, default=0)
+    parser.add_argument("--head-dim", type=int, default=0)
+    parser.add_argument("--intermediate-size", type=int, default=0)
+    parser.add_argument("--num-experts", type=int, default=0)
+    parser.add_argument("--num-topk", type=int, default=0)
+    parser.add_argument("--train-tp", type=int, default=0, help="0 = auto (4 for 30B-A3B, 2 for 122B-A10B)")
+    parser.add_argument("--rollout-tp", type=int, default=0, help="0 = auto (1 for 30B-A3B, 4 for 122B-A10B)")
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--num-sms", type=int, default=16)
@@ -1891,12 +2072,52 @@ def main() -> None:
     parser.add_argument("--rollout-kv-mb", type=int, default=8192)
     parser.add_argument("--rollout-gpu-util", type=float, default=0.90)
     parser.add_argument("--rollout-runtime-mb", type=int, default=0, help="0 = profile auto (15872 MB on >=16 GPUs, 14336 MB otherwise)")
-    parser.add_argument("--rollout-ctx-len", type=int, default=16384)
-    parser.add_argument("--trajectories-per-gpu", type=int, default=16, help="Online GRPO trajectories per TP=1 GPU per step (e.g. 32 prompts * G=8 / 16 GPUs)")
+    parser.add_argument("--rollout-ctx-len", type=int, default=0, help="0 = auto (16384 for 30B-A3B, 32768 for 122B-A10B)")
+    parser.add_argument("--trajectories-per-gpu", type=int, default=0, help="0 = auto (16 for 30B-A3B TP=1, 32 for 122B-A10B TP=4)")
     parser.add_argument("--no-mixed-precision-fp32", action="store_true")
+    parser.add_argument("--no-selective-recompute", action="store_true")
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--out-csv", type=str, default="")
     args_cli = parser.parse_args()
+
+    # Resolve exact official architecture defaults for selected `--model-arch`
+    if args_cli.model_arch == "qwen3_5_122b_a10b":
+        arch_defaults = {
+            "vocab_size": 248320,
+            "num_moe_layers": 48,
+            "hidden_size": 3072,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "intermediate_size": 1024,
+            "num_experts": 256,
+            "num_topk": 8,
+            "train_tp": 2,
+            "rollout_tp": 4,
+            "rollout_ctx_len": 32768,
+            "trajectories_per_gpu": 32,
+        }
+        model_display = "Qwen3.5-122B-A10B"
+    else:
+        arch_defaults = {
+            "vocab_size": 151936,
+            "num_moe_layers": 48,
+            "hidden_size": 2048,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "intermediate_size": 768,
+            "num_experts": 128,
+            "num_topk": 8,
+            "train_tp": 4,
+            "rollout_tp": 1,
+            "rollout_ctx_len": 16384,
+            "trajectories_per_gpu": 16,
+        }
+        model_display = "Qwen3-30B-A3B"
+    for k, dv in arch_defaults.items():
+        if getattr(args_cli, k) <= 0:
+            setattr(args_cli, k, dv)
 
     from slime.ray.actor_group import RayTrainGroup
 
@@ -1995,6 +2216,10 @@ def main() -> None:
         distributed_timeout_minutes=10,
         num_gpus_per_node=args_cli.gpus_per_node,
         deepep_backend=args_cli.deepep_backend,
+        model_arch=args_cli.model_arch,
+        train_tp=args_cli.train_tp,
+        rollout_tp=args_cli.rollout_tp,
+        selective_recompute=(not args_cli.no_selective_recompute),
         vocab_size=args_cli.vocab_size,
         num_moe_layers=args_cli.num_moe_layers,
         hidden_size=args_cli.hidden_size,
@@ -2040,6 +2265,7 @@ def main() -> None:
     elif hasattr(train_group, "async_init"):
         ray.get(train_group.async_init(slime_args, role="actor"))
 
+    ctx_k_lbl = f"{args_cli.rollout_ctx_len // 1024}K"
     all_metrics: List[Dict[str, Any]] = []
     try:
         for step in range(1, args_cli.steps + 1):
@@ -2054,9 +2280,9 @@ def main() -> None:
                 f"Offload={r0['vcomm_offload_ms']:.1f} ms (+Wt={r0['weight_offload_ms']:.1f} ms) | "
                 f"HBM {r0['hbm_before_mb']:.0f}->{r0['hbm_sleep_mb']:.0f} MB "
                 f"(VComm -{r0['vcomm_reclaimed_mb']:.0f} + Wt -{r0['weight_reclaimed_mb']:.0f} MB) | "
-                f"RolloutTP1 Peak={r0['rollout_peak_mb']:.0f} MB | "
+                f"RolloutTP{args_cli.rollout_tp} Peak={r0['rollout_peak_mb']:.0f} MB | "
                 f"KV {r0['rollout_kv_no_vcomm_mb']/1024:.1f}->{r0['rollout_kv_with_vcomm_mb']/1024:.1f} GiB "
-                f"(+{r0['rollout_kv_gain_pct']:.1f}%, 16K seqs {int(r0['rollout_seqs_no_vcomm'])}->{int(r0['rollout_seqs_with_vcomm'])}, "
+                f"(+{r0['rollout_kv_gain_pct']:.1f}%, {ctx_k_lbl} seqs {int(r0['rollout_seqs_no_vcomm'])}->{int(r0['rollout_seqs_with_vcomm'])}, "
                 f"Decode {r0['rollout_tps_no_vcomm']:.0f}->{r0['rollout_tps_with_vcomm']:.0f} tok/s +{r0['rollout_tps_gain_pct']:.1f}%) | "
                 f"Onload={r0['vcomm_onload_ms']:.1f} ms | ExclSync={uw_ms:.1f} ms | "
                 f"GraphErr={r0['graph_err']:.2e} | GRPO={r0['grpo_losses']}",
@@ -2081,20 +2307,21 @@ def main() -> None:
         avg_wave_sp = sum(m["rollout_wave_speedup_x"] for m in all_metrics) / len(all_metrics)
         max_err = max(m["graph_err"] for m in all_metrics)
 
-        eff_tp = min(4, args_cli.gpus_per_node, world_size)
+        eff_tp = min(args_cli.train_tp, args_cli.gpus_per_node, world_size)
         eff_dp = max(1, world_size // max(1, eff_tp))
+        opt_lbl = "Dist-FP32 Master+AdamW" if args_cli.model_arch == "qwen3_5_122b_a10b" else "FP32 Master+AdamW+Ref"
         print(
             f"\n================================================================================\n"
-            f"=== [PASS] REAL THUDM/SLIME + EXACT QWEN3-30B-A3B + REAL DEEPEP + VCOMM ===\n"
+            f"=== [PASS] REAL THUDM/SLIME + EXACT {model_display.upper()} + REAL DEEPEP + VCOMM ===\n"
             f"  World Size                      : {world_size} GPUs ({args_cli.num_nodes}x{args_cli.gpus_per_node}) | Profile={eff_profile}\n"
-            f"  Asymmetric RL Layout            : Train TP{eff_tp}+EP{world_size}+DP{eff_dp} (FP32 Master+AdamW+Ref) <-> Rollout TP1 ({args_cli.vocab_size and 'Qwen3-30B-A3B'})\n"
+            f"  Asymmetric RL Layout            : Train TP{eff_tp}+EP{world_size}+DP{eff_dp} ({opt_lbl}) <-> Rollout TP{args_cli.rollout_tp} ({model_display})\n"
             f"  Avg VComm Comm+DeepEP Offload   : {avg_off:.2f} ms (Reclaimed {avg_vcomm_rec:.1f} MB Comm/GPU)\n"
             f"  Avg VComm Comm+DeepEP Onload    : {avg_on:.2f} ms\n"
             f"  Avg Excluded WeightSync Bcast   : {avg_uw:.2f} ms (executed while Train asleep!)\n"
-            f"  Peak Total Reclaimed HBM / GPU  : {max_rec:.1f} MB (VComm Comm + TMS Weights/Opt/Ref)\n"
-            f"  Rollout TP=1 16K KV-Cache       : {avg_kv_no:.2f} -> {avg_kv_yes:.2f} GiB (+{avg_kv_gain:.1f}% | {avg_seq_no:.0f} -> {avg_seq_yes:.0f} seqs/GPU)\n"
-            f"  Rollout TP=1 Live Decode Tput   : {avg_tps_no:.1f} -> {avg_tps_yes:.1f} tok/s/GPU (+{avg_tps_gain:.1f}%)\n"
-            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({args_cli.trajectories_per_gpu} seqs/GPU) | Rollout Speedup={avg_wave_sp:.2f}x\n"
+            f"  Peak Total Reclaimed HBM / GPU  : {max_rec:.1f} MB (VComm Comm + TMS Weights/Opt)\n"
+            f"  Rollout TP={args_cli.rollout_tp} {ctx_k_lbl} Cache         : {avg_kv_no:.2f} -> {avg_kv_yes:.2f} GiB (+{avg_kv_gain:.1f}% | {avg_seq_no:.0f} -> {avg_seq_yes:.0f} seqs/replica)\n"
+            f"  Rollout TP={args_cli.rollout_tp} Live Decode Tput   : {avg_tps_no:.1f} -> {avg_tps_yes:.1f} tok/s/GPU (+{avg_tps_gain:.1f}%)\n"
+            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({args_cli.trajectories_per_gpu} seqs/replica) | Rollout Speedup={avg_wave_sp:.2f}x\n"
             f"  Pre-Captured CUDA Graph Max Err : {max_err:.2e}\n"
             f"================================================================================\n",
             flush=True,

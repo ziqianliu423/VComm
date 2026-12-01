@@ -7,9 +7,13 @@ NCCL_HOME      ?= ../../vcomm_nccl/build
 VCOMM_POOL_DIR ?= ../../vcomm_pool
 CXX            ?= g++
 
-CXXFLAGS  := -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function
-INC_FLAGS := -I$(VCOMM_POOL_DIR)/include -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
-LIB_FLAGS := -L$(VCOMM_POOL_DIR)/build -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
+EXTRA_CXXFLAGS  ?=
+EXTRA_INC_FLAGS ?=
+EXTRA_LDFLAGS   ?=
+
+CXXFLAGS  := -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function $(EXTRA_CXXFLAGS)
+INC_FLAGS := -I$(VCOMM_POOL_DIR)/include -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include -I$(CUDA_HOME)/targets/x86_64-linux/include $(EXTRA_INC_FLAGS)
+LIB_FLAGS := -L$(VCOMM_POOL_DIR)/build -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/targets/x86_64-linux/lib -L$(CUDA_HOME)/targets/x86_64-linux/lib/stubs $(EXTRA_LDFLAGS)
 
 LIBS := lib/libvcomm_pg_hook.so lib/libvcomm_symm_ep.so
 

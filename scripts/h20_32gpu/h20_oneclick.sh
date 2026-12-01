@@ -405,52 +405,45 @@ clean_stale_processes() {
 
 ensure_node_built_and_loaded() {
   local node_tag="${1:-0}"
-  if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-     [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-     [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     [ ! -f /etc/profile.d/vcomm.sh ] || \
-     [ "${REPO_ROOT}/vcomm_nccl/src/dev_runtime.cc" -nt /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
-     [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable; then
-    echo ">>> [BUILD] 检测到首次安装或 C++ 源码已更新，执行完整一键编译安装 ..."
-    bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}"
-  else
-    cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
-    cp -f "${REPO_ROOT}/benchmarks/"*.py /opt/vcomm/benchmarks/ 2>/dev/null || true
-    cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py /opt/vcomm/benchmarks/h20_32gpu/ 2>/dev/null || true
-    cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
+  local vcomm_prefix="${PREFIX_DIR:-${VCOMM_HOME:-/opt/vcomm}}"
+  local env_file="/etc/profile.d/vcomm.sh"
+  if [ "${vcomm_prefix}" != "/opt/vcomm" ] || [ ! -f "${env_file}" ]; then
+    [ -f "${vcomm_prefix}/env.sh" ] && env_file="${vcomm_prefix}/env.sh"
   fi
 
-  # Ensure Ray & optional torch_memory_saver are available (PEP 668 safe via PIP_BREAK_SYSTEM_PACKAGES=1)
-  export PIP_BREAK_SYSTEM_PACKAGES=1
-  if ! python3 -c "import ray" >/dev/null 2>&1; then
-    echo ">>> [PIP] 正在安装 ray[default] ..."
-    if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
-      python3 -m pip install -q -i https://mirrors.tencent.com/pypi/simple "ray[default]" || true
+  if [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
+     [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
+     [ ! -f "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
+     [ ! -f "${env_file}" ] || \
+     [ "${REPO_ROOT}/vcomm_nccl/src/dev_runtime.cc" -nt "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
+     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
+     [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
+     ! nm -D "${vcomm_prefix}/lib/libvcomm_pg_hook.so" 2>/dev/null | grep -q vcomm_tms_enter_disable; then
+    echo ">>> [BUILD] 检测到首次安装或 C++ 源码已更新，执行完整一键编译安装 ..."
+    PREFIX_DIR="${vcomm_prefix}" bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
+    if [ "${vcomm_prefix}" = "/opt/vcomm" ] && [ -f /etc/profile.d/vcomm.sh ]; then
+      env_file="/etc/profile.d/vcomm.sh"
     else
-      python3 -m pip install -q "ray[default]" || true
+      env_file="${vcomm_prefix}/env.sh"
     fi
+  else
+    cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true
+    cp -f "${REPO_ROOT}/benchmarks/"*.py "${vcomm_prefix}/benchmarks/" 2>/dev/null || true
+    cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py "${vcomm_prefix}/benchmarks/h20_32gpu/" 2>/dev/null || true
+    cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${vcomm_prefix}/scripts/h20_32gpu/" 2>/dev/null || true
   fi
-  if ! python3 -c "import torch_memory_saver" >/dev/null 2>&1; then
-    echo ">>> [PIP] 正在安装 torch_memory_saver ..."
-    if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
-      python3 -m pip install -q --no-deps --no-build-isolation -i https://mirrors.tencent.com/pypi/simple torch_memory_saver 2>/dev/null || \
-        python3 -m pip install -q --no-deps -i https://mirrors.tencent.com/pypi/simple torch_memory_saver 2>/dev/null || true
-    else
-      python3 -m pip install -q --no-deps --no-build-isolation torch_memory_saver 2>/dev/null || \
-        python3 -m pip install -q --no-deps torch_memory_saver 2>/dev/null || true
-    fi
-  fi
+
   # Ensure THUDM/slime is registered & early-hooked
   local slime_rpg
-  slime_rpg="$(find /root /sgl-workspace /opt /workspace -maxdepth 4 -path "*/slime/utils/reloadable_process_group.py" 2>/dev/null | head -n 1 || true)"
+  slime_rpg="$(find "${SLIME_DIR:-/nonexistent}" /root /sgl-workspace /opt /workspace /tmp -maxdepth 4 -path "*/slime/utils/reloadable_process_group.py" 2>/dev/null | head -n 1 || true)"
   if [ -n "${slime_rpg}" ]; then
     local slime_root py_site
     slime_root="$(cd "$(dirname "${slime_rpg}")/../.." && pwd)"
     py_site="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-    echo "${slime_root}" > "${py_site}/00_slime.pth"
-    if [ -f "${slime_root}/slime/__init__.py" ] && ! grep -q "vcomm.slime_integration" "${slime_root}/slime/__init__.py"; then
+    if [ -d "${py_site}" ] && [ -w "${py_site}" ]; then
+      echo "${slime_root}" > "${py_site}/00_slime.pth"
+    fi
+    if [ -f "${slime_root}/slime/__init__.py" ] && [ -w "${slime_root}/slime/__init__.py" ] && ! grep -q "vcomm.slime_integration" "${slime_root}/slime/__init__.py"; then
       python3 - "${slime_root}/slime/__init__.py" <<'PY'
 import sys
 from pathlib import Path
@@ -471,19 +464,18 @@ PY
   fi
 
   # shellcheck source=/dev/null
-  source /etc/profile.d/vcomm.sh
+  source "${env_file}"
   ulimit -l unlimited 2>/dev/null || true
 
-  # HARD preflight: wandb (slime logging_utils) + real deep_ep (eval actor init).
-  # Previously this was a best-effort "[PY-INFO]" print, so setup could report
-  # "100% ready!" while Ray actors died on ModuleNotFoundError. Run AFTER
-  # sourcing vcomm.sh so the DeepEP build/import sees the full VComm env.
-  bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
+  # HARD preflight: installs & verifies ALL Slime + Ray + WandB + TMS + real DeepEP deps!
+  PREFIX_DIR="${vcomm_prefix}" EP_NCCL_ROOT_DIR="${vcomm_prefix}" \
+    bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
 }
 
 export_cluster_env() {
   local my_ip="$1"
   local sock_if="$2"
+  local vcomm_prefix="${PREFIX_DIR:-${VCOMM_HOME:-/opt/vcomm}}"
   local rdma_info
   rdma_info="$(detect_rdma_fabric)"
   local det_gid="${rdma_info%%|*}"
@@ -508,7 +500,7 @@ export_cluster_env() {
   export SLIME_DESTROY_WORLD_PROCESS_GROUP=0
   export SLIME_ENABLE_EXPANDABLE_SEGMENTS=1
   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-  export EP_NCCL_ROOT_DIR=/opt/vcomm
+  export EP_NCCL_ROOT_DIR="${vcomm_prefix}"
   export EP_SUPPRESS_NCCL_CHECK=1
   export NCCL_CUMEM_ENABLE=1
   export NCCL_NET_GDR_LEVEL=SYS
@@ -546,13 +538,15 @@ ensure_unique_hostname() {
     echo ">>> [HOSTNAME] VCOMM_UNIQUE_HOSTNAME=0，跳过主机名唯一化"
     return 0
   fi
-  local real_host src so
+  local real_host src so vcomm_prefix cc_bin
+  vcomm_prefix="${PREFIX_DIR:-${VCOMM_HOME:-/opt/vcomm}}"
   real_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
   src="${SCRIPT_DIR}/vcomm_hostname_shim.c"
-  so="/opt/vcomm/lib/libvcomm_hostname_shim.so"
-  mkdir -p /opt/vcomm/lib
+  so="${vcomm_prefix}/lib/libvcomm_hostname_shim.so"
+  mkdir -p "${vcomm_prefix}/lib"
+  cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
   if [ ! -f "${so}" ] || [ "${src}" -nt "${so}" ]; then
-    if ! gcc -shared -fPIC -O2 -o "${so}" "${src}" -ldl; then
+    if ! "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}" "${src}" -ldl; then
       echo "  [WARN] 编译 ${so} 失败；多机 DeepEP V1/NVSHMEM 可能因主机名相同 (${real_host}) 而崩溃" >&2
       return 0
     fi
@@ -568,6 +562,11 @@ ensure_unique_hostname() {
 case "${CMD}" in
   setup)
     shift || true
+    for sarg in "$@"; do
+      case "${sarg}" in
+        --prefix=*) export PREFIX_DIR="${sarg#*=}" ;;
+      esac
+    done
     clean_stale_processes
     bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime "$@"
     ensure_node_built_and_loaded "0"

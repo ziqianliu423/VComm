@@ -58,7 +58,7 @@ else ifneq ($(strip $(TLS_BACKEND)),)
 $(error Unsupported TLS_BACKEND '$(TLS_BACKEND)'; expected OPENSSL3 or empty)
 endif
 NCCL_STATIC_DL_LIBS ?= -ldl
-CUDA_VERSION = $(strip $(shell which $(NVCC) >/dev/null && $(NVCC) --version | grep release | sed 's/.*release //' | sed 's/\,.*//'))
+CUDA_VERSION = $(strip $(shell command -v $(NVCC) >/dev/null 2>&1 && $(NVCC) --version | grep release | sed 's/.*release //' | sed 's/\,.*//'))
 #CUDA_VERSION ?= $(shell ls $(CUDA_LIB)/libcudart.so.* | head -1 | rev | cut -d "." -f -2 | rev)
 CUDA_MAJOR = $(shell echo $(CUDA_VERSION) | cut -d "." -f 1)
 CUDA_MINOR = $(shell echo $(CUDA_VERSION) | cut -d "." -f 2)
@@ -131,7 +131,7 @@ CXXFLAGS   := -DCUDA_MAJOR=$(CUDA_MAJOR) -DCUDA_MINOR=$(CUDA_MINOR) -fPIC -fvisi
 # Maxrregcount needs to be set accordingly to NCCL_MAX_NTHREADS (otherwise it will cause kernel launch errors)
 # 512 : 120, 640 : 96, 768 : 80, 1024 : 60
 # We would not have to set this if we used __launch_bounds__, but this only works on kernels, not on functions.
-NVCUFLAGS  := -ccbin $(CXX) $(NVCC_GENCODE) $(CXXSTD) --expt-extended-lambda -Xptxas -maxrregcount=96 $(NVCC_COMPRESS)
+NVCUFLAGS  := -ccbin $(CXX) $(NVCC_GENCODE) $(CXXSTD) --expt-extended-lambda -Xptxas -maxrregcount=96 $(NVCC_COMPRESS) $(EXTRA_NVCCFLAGS)
 # Pass OS define to NVCC (must be after NVCUFLAGS := or it would be overwritten)
 ifeq ($(NCCL_OS_LINUX), 1)
   NVCUFLAGS += -DNCCL_OS_LINUX

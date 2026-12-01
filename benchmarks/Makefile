@@ -11,11 +11,16 @@ CXX       ?= g++
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 GPU_ARCH  ?= sm_90
 
-CXXFLAGS  := -O3 -std=c++17 -Wall -Wno-unused-function
-NVCCFLAGS := -ccbin $(CXX) -O3 -std=c++17 -arch=$(GPU_ARCH)
+EXTRA_CXXFLAGS  ?=
+EXTRA_NVCCFLAGS ?=
+EXTRA_INC_FLAGS ?=
+EXTRA_LDFLAGS   ?=
 
-INC_FLAGS := -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include
-LIB_FLAGS := -L$(NCCL_HOME)/lib -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs
+CXXFLAGS  := -O3 -std=c++17 -Wall -Wno-unused-function $(EXTRA_CXXFLAGS)
+NVCCFLAGS := -ccbin $(CXX) -O3 -std=c++17 -arch=$(GPU_ARCH) $(EXTRA_NVCCFLAGS)
+
+INC_FLAGS := -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include -I$(CUDA_HOME)/targets/x86_64-linux/include $(EXTRA_INC_FLAGS)
+LIB_FLAGS := -L$(NCCL_HOME)/lib -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/targets/x86_64-linux/lib -L$(CUDA_HOME)/targets/x86_64-linux/lib/stubs $(EXTRA_LDFLAGS)
 CXX_RPATH := -Wl,-rpath-link,$(NCCL_HOME)/lib -Wl,-rpath,$(NCCL_HOME)/lib
 NVCC_RPATH := -Xlinker -rpath-link,$(NCCL_HOME)/lib -Xlinker -rpath,$(NCCL_HOME)/lib
 

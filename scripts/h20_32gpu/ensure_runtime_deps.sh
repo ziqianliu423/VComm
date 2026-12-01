@@ -1,26 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Ensure the Python dependencies required by THUDM/slime + DeepEP + VComm eval
-# are ACTUALLY importable on THIS node (PEP 668-safe, idempotent, fail-fast).
-#
-# Why this exists:
-#   - `slime/observability/logging_utils.py` does an unconditional `import wandb`,
-#     so every Ray actor dies at creation time when wandb is absent. No setup
-#     script used to install it.
-#   - `eval_slime_deepep_rl_2node.py:1285` does `import deep_ep` inside actor
-#     init, and asserts `deep_ep.Buffer/ElasticBuffer._vcomm_patched`. The old
-#     setup scripts only *assumed* the container image shipped DeepEP and printed
-#     "[INFO] deep_ep: not installed" while still claiming "100% ready!".
-#
-# Usage (called automatically by setup / master / worker entry points):
-#   bash scripts/h20_32gpu/ensure_runtime_deps.sh
+# Hardened Python + C++/CUDA Runtime Dependency Installer & Verifier
+# for THUDM/slime + DeepEP (V1 & V2) + torch_memory_saver + Ray + VComm on H20
 #
 # Knobs:
 #   VCOMM_DEPS_PYTHON=python3        interpreter used by Ray workers
 #   DEEPEP_DIR=/path/to/DeepEP       existing DeepEP source checkout (auto-found)
-#   DEEPEP_GIT_REF=<tag|branch>      force a specific DeepEP ref (cloned to ../DeepEP-<ref>)
-#   DEEPEP_COMPAT_REF=v1.2.1         V1 fallback used when DeepEP main (V2) can't
-#                                    build here (needs CUDA>=13 + torch stable ABI)
+#   DEEPEP_GIT_REF=<tag|branch|sha>  force a specific DeepEP ref
+#   DEEPEP_DUAL_REF=a56d6156febc...  dual V1+V2 (`Buffer`+`ElasticBuffer`) commit for CUDA 12
+#   DEEPEP_COMPAT_REF=v1.2.1         pure V1 (`Buffer`) fallback ref
 #   VCOMM_SKIP_DEEPEP_INSTALL=1      only verify, never clone/build DeepEP
 #   VCOMM_DEPS_LOG=/path/to/log      build log (default: $OUT_DIR/logs)
 # ==============================================================================
@@ -30,22 +18,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 PARENT_DIR="$(dirname "${REPO_ROOT}")"
-PY_BIN="${VCOMM_DEPS_PYTHON:-python3}"
+PY_BIN="${VCOMM_DEPS_PYTHON:-$(command -v python3)}"
+EP_ROOT="${EP_NCCL_ROOT_DIR:-${VCOMM_HOME:-${PREFIX_DIR:-/opt/vcomm}}}"
+DEEPEP_DUAL_REF="${DEEPEP_DUAL_REF:-a56d6156febcd9976e55adc85b5155bfac9f28f8}"
+DEEPEP_COMPAT_REF="${DEEPEP_COMPAT_REF:-v1.2.1}"
 
-# Ubuntu 24.04 / Debian 12 system Python is PEP 668 "externally managed".
-# The launcher scripts already export this; keep it here so a bare invocation works.
 export PIP_BREAK_SYSTEM_PACKAGES=1
 export PIP_DISABLE_PIP_VERSION_CHECK=1
+export PIP_NO_INPUT=1
+export GIT_TERMINAL_PROMPT=0
 
 OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 LOG_DIR="${VCOMM_DEPS_LOG_DIR:-${OUT_DIR}/logs}"
 mkdir -p "${LOG_DIR}"
 BUILD_LOG="${VCOMM_DEPS_LOG:-${LOG_DIR}/ensure_runtime_deps_deepep.log}"
+TMS_BUILD_LOG="${LOG_DIR}/ensure_runtime_deps_tms.log"
 
-PIP_INDEX=()
-if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
-  PIP_INDEX=(-i https://mirrors.tencent.com/pypi/simple)
-  git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/" 2>/dev/null || true
+SUDO=""
+if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+  SUDO="sudo"
 fi
 
 fail() {
@@ -53,89 +44,514 @@ fail() {
   exit 1
 }
 
-py_import_ok() {
-  "${PY_BIN}" -c "import ${1}" >/dev/null 2>&1
+# ------------------------------------------------------------------------------
+# 0. Accurate Mirror Probing (Public PyPI Mirror != Tencent Intranet GitHub!)
+# ------------------------------------------------------------------------------
+PIP_INDEX=()
+if curl -fsSL --connect-timeout 2 --max-time 4 https://mirrors.tencent.com/pypi/simple/wandb/ >/dev/null 2>&1; then
+  PIP_INDEX=(-i https://mirrors.tencent.com/pypi/simple)
+elif ! curl -fsSI --connect-timeout 2 --max-time 4 https://pypi.org/simple/ >/dev/null 2>&1 && \
+     curl -fsSI --connect-timeout 2 --max-time 4 https://pypi.tuna.tsinghua.edu.cn/simple/ >/dev/null 2>&1; then
+  PIP_INDEX=(-i https://pypi.tuna.tsinghua.edu.cn/simple)
+fi
+
+USE_TX_GH=0
+if curl -fsSL --connect-timeout 2 --max-time 4 \
+     "https://mirrors.tencent.com/github.com/ziqianliu423/VComm.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+  USE_TX_GH=1
+  git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/" 2>/dev/null || true
+else
+  git config --global --unset-all url."https://mirrors.tencent.com/github.com/".insteadOf 2>/dev/null || true
+fi
+
+robust_git_clone() {
+  local slug="$1"
+  local dest="$2"
+  shift 2 || true
+  local urls=()
+  if [ "${USE_TX_GH}" = "1" ]; then
+    urls+=("https://mirrors.tencent.com/github.com/${slug}.git")
+  fi
+  urls+=(
+    "https://github.com/${slug}.git"
+    "https://ghfast.top/https://github.com/${slug}.git"
+    "https://gh-proxy.com/https://github.com/${slug}.git"
+    "https://mirror.ghproxy.com/https://github.com/${slug}.git"
+  )
+  local u
+  mkdir -p "$(dirname "${dest}")"
+  for u in "${urls[@]}"; do
+    rm -rf "${dest}"
+    echo "  [git] Cloning ${slug} via ${u} ..."
+    if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 clone "$@" "${u}" "${dest}"; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ------------------------------------------------------------------------------
-# 1. wandb: required by slime/observability/logging_utils.py (module-level import)
+# 1. Verify Python, Bootstrap `pip`, and Lock Container `torch` Version
 # ------------------------------------------------------------------------------
-if ! py_import_ok wandb; then
-  echo ">>> [DEPS] wandb missing -> installing (PIP_BREAK_SYSTEM_PACKAGES=1) ..."
-  "${PY_BIN}" -m pip install -q ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} wandb \
-    || "${PY_BIN}" -m pip install -q wandb \
-    || fail "wandb install failed. Try: PIP_BREAK_SYSTEM_PACKAGES=1 ${PY_BIN} -m pip install wandb"
+if [ ! -x "${PY_BIN}" ]; then
+  fail "Python interpreter not executable: ${PY_BIN}"
 fi
-py_import_ok wandb || fail "wandb is still not importable by ${PY_BIN}"
 
-# Do not block Ray actors on a wandb login / API key prompt during benchmarks.
+if ! "${PY_BIN}" -m pip --version >/dev/null 2>&1; then
+  echo ">>> [DEPS] Bootstrapping pip for ${PY_BIN} ..."
+  "${PY_BIN}" -m ensurepip --upgrade >/dev/null 2>&1 || {
+    if command -v apt-get >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      ${SUDO} apt-get update -o Acquire::AllowInsecureRepositories=true || true
+      ${SUDO} apt-get install -y --no-install-recommends python3-pip || true
+    fi
+  }
+fi
+"${PY_BIN}" -m pip --version >/dev/null 2>&1 || fail "pip is unavailable for ${PY_BIN}"
+
+TORCH_INFO="$("${PY_BIN}" -c '
+import importlib.metadata as m, torch
+ver = m.version("torch")
+cu = (torch.version.cuda or "12.0").split(".")[0]
+print(f"{ver}|{cu}")
+' 2>/dev/null || true)"
+
+if [ -z "${TORCH_INFO}" ]; then
+  fail "PyTorch (import torch) is not installed in ${PY_BIN}! Please run inside a CUDA PyTorch container/venv."
+fi
+TORCH_EXACT_VER="${TORCH_INFO%%|*}"
+CUDA_MAJOR="${TORCH_INFO#*|}"
+
+TORCH_PIN_FILE="/tmp/.vcomm_torch_pin_$$.txt"
+printf 'torch==%s\n' "${TORCH_EXACT_VER}" > "${TORCH_PIN_FILE}"
+trap 'rm -f "${TORCH_PIN_FILE}"' EXIT
+
+pip_install_safe() {
+  if [ "${#PIP_INDEX[@]}" -gt 0 ]; then
+    if "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c "${TORCH_PIN_FILE}" "${PIP_INDEX[@]}" "$@"; then
+      return 0
+    fi
+  fi
+  if "${PY_BIN}" -m pip install -q --upgrade-strategy only-if-needed -c "${TORCH_PIN_FILE}" "$@"; then
+    return 0
+  fi
+  if [ "${#PIP_INDEX[@]}" -gt 0 ]; then
+    if "${PY_BIN}" -m pip install -q --no-deps "${PIP_INDEX[@]}" "$@"; then
+      return 0
+    fi
+  fi
+  "${PY_BIN}" -m pip install -q --no-deps "$@"
+}
+
+detect_cuda_home() {
+  local cand="${CUDA_HOME:-/usr/local/cuda}"
+  if [ -x "${cand}/bin/nvcc" ]; then
+    echo "${cand}"
+    return 0
+  fi
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12* /usr/local/cuda* /tmp/nccl_rdma_test/cuda128; do
+    if [ -x "${cand}/bin/nvcc" ]; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  if command -v nvcc >/dev/null 2>&1; then
+    cd "$(dirname "$(command -v nvcc)")/.." && pwd
+    return 0
+  fi
+  echo "/usr/local/cuda"
+}
+
+detect_gpu_arch_dot() {
+  if [ -n "${TORCH_CUDA_ARCH_LIST:-}" ]; then
+    echo "${TORCH_CUDA_ARCH_LIST}"
+    return 0
+  fi
+  local cc=""
+  if command -v timeout >/dev/null 2>&1 && command -v nvidia-smi >/dev/null 2>&1; then
+    cc="$(timeout 4 nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
+  fi
+  if [[ "${cc}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "${cc}"
+  else
+    echo "9.0"
+  fi
+}
+
+ensure_cpp_ext_headers() {
+  local has_py_h=0
+  if "${PY_BIN}" -c 'import os, sys, sysconfig; inc=sysconfig.get_paths().get("include",""); sys.exit(0 if os.path.isfile(os.path.join(inc,"Python.h")) else 1)' 2>/dev/null; then
+    has_py_h=1
+  fi
+  local py_mm
+  py_mm="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  local pkgs=()
+  if [ "${has_py_h}" = "0" ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      pkgs+=("python3-dev" "python${py_mm}-dev")
+    else
+      pkgs+=("python3-devel")
+    fi
+  fi
+  if [ ! -f /usr/include/elfutils/libdwfl.h ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      pkgs+=("libdw-dev" "libelf-dev" "zlib1g-dev")
+    else
+      pkgs+=("elfutils-devel" "elfutils-libelf-devel" "zlib-devel")
+    fi
+  fi
+  if [ ! -f /usr/include/infiniband/verbs.h ] || [ ! -f /usr/include/infiniband/mlx5dv.h ]; then
+    if command -v apt-get >/dev/null 2>&1; then
+      pkgs+=("libibverbs-dev" "rdma-core" "ibverbs-providers")
+    else
+      pkgs+=("rdma-core-devel" "libibverbs-devel")
+    fi
+  fi
+  command -v ninja >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && pkgs+=("ninja-build"); } || true
+
+  if [ "${#pkgs[@]}" -gt 0 ] && { [ "$(id -u)" = "0" ] || [ -n "${SUDO}" ]; }; then
+    echo ">>> [DEPS] Installing C++ extension system headers (${pkgs[*]}) ..."
+    if command -v apt-get >/dev/null 2>&1; then
+      if [ "${#PIP_INDEX[@]}" -gt 0 ]; then
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+          [[ -f "$f" && -w "$f" ]] && sed -i 's|https\?://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https\?://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
+        done
+      fi
+      export DEBIAN_FRONTEND=noninteractive
+      ${SUDO} apt-get update -o Acquire::AllowInsecureRepositories=true -o Acquire::AllowDowngradeToInsecureRepositories=true || true
+      ${SUDO} apt-get install -y --no-install-recommends "${pkgs[@]}" 2>/dev/null || {
+        for p in "${pkgs[@]}"; do
+          ${SUDO} apt-get install -y --no-install-recommends "${p}" 2>/dev/null || true
+        done
+      }
+      ${SUDO} rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+    elif command -v dnf >/dev/null 2>&1; then
+      ${SUDO} dnf install -y "${pkgs[@]}" || true
+    elif command -v yum >/dev/null 2>&1; then
+      ${SUDO} yum install -y "${pkgs[@]}" || true
+    fi
+    ${SUDO} ldconfig 2>/dev/null || true
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 2. Check & Install All THUDM/slime + Ray + WandB + VComm Python Packages
+# ------------------------------------------------------------------------------
+MISSING_SPECS=()
+while IFS= read -r spec; do
+  [ -n "${spec}" ] && MISSING_SPECS+=("${spec}")
+done < <(
+  "${PY_BIN}" - <<'PY'
+import importlib.util
+
+DEPS = [
+    ("setuptools", "setuptools"),
+    ("wheel", "wheel"),
+    ("packaging", "packaging"),
+    ("ninja", "ninja"),
+    ("pybind11", "pybind11"),
+    ("numpy", "numpy"),
+    ("psutil", "psutil"),
+    ("yaml", "pyyaml"),
+    ("requests", "requests"),
+    ("tqdm", "tqdm"),
+    ("filelock", "filelock"),
+    ("wandb", "wandb"),
+    ("ray", "ray[default]"),
+    ("aiohttp", "aiohttp"),
+    ("httpx", "httpx[http2]"),
+    ("h2", "httpx[http2]"),
+    ("safetensors", "safetensors"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("tokenizers", "tokenizers"),
+    ("regex", "regex"),
+    ("transformers", "transformers"),
+    ("accelerate", "accelerate"),
+    ("datasets", "datasets"),
+    ("omegaconf", "omegaconf"),
+    ("pyarrow", "pyarrow"),
+    ("PIL", "pillow"),
+    ("sympy", "sympy"),
+    ("pylatexenc", "pylatexenc"),
+    ("pybase64", "pybase64"),
+    ("blake3", "blake3"),
+    ("xxhash", "xxhash"),
+    ("zstandard", "zstandard"),
+    ("typer", "typer"),
+    ("pynvml", "nvidia-ml-py"),
+    ("matplotlib", "matplotlib"),
+    ("tensorboard", "tensorboard"),
+    ("blobfile", "blobfile"),
+    ("openai", "openai"),
+    ("anthropic", "anthropic"),
+    ("qwen_vl_utils", "qwen_vl_utils"),
+]
+
+seen = set()
+for mod_name, pip_spec in DEPS:
+    if importlib.util.find_spec(mod_name) is None and pip_spec not in seen:
+        seen.add(pip_spec)
+        print(pip_spec)
+PY
+)
+
+if [ "${#MISSING_SPECS[@]}" -gt 0 ]; then
+  echo ">>> [DEPS] Installing ${#MISSING_SPECS[@]} missing Python packages (torch pinned to ${TORCH_EXACT_VER}): ${MISSING_SPECS[*]}"
+  if ! pip_install_safe "${MISSING_SPECS[@]}"; then
+    echo ">>> [DEPS] Batch install encountered a conflict; installing packages individually ..."
+    for spec in "${MISSING_SPECS[@]}"; do
+      pip_install_safe "${spec}" || echo "  [WARN] Optional package install skipped: ${spec}"
+    done
+  fi
+fi
+
+# Auto-heal broken/mismatched sub-dependencies (e.g., transformers <-> tokenizers version checks)
+REPAIR_SPECS=()
+while IFS= read -r rspec; do
+  [ -n "${rspec}" ] && REPAIR_SPECS+=("${rspec}")
+done < <(
+  "${PY_BIN}" - <<'PY'
+import importlib
+
+REQUIRED_MAP = [
+    ("setuptools", ["setuptools"]),
+    ("wheel", ["wheel"]),
+    ("packaging", ["packaging"]),
+    ("ninja", ["ninja"]),
+    ("pybind11", ["pybind11"]),
+    ("numpy", ["numpy"]),
+    ("psutil", ["psutil"]),
+    ("yaml", ["pyyaml"]),
+    ("requests", ["requests"]),
+    ("tqdm", ["tqdm"]),
+    ("filelock", ["filelock"]),
+    ("wandb", ["wandb"]),
+    ("ray", ["ray[default]"]),
+    ("aiohttp", ["aiohttp"]),
+    ("httpx", ["httpx[http2]"]),
+    ("h2", ["httpx[http2]"]),
+    ("safetensors", ["safetensors"]),
+    ("transformers", ["transformers", "tokenizers", "huggingface_hub"]),
+    ("accelerate", ["accelerate"]),
+    ("datasets", ["datasets"]),
+    ("omegaconf", ["omegaconf"]),
+    ("pyarrow", ["pyarrow"]),
+    ("sympy", ["sympy"]),
+    ("pylatexenc", ["pylatexenc"]),
+    ("pybase64", ["pybase64"]),
+]
+seen = set()
+for mod_name, specs in REQUIRED_MAP:
+    try:
+        importlib.import_module(mod_name)
+    except Exception:
+        for s in specs:
+            if s not in seen:
+                seen.add(s)
+                print(s)
+PY
+)
+
+if [ "${#REPAIR_SPECS[@]}" -gt 0 ]; then
+  echo ">>> [DEPS] Auto-repairing broken/mismatched Python modules (torch pinned to ${TORCH_EXACT_VER}): ${REPAIR_SPECS[*]}"
+  pip_install_safe --upgrade "${REPAIR_SPECS[@]}" || {
+    for rspec in "${REPAIR_SPECS[@]}"; do
+      pip_install_safe --upgrade "${rspec}" || true
+    done
+  }
+fi
+
+"${PY_BIN}" - <<'PY' || fail "Core Python dependencies for THUDM/slime + VComm are still missing!"
+import importlib
+
+REQUIRED = [
+    "setuptools", "wheel", "packaging", "ninja", "pybind11",
+    "numpy", "psutil", "yaml", "requests", "tqdm", "filelock",
+    "wandb", "ray", "aiohttp", "httpx", "h2",
+    "safetensors", "transformers", "accelerate", "datasets",
+    "omegaconf", "pyarrow", "sympy", "pylatexenc", "pybase64",
+]
+missing = []
+for m in REQUIRED:
+    try:
+        importlib.import_module(m)
+    except Exception as exc:
+        missing.append(f"{m} ({exc})")
+if missing:
+    raise SystemExit("[DEPS-FAIL] Missing required modules: " + ", ".join(missing))
+PY
+
+PY_BIN_DIR="$(dirname "${PY_BIN}")"
+if ! command -v ray >/dev/null 2>&1 && [ -x "${PY_BIN_DIR}/ray" ] && [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+  ln -sf "${PY_BIN_DIR}/ray" /usr/local/bin/ray || true
+fi
+
 export WANDB_MODE="${WANDB_MODE:-disabled}"
 
 # ------------------------------------------------------------------------------
-# 2. deep_ep: real DeepEP (V1 Buffer / V2 ElasticBuffer), NOT the PyPI stub.
-#    eval_slime_deepep_rl_2node.py asserts `_vcomm_patched` on the buffer class.
+# 3. `torch_memory_saver` Installation, `.so` Verification & CUDA 12/13 Guard
+# ------------------------------------------------------------------------------
+tms_verify_and_fix() {
+  "${PY_BIN}" - "${CUDA_MAJOR}" <<'PY' >/dev/null 2>&1
+import ctypes
+import site
+import sys
+import sysconfig
+from pathlib import Path
+
+cuda_major = sys.argv[1]
+import torch  # noqa: F401
+import torch_memory_saver
+
+cand_dirs = []
+if getattr(torch_memory_saver, "__file__", None):
+    p = Path(torch_memory_saver.__file__).resolve().parent
+    cand_dirs.extend([p, p.parent])
+purelib = sysconfig.get_paths().get("purelib", "")
+platlib = sysconfig.get_paths().get("platlib", "")
+for d in [purelib, platlib, *(site.getsitepackages() if hasattr(site, "getsitepackages") else [])]:
+    if d and Path(d).is_dir() and Path(d) not in cand_dirs:
+        cand_dirs.append(Path(d))
+
+# Disable `_cu13.abi3.so` on CUDA 12 if `_cu12.abi3.so` exists alongside it,
+# because upstream THUDM/slime checks `_cu13.abi3.so` first!
+if cuda_major == "12":
+    for d in cand_dirs:
+        for cu13_so in d.glob("torch_memory_saver_hook_mode_preload_cu13*.so"):
+            cu12_name = cu13_so.name.replace("_cu13", "_cu12")
+            if (d / cu12_name).is_file():
+                try:
+                    cu13_so.rename(d / (cu13_so.name + ".disabled_on_cu12"))
+                except OSError:
+                    pass
+
+so_path = None
+try:
+    from torch_memory_saver.utils import get_binary_path_from_package
+    so_path = Path(get_binary_path_from_package("torch_memory_saver_hook_mode_preload"))
+except Exception:
+    try:
+        from torch_memory_saver.hook_mode_preload import get_binary_path
+        so_path = Path(get_binary_path())
+    except Exception:
+        for d in cand_dirs:
+            matches = sorted(d.glob(f"torch_memory_saver*cu{cuda_major}*.so")) or sorted(
+                p for p in d.glob("torch_memory_saver*preload*.so") if "disabled" not in p.name
+            )
+            if matches:
+                so_path = matches[0]
+                break
+
+assert so_path is not None and so_path.is_file(), f"No torch_memory_saver preload .so found in {cand_dirs}"
+ctypes.CDLL(str(so_path))
+PY
+}
+
+if ! tms_verify_and_fix; then
+  echo ">>> [DEPS] torch_memory_saver missing or preload .so invalid -> installing wheel ..."
+  pip_install_safe --only-binary=:all: torch_memory_saver 2>/dev/null || \
+    pip_install_safe torch_memory_saver 2>/dev/null || true
+
+  if ! tms_verify_and_fix; then
+    echo ">>> [DEPS] Building torch_memory_saver from source (TMS_CUDA_MAJOR=${CUDA_MAJOR}) -> ${TMS_BUILD_LOG}"
+    ensure_cpp_ext_headers
+    CUDA_HOME_CUR="$(detect_cuda_home)"
+    DET_ARCH_DOT="$(detect_gpu_arch_dot)"
+    TMS_SRC="/tmp/vcomm_tms_src_$$"
+    if robust_git_clone "zhuzilin/torch_memory_saver" "${TMS_SRC}" --depth 1; then
+      (
+        cd "${TMS_SRC}"
+        export CUDA_HOME="${CUDA_HOME_CUR}"
+        export PIP_NO_BUILD_ISOLATION=1
+        export TMS_CUDA_MAJOR="${CUDA_MAJOR}"
+        export TORCH_CUDA_ARCH_LIST="${DET_ARCH_DOT}"
+        export CPATH="${CUDA_HOME_CUR}/include:${CUDA_HOME_CUR}/include/cccl${CPATH:+:${CPATH}}"
+        "${PY_BIN}" -m pip install --no-build-isolation --no-deps .
+      ) > "${TMS_BUILD_LOG}" 2>&1 || {
+        tail -n 30 "${TMS_BUILD_LOG}" >&2 || true
+      }
+      rm -rf "${TMS_SRC}"
+    fi
+  fi
+fi
+tms_verify_and_fix || fail "torch_memory_saver preload .so could not be installed/loaded for CUDA ${CUDA_MAJOR}"
+
+# ------------------------------------------------------------------------------
+# 4. `deep_ep` (Real DeepEP V1 Buffer / V2 ElasticBuffer, NOT PyPI stub!)
+#    IMPORTANT: Always preload VComm libnccl 2.32.7 & `import torch` BEFORE
+#    `import deep_ep` so `libc10.so` and `ncclTeamWorld` resolve cleanly!
 # ------------------------------------------------------------------------------
 DEEPEP_VERIFY_PY='
-import deep_ep, wandb
+import ctypes, os
+from pathlib import Path
+ep_root = Path(os.environ.get("EP_NCCL_ROOT_DIR", os.environ.get("VCOMM_HOME", "/opt/vcomm")))
+for so in (ep_root / "lib" / "libvcomm_pool.so", ep_root / "lib" / "libnccl.so.2.32.7"):
+    if so.is_file():
+        try:
+            ctypes.CDLL(str(so), mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+import torch, wandb, ray, torch_memory_saver, deep_ep
 bufs = [n for n in ("Buffer", "ElasticBuffer", "EPBuffer", "BucketBuffer") if hasattr(deep_ep, n)]
 assert bufs, "deep_ep exposes no buffer class: " + str(deep_ep.__file__)
-print("[DEPS-OK] wandb=" + str(getattr(wandb, "__version__", "?")) + " | deep_ep=" + str(deep_ep.__file__) + " | buffers=" + ",".join(bufs))
+print(
+    "[DEPS-OK] torch=" + str(torch.__version__)
+    + " | ray=" + str(ray.__version__)
+    + " | wandb=" + str(wandb.__version__)
+    + " | tms=ok | deep_ep=" + str(deep_ep.__file__)
+    + " | buffers=" + ",".join(bufs)
+)
 '
 
 deepep_ok() {
-  "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}" >/dev/null 2>&1
+  EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}" >/dev/null 2>&1
 }
 
 nvshmem_dir_ok() {
-  # DeepEP V1 needs headers + the static device lib; otherwise its setup.py
-  # silently builds with -DDISABLE_NVSHMEM (no internode / low-latency kernels),
-  # which breaks multi-node EP.
   local d="$1"
   [[ -d "${d}/include" ]] && { [[ -f "${d}/lib/libnvshmem_device.a" ]] || [[ -f "${d}/lib64/libnvshmem_device.a" ]]; }
 }
 
 detect_nvshmem_dir() {
   local p d
-  # pip wheel `nvidia-nvshmem-cu12` is a namespace package (no __file__); use find_spec
-  # exactly like DeepEP's setup.py does.
-  p="$("${PY_BIN}" -c 'import importlib.util as u; s=u.find_spec("nvidia.nvshmem"); print(list(s.submodule_search_locations)[0])' 2>/dev/null || true)"
+  p="$("${PY_BIN}" -c '
+import importlib.metadata as m, importlib.util as u, pathlib
+try:
+    s = u.find_spec("nvidia.nvshmem")
+    if s and s.submodule_search_locations:
+        print(list(s.submodule_search_locations)[0])
+        raise SystemExit(0)
+except Exception:
+    pass
+for dist in m.distributions():
+    nm = (dist.metadata["Name"] or "").lower()
+    if "nvidia-nvshmem" in nm or "nvidia_nvshmem" in nm:
+        for f in (dist.files or []):
+            if "libnvshmem_device.a" in str(f) or "libnvshmem_host.so" in str(f):
+                loc = pathlib.Path(str(f.locate())).resolve()
+                print(loc.parent.parent)
+                raise SystemExit(0)
+' 2>/dev/null || true)"
   if [[ -n "${p}" ]] && nvshmem_dir_ok "${p}"; then echo "${p}"; return 0; fi
-  for d in /sgl-workspace/nvshmem/install /sgl-workspace/nvshmem \
+  for d in "${NVSHMEM_DIR:-}" "${EP_NVSHMEM_ROOT_DIR:-}" \
+           /sgl-workspace/nvshmem/install /sgl-workspace/nvshmem \
            /root/workspace/nvshmem /workspace/nvshmem \
            /usr/local/nvshmem /opt/nvidia/nvshmem "${HOME}/vcomm_workspace/nvshmem_install"; do
-    if nvshmem_dir_ok "${d}"; then echo "${d}"; return 0; fi
+    if [[ -n "${d}" ]] && nvshmem_dir_ok "${d}"; then echo "${d}"; return 0; fi
   done
   return 1
 }
 
-# DeepEP main (V2: NCCL GIN + deep_jit) uses the CUDA 13 runtime API
-# (8-arg cudaMemcpyBatchAsync) and torch's stable ABI headers
-# (torch/csrc/stable/accelerator.h). On CUDA 12.x / older torch images it
-# cannot compile, so fall back to the last V1 release (NVSHMEM `Buffer`), which
-# eval_slime_deepep_rl_2node.py supports via `--deepep-backend auto -> v1_hybrid`.
-DEEPEP_COMPAT_REF="${DEEPEP_COMPAT_REF:-v1.2.1}"
-
-deepep_v2_env_compatible() {
-  local nvcc_bin="${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" nvcc_major torch_inc
-  nvcc_major="$("${nvcc_bin}" --version 2>/dev/null | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | head -n 1)"
+deepep_v2_jit_env_compatible() {
+  # DeepEP V2.5/V2.6 (`deep_jit` on `main`) needs CUDA >= 13 (`cudaMemcpyBatchAsync` 8-arg)
+  # and `torch/csrc/stable/accelerator.h`.
+  local cuda_cur nvcc_major torch_inc
+  cuda_cur="$(detect_cuda_home)"
+  nvcc_major="$("${cuda_cur}/bin/nvcc" --version 2>/dev/null | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | head -n 1)"
   torch_inc="$("${PY_BIN}" -c 'from torch.utils.cpp_extension import include_paths; print(include_paths()[0])' 2>/dev/null || true)"
-  echo ">>> [DEPS] build env: nvcc major=${nvcc_major:-?} | torch include=${torch_inc:-?}" >&2
   [[ -n "${nvcc_major}" && "${nvcc_major}" -ge 13 ]] || return 1
   [[ -n "${torch_inc}" && -f "${torch_inc}/torch/csrc/stable/accelerator.h" ]] || return 1
   return 0
-}
-
-clone_deepep() {
-  # clone_deepep <dest> [ref]
-  local dest="$1" ref="${2:-}" br=()
-  [[ -n "${ref}" && "${ref}" != "main" ]] && br=(--branch "${ref}")
-  mkdir -p "$(dirname "${dest}")"
-  rm -rf "${dest}"
-  git clone --depth 1 --recursive ${br[@]+"${br[@]}"} \
-    "https://mirrors.tencent.com/github.com/deepseek-ai/DeepEP.git" "${dest}" \
-    || git clone --depth 1 --recursive ${br[@]+"${br[@]}"} \
-      "https://github.com/deepseek-ai/DeepEP.git" "${dest}" \
-    || fail "DeepEP clone (${ref:-main}) failed. Set DEEPEP_DIR to a local checkout, or run: bash scripts/setup_all.sh"
 }
 
 find_deepep_src() {
@@ -143,7 +559,7 @@ find_deepep_src() {
   for d in \
       "${DEEPEP_DIR:-}" \
       "${PARENT_DIR:-}/DeepEP" \
-      /root/workspace/DeepEP /workspace/DeepEP "${HOME}/DeepEP" \
+      /root/workspace/DeepEP /sgl-workspace/DeepEP /workspace/DeepEP "${HOME}/DeepEP" \
       "${HOME}/vcomm_workspace/src/DeepEP" "${HOME}/vcomm_m1_workspace/src/DeepEP" \
       /opt/DeepEP /data/DeepEP; do
     if [[ -n "${d}" && -f "${d}/setup.py" && ( -d "${d}/deep_ep" || -d "${d}/csrc" ) ]]; then
@@ -154,202 +570,282 @@ find_deepep_src() {
   return 1
 }
 
-deepep_gen_of() {
-  # V1 (NVSHMEM) vs V2 (NCCL GIN) detection, same heuristic as setup_all.sh:1302.
-  if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' \
-       "$1/csrc" "$1/setup.py" "$1/deep_ep" 2>/dev/null; then
-    echo "v2_nccl_gin"
+clone_deepep_ref() {
+  local dest="$1"
+  local ref="${2:-}"
+  if [[ -n "${ref}" && "${ref}" != "main" && "${ref}" != "HEAD" ]]; then
+    if [[ "${ref}" =~ ^[0-9a-f]{12,40}$ ]]; then
+      robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 50 || return 1
+      git -C "${dest}" checkout "${ref}" 2>/dev/null \
+        || { git -C "${dest}" fetch --depth 1 origin "${ref}" && git -C "${dest}" checkout FETCH_HEAD; } \
+        || return 1
+    else
+      robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 1 --branch "${ref}" --recursive || return 1
+    fi
   else
-    echo "v1_nvshmem"
+    robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 1 --recursive || return 1
   fi
+  git -C "${dest}" submodule sync --recursive 2>/dev/null || true
+  git -C "${dest}" submodule update --init --recursive 2>/dev/null || true
+  return 0
+}
+
+build_deepep_tree() {
+  local src_dir="$1"
+  ensure_cpp_ext_headers
+
+  # Populate `third-party/fmt` or `third-party/deep_jit` submodules if missing
+  if grep -q 'third-party/fmt' "${src_dir}/setup.py" 2>/dev/null && \
+     [ ! -f "${src_dir}/third-party/fmt/include/fmt/core.h" ]; then
+    echo ">>> [DEPS] Populating DeepEP third-party/fmt header dependency ..."
+    git -C "${src_dir}" submodule update --init --recursive 2>/dev/null || true
+    if [ ! -f "${src_dir}/third-party/fmt/include/fmt/core.h" ]; then
+      mkdir -p "${src_dir}/third-party"
+      robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 --branch 10.2.1 || \
+        robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 || return 1
+    fi
+  fi
+  if grep -q 'third-party/deep_jit' "${src_dir}/setup.py" 2>/dev/null && \
+     [ ! -d "${src_dir}/third-party/deep_jit/include" ]; then
+    echo ">>> [DEPS] Populating DeepEP third-party/deep_jit header dependency ..."
+    git -C "${src_dir}" submodule update --init --recursive 2>/dev/null || true
+    if [ ! -d "${src_dir}/third-party/deep_jit/include" ]; then
+      mkdir -p "${src_dir}/third-party"
+      robust_git_clone "deepseek-ai/DeepJIT" "${src_dir}/third-party/deep_jit" --depth 1 || return 1
+    fi
+  fi
+
+  # Resolve NCCL root (prefer tree with nccl_device.h + nccl_device/core.h when V2 GIN is present)
+  local ep_nccl_cur="${EP_ROOT}"
+  if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' "${src_dir}/csrc" "${src_dir}/setup.py" "${src_dir}/deep_ep" 2>/dev/null; then
+    has_nccl_dev() { [[ -f "$1/include/nccl_device.h" && -f "$1/include/nccl_device/core.h" && -e "$1/lib/libnccl.so" ]]; }
+    if ! has_nccl_dev "${ep_nccl_cur}"; then
+      for cand in "${REPO_ROOT}/vcomm_nccl/build" /opt/vcomm "${EP_ROOT}"; do
+        if has_nccl_dev "${cand}"; then ep_nccl_cur="${cand}"; break; fi
+      done
+    fi
+  fi
+
+  # Ensure NVSHMEM whenever `nvshmem` is referenced in setup.py or csrc
+  local nvshmem_root=""
+  local needs_nvshmem=0
+  if grep -rqE 'nvshmem|find_nvshmem|NVSHMEM_DIR' "${src_dir}/setup.py" "${src_dir}/csrc" 2>/dev/null; then
+    needs_nvshmem=1
+    if ! nvshmem_root="$(detect_nvshmem_dir)"; then
+      local nvshmem_pkg="nvidia-nvshmem-cu12>=3.2.5"
+      [ "${CUDA_MAJOR}" = "13" ] && nvshmem_pkg="nvidia-nvshmem-cu13"
+      echo ">>> [DEPS] DeepEP requires NVSHMEM (headers + libnvshmem_device.a) -> installing ${nvshmem_pkg} ..."
+      pip_install_safe "nvidia-nvshmem-cu12==3.3.9" 2>/dev/null \
+        || pip_install_safe "${nvshmem_pkg}" \
+        || true
+      nvshmem_root="$(detect_nvshmem_dir)" || nvshmem_root=""
+    fi
+    if [[ -n "${nvshmem_root}" ]]; then
+      for libd in "${nvshmem_root}/lib" "${nvshmem_root}/lib64"; do
+        [[ -d "${libd}" ]] || continue
+        if [[ ! -e "${libd}/libnvshmem_host.so" ]]; then
+          local real_host
+          real_host="$(ls "${libd}"/libnvshmem_host.so.* 2>/dev/null | sort -V | tail -n 1 || true)"
+          [[ -n "${real_host}" ]] && ln -sf "$(basename "${real_host}")" "${libd}/libnvshmem_host.so" 2>/dev/null || true
+        fi
+      done
+    else
+      echo "[DEPS-WARN] NVSHMEM (include/ + lib/libnvshmem_device.a) not found for ${src_dir}" >&2
+      return 1
+    fi
+  fi
+
+  local cuda_home_cur det_arch_dot
+  cuda_home_cur="$(detect_cuda_home)"
+  det_arch_dot="$(detect_gpu_arch_dot)"
+  if [ ! -e /usr/local/cuda ] && [ -d /usr/local ] && [ -w /usr/local ]; then
+    ln -s "${cuda_home_cur}" /usr/local/cuda 2>/dev/null || true
+  fi
+
+  # Negotiate host CXX / CC / CUDAHOSTCXX (`torch.utils.cpp_extension` passes `-ccbin $CC`)
+  local cxx_cur="${CXX:-g++}"
+  if ! command -v "${cxx_cur}" >/dev/null 2>&1 && [ ! -x "${cxx_cur}" ]; then
+    for cxx_cand in g++ g++-13 g++-12 g++-11 g++-14 /tmp/gcc14_common/g++; do
+      if command -v "${cxx_cand}" >/dev/null 2>&1 || [ -x "${cxx_cand}" ]; then
+        cxx_cur="${cxx_cand}"
+        break
+      fi
+    done
+  fi
+  local cxx_resolved cc_cur nvcc_prepend_cur probe_obj
+  cxx_resolved="$(command -v "${cxx_cur}" 2>/dev/null || echo "${cxx_cur}")"
+  cc_cur="${cxx_resolved/g++/gcc}"
+  if ! command -v "${cc_cur}" >/dev/null 2>&1 && [ ! -x "${cc_cur}" ]; then
+    cc_cur="$(command -v gcc 2>/dev/null || echo "${cxx_resolved}")"
+  fi
+  nvcc_prepend_cur="${NVCC_PREPEND_FLAGS:-}"
+  probe_obj="/tmp/.vcomm_deepep_nvcc_$$.o"
+  if ! "${cuda_home_cur}/bin/nvcc" -ccbin "${cc_cur}" ${nvcc_prepend_cur} -x cu -c /dev/null -o "${probe_obj}" >/dev/null 2>&1; then
+    if "${cuda_home_cur}/bin/nvcc" -ccbin "${cxx_resolved}" ${nvcc_prepend_cur} -x cu -c /dev/null -o "${probe_obj}" >/dev/null 2>&1; then
+      cc_cur="${cxx_resolved}"
+      nvcc_prepend_cur="${nvcc_prepend_cur:+$nvcc_prepend_cur }-ccbin ${cxx_resolved}"
+    elif "${cuda_home_cur}/bin/nvcc" -ccbin "${cc_cur}" ${nvcc_prepend_cur} -allow-unsupported-compiler -x cu -c /dev/null -o "${probe_obj}" >/dev/null 2>&1; then
+      nvcc_prepend_cur="${nvcc_prepend_cur:+$nvcc_prepend_cur }-allow-unsupported-compiler"
+    else
+      for cxx_cand in g++-13 g++-12 g++-11 g++-14 /tmp/gcc14_common/g++ "${cxx_resolved}"; do
+        if (command -v "${cxx_cand}" >/dev/null 2>&1 || [ -x "${cxx_cand}" ]) && \
+           "${cuda_home_cur}/bin/nvcc" -ccbin "${cxx_cand}" -allow-unsupported-compiler -x cu -c /dev/null -o "${probe_obj}" >/dev/null 2>&1; then
+          cxx_resolved="$(command -v "${cxx_cand}" 2>/dev/null || echo "${cxx_cand}")"
+          cc_cur="${cxx_resolved}"
+          nvcc_prepend_cur="${nvcc_prepend_cur:+$nvcc_prepend_cur }-allow-unsupported-compiler -ccbin ${cxx_resolved}"
+          break
+        fi
+      done
+    fi
+  fi
+  rm -f "${probe_obj}"
+
+  echo ">>> [DEPS] Compiling DeepEP from ${src_dir} (ARCH=${det_arch_dot}, CXX=${cxx_resolved}, NVSHMEM=${nvshmem_root:-none}, NCCL=${ep_nccl_cur}) -> log: ${BUILD_LOG}"
+  (
+    cd "${src_dir}"
+    rm -rf build ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so deep_ep/_C*.so 2>/dev/null || true
+    export CUDA_HOME="${cuda_home_cur}"
+    export PIP_NO_BUILD_ISOLATION=1
+    export CXX="${cxx_resolved}"
+    export CC="${cc_cur}"
+    export CUDAHOSTCXX="${cxx_resolved}"
+    [ -n "${nvcc_prepend_cur}" ] && export NVCC_PREPEND_FLAGS="${nvcc_prepend_cur}"
+    export TORCH_CUDA_ARCH_LIST="${det_arch_dot}"
+    if [ "${det_arch_dot}" != "9.0" ]; then
+      export DISABLE_AGGRESSIVE_PTX_INSTRS=1
+    fi
+    export EP_NCCL_ROOT_DIR="${ep_nccl_cur}"
+    export NCCL_HOME="${ep_nccl_cur}"
+    export NCCL_DIR="${ep_nccl_cur}"
+    export EP_SUPPRESS_NCCL_CHECK=1
+    export MAX_JOBS="${MAX_JOBS:-8}"
+    export CPATH="${cuda_home_cur}/include:${cuda_home_cur}/include/cccl:${ep_nccl_cur}/include${CPATH:+:${CPATH}}"
+    export LIBRARY_PATH="${ep_nccl_cur}/lib:${cuda_home_cur}/lib64:${cuda_home_cur}/lib64/stubs${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+    export LDFLAGS="-L${ep_nccl_cur}/lib -Wl,-rpath,${ep_nccl_cur}/lib ${LDFLAGS:-}"
+    export LD_LIBRARY_PATH="${ep_nccl_cur}/lib:${cuda_home_cur}/lib64:${LD_LIBRARY_PATH:-}"
+    if [[ -n "${nvshmem_root}" ]]; then
+      export NVSHMEM_DIR="${nvshmem_root}"
+      export EP_NVSHMEM_ROOT_DIR="${nvshmem_root}"
+      export LIBRARY_PATH="${nvshmem_root}/lib:${nvshmem_root}/lib64:${LIBRARY_PATH}"
+      export LD_LIBRARY_PATH="${nvshmem_root}/lib:${nvshmem_root}/lib64:${LD_LIBRARY_PATH}"
+    fi
+    "${PY_BIN}" -m pip install --no-build-isolation --no-deps --no-cache-dir . \
+      || "${PY_BIN}" -m pip install --no-build-isolation --no-deps -e .
+  ) > "${BUILD_LOG}" 2>&1 || {
+    echo "[DEPS-WARN] DeepEP build failed for ${src_dir}; compiler error summary:" >&2
+    grep -E 'error:|error [A-Z]+[0-9]+|fatal error|No such file or directory|undefined reference|FAILED:|nvcc fatal|Killed' \
+      "${BUILD_LOG}" | grep -v 'Error compiling objects' | head -n 30 >&2 || tail -n 35 "${BUILD_LOG}" >&2 || true
+    return 1
+  }
+
+  # Verify NVSHMEM was actually linked when building a V1-capable tree
+  if [[ "${needs_nvshmem}" -eq 1 ]]; then
+    local built_so
+    built_so="$("${PY_BIN}" -c '
+import ctypes, os
+from pathlib import Path
+ep_root = Path(os.environ.get("EP_NCCL_ROOT_DIR", "/opt/vcomm"))
+for so in (ep_root / "lib" / "libvcomm_pool.so", ep_root / "lib" / "libnccl.so.2.32.7"):
+    if so.is_file():
+        try: ctypes.CDLL(str(so), mode=ctypes.RTLD_GLOBAL)
+        except OSError: pass
+import torch, deep_ep
+d = Path(deep_ep.__file__).resolve().parent
+cands = list(d.glob("_C*.so")) + list(d.glob("deep_ep_cpp*.so")) + list(d.parent.glob("deep_ep_cpp*.so"))
+print(cands[0] if cands else "")
+' 2>/dev/null || true)"
+    if [[ -n "${built_so}" ]] && ! ldd "${built_so}" 2>/dev/null | grep -q nvshmem; then
+      echo "[DEPS-WARN] ${built_so} was built WITHOUT NVSHMEM (internode disabled)!" >&2
+      return 1
+    fi
+  fi
+  return 0
 }
 
 if ! deepep_ok; then
-  DEEPEP_SRC=""
+  if [[ "${VCOMM_SKIP_DEEPEP_INSTALL:-0}" = "1" ]]; then
+    fail "deep_ep missing (VCOMM_SKIP_DEEPEP_INSTALL=1)."
+  fi
+
+  DEFAULT_DEEPEP_BASE="/root/workspace"
+  if [ ! -w "/root" ] 2>/dev/null; then
+    DEFAULT_DEEPEP_BASE="${OUT_DIR}/src"
+  fi
+
+  BUILT_DEEPEP=0
+
+  # Case A: Explicit DEEPEP_GIT_REF requested by user
   if [[ -n "${DEEPEP_GIT_REF:-}" ]]; then
-    # Explicit ref requested: build exactly that, in its own directory.
-    DEEPEP_SRC="${DEEPEP_DIR:-${PARENT_DIR}/DeepEP-${DEEPEP_GIT_REF//\//_}}"
-    if [[ ! -f "${DEEPEP_SRC}/setup.py" ]]; then
-      echo ">>> [DEPS] cloning DeepEP ${DEEPEP_GIT_REF} -> ${DEEPEP_SRC}"
-      clone_deepep "${DEEPEP_SRC}" "${DEEPEP_GIT_REF}"
-    fi
-  elif DEEPEP_SRC="$(find_deepep_src)"; then
-    echo ">>> [DEPS] deep_ep missing -> found DeepEP source: ${DEEPEP_SRC}"
-  elif [[ "${VCOMM_SKIP_DEEPEP_INSTALL:-0}" = "1" ]]; then
-    fail "deep_ep missing (VCOMM_SKIP_DEEPEP_INSTALL=1). Run: bash scripts/setup_all.sh"
+    DEEPEP_SRC="${DEEPEP_DIR:-${DEFAULT_DEEPEP_BASE}/DeepEP-${DEEPEP_GIT_REF//\//_}}"
+    [[ -f "${DEEPEP_SRC}/setup.py" ]] || clone_deepep_ref "${DEEPEP_SRC}" "${DEEPEP_GIT_REF}" \
+      || fail "Failed to clone DeepEP ref=${DEEPEP_GIT_REF}"
+    build_deepep_tree "${DEEPEP_SRC}" || fail "DeepEP build failed for explicit DEEPEP_GIT_REF=${DEEPEP_GIT_REF}"
+    BUILT_DEEPEP=1
   else
-    DEEPEP_SRC="${DEEPEP_DIR:-/root/workspace/DeepEP}"
-    echo ">>> [DEPS] deep_ep missing and no source found -> cloning DeepEP to ${DEEPEP_SRC}"
-    clone_deepep "${DEEPEP_SRC}" ""
-  fi
-
-  DEEPEP_GEN="$(deepep_gen_of "${DEEPEP_SRC}")"
-
-  # Auto-fallback: DeepEP main (V2) is not buildable on CUDA 12.x / older torch.
-  if [[ "${DEEPEP_GEN}" = "v2_nccl_gin" && -z "${DEEPEP_GIT_REF:-}" ]] && ! deepep_v2_env_compatible; then
-    COMPAT_SRC="${PARENT_DIR}/DeepEP-${DEEPEP_COMPAT_REF}"
-    echo ">>> [DEPS] ${DEEPEP_SRC} is DeepEP V2 (needs CUDA>=13 + torch stable-ABI headers), not buildable here."
-    echo ">>> [DEPS] falling back to DeepEP ${DEEPEP_COMPAT_REF} (V1 NVSHMEM Buffer) -> ${COMPAT_SRC}"
-    if [[ ! -f "${COMPAT_SRC}/setup.py" ]] || [[ "$(deepep_gen_of "${COMPAT_SRC}")" != "v1_nvshmem" ]]; then
-      clone_deepep "${COMPAT_SRC}" "${DEEPEP_COMPAT_REF}"
-    fi
-    DEEPEP_SRC="${COMPAT_SRC}"
-    DEEPEP_GEN="$(deepep_gen_of "${DEEPEP_SRC}")"
-    [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]] || fail "DeepEP ${DEEPEP_COMPAT_REF} at ${DEEPEP_SRC} is not a V1 tree"
-  fi
-  echo ">>> [DEPS] DeepEP source=${DEEPEP_SRC} gen=${DEEPEP_GEN}"
-
-  # DeepEP V2 needs git submodules (third-party/deep_jit ...). An existing
-  # checkout cloned without --recursive fails deep inside ninja with a missing
-  # header, so always sync/init them (same logic as setup_all.sh:1277).
-  if [[ -f "${DEEPEP_SRC}/.gitmodules" ]]; then
-    NEED_SUBMOD=0
-    if git -C "${DEEPEP_SRC}" submodule status --recursive 2>/dev/null | grep -E '^[[:space:]]*-' >/dev/null; then
-      NEED_SUBMOD=1
-    fi
-    if grep -q "deep_jit" "${DEEPEP_SRC}/.gitmodules" && \
-       [[ ! -f "${DEEPEP_SRC}/third-party/deep_jit/include/deep_jit/backend/cuda/driver.hpp" ]]; then
-      NEED_SUBMOD=1
-    fi
-    if [[ "${NEED_SUBMOD}" -eq 1 ]]; then
-      echo ">>> [DEPS] initializing DeepEP git submodules (third-party/deep_jit ...)"
-      git -C "${DEEPEP_SRC}" submodule sync --recursive || true
-      git -C "${DEEPEP_SRC}" submodule update --init --recursive \
-        || fail "DeepEP submodule init failed in ${DEEPEP_SRC} (check network / mirrors.tencent.com)"
-    fi
-  fi
-
-  # V2 compiles against NCCL device headers (nccl_device.h + nccl_device/core.h).
-  # Prefer the VComm-NCCL build tree; /opt/vcomm/include only has a copied subset.
-  EP_ROOT="${EP_NCCL_ROOT_DIR:-}"
-  if [[ "${DEEPEP_GEN}" = "v2_nccl_gin" ]]; then
-    has_nccl_dev() { [[ -f "$1/include/nccl_device.h" && -f "$1/include/nccl_device/core.h" && -e "$1/lib/libnccl.so" ]]; }
-    if [[ -z "${EP_ROOT}" ]] || ! has_nccl_dev "${EP_ROOT}"; then
-      EP_ROOT=""
-      for cand in "${REPO_ROOT}/vcomm_nccl/build" /opt/vcomm; do
-        if has_nccl_dev "${cand}"; then EP_ROOT="${cand}"; break; fi
-      done
-    fi
-    [[ -n "${EP_ROOT}" ]] || fail "DeepEP V2 needs NCCL>=2.30 device headers (include/nccl_device.h + include/nccl_device/core.h + lib/libnccl.so). Not found in ${REPO_ROOT}/vcomm_nccl/build or /opt/vcomm. Run: bash scripts/h20_32gpu/setup_tencent_h20_node.sh"
-    echo ">>> [DEPS] DeepEP V2 EP_NCCL_ROOT_DIR=${EP_ROOT}"
-  fi
-  EP_ROOT="${EP_ROOT:-/opt/vcomm}"
-
-  NVSHMEM_ROOT=""
-  if [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]]; then
-    if ! NVSHMEM_ROOT="$(detect_nvshmem_dir)"; then
-      echo ">>> [DEPS] DeepEP V1 needs NVSHMEM (headers + libnvshmem_device.a) -> installing nvidia-nvshmem-cu12 (--no-deps) ..."
-      "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "nvidia-nvshmem-cu12==3.3.9" \
-        || "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "nvidia-nvshmem-cu12>=3.3.9" \
-        || "${PY_BIN}" -m pip install -q --no-deps "nvidia-nvshmem-cu12>=3.3.9" \
-        || true
-      NVSHMEM_ROOT="$(detect_nvshmem_dir)" || NVSHMEM_ROOT=""
-    fi
-    # Without NVSHMEM DeepEP V1 silently disables internode kernels -> multi-node EP breaks.
-    [[ -n "${NVSHMEM_ROOT}" ]] || fail "NVSHMEM (include/ + lib/libnvshmem_device.a) not found; DeepEP V1 would build intranode-only. Try: ${PY_BIN} -m pip install --no-deps nvidia-nvshmem-cu12==3.3.9"
-    echo ">>> [DEPS] NVSHMEM_DIR=${NVSHMEM_ROOT}"
-    if [[ -n "${NVSHMEM_ROOT}" ]]; then
-      # DeepEP links -lnvshmem_host; some wheels only ship the versioned .so.
-      for libd in "${NVSHMEM_ROOT}/lib" "${NVSHMEM_ROOT}/lib64"; do
-        [[ -d "${libd}" ]] || continue
-        if [[ ! -e "${libd}/libnvshmem_host.so" ]]; then
-          real_host="$(ls "${libd}"/libnvshmem_host.so.* 2>/dev/null | sort -V | tail -n 1 || true)"
-          [[ -n "${real_host}" ]] && ln -sf "$(basename "${real_host}")" "${libd}/libnvshmem_host.so" || true
-        fi
-      done
-    fi
-  fi
-
-  # --no-build-isolation needs these lightweight build tools (never touch torch).
-  for mod in setuptools wheel packaging; do
-    if ! "${PY_BIN}" -c "import ${mod}" >/dev/null 2>&1; then
-      "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "${mod}" >/dev/null 2>&1 || true
-    fi
-  done
-
-  # DeepEP V2's third-party/deep_jit (utils/exception.hpp) includes
-  # <elfutils/libdwfl.h> and links libdw for symbolized backtraces. Slim CUDA
-  # images don't ship it -> "fatal error: elfutils/libdwfl.h: No such file".
-  if [[ -d "${DEEPEP_SRC}/third-party/deep_jit" ]] || grep -rqs 'libdwfl' "${DEEPEP_SRC}/third-party" 2>/dev/null; then
-    elfutils_ok() {
-      [[ -f /usr/include/elfutils/libdwfl.h ]] && \
-        { ldconfig -p 2>/dev/null | grep 'libdw\.so' >/dev/null || ls /usr/lib*/libdw.so /usr/lib/x86_64-linux-gnu/libdw.so >/dev/null 2>&1; }
-    }
-    if ! elfutils_ok; then
-      echo ">>> [DEPS] DeepEP deep_jit needs elfutils dev headers (elfutils/libdwfl.h + libdw.so) -> installing ..."
-      if command -v apt-get >/dev/null 2>&1; then
-        if [[ ${#PIP_INDEX[@]} -gt 0 ]]; then
-          for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
-            [[ -f "$f" ]] && sed -i 's|https\?://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https\?://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
-          done
-        fi
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq >/dev/null 2>&1 || apt-get update || true
-        apt-get install -y -qq --no-install-recommends libdw-dev libelf-dev zlib1g-dev \
-          || fail "apt-get install libdw-dev libelf-dev failed (needed by DeepEP deep_jit)"
-        rm -rf /var/lib/apt/lists/* 2>/dev/null || true
-      elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y elfutils-devel elfutils-libelf-devel zlib-devel \
-          || fail "dnf install elfutils-devel failed (needed by DeepEP deep_jit)"
-      elif command -v yum >/dev/null 2>&1; then
-        yum install -y elfutils-devel elfutils-libelf-devel zlib-devel \
-          || fail "yum install elfutils-devel failed (needed by DeepEP deep_jit)"
-      else
-        fail "no apt-get/dnf/yum to install elfutils dev headers (elfutils/libdwfl.h)"
+    # Case B: Existing local DeepEP checkout (skip if it's V2.5/V2.6 deep_jit on CUDA 12)
+    if DEEPEP_SRC="$(find_deepep_src)"; then
+      if grep -q "deep_jit" "${DEEPEP_SRC}/setup.py" 2>/dev/null && ! deepep_v2_jit_env_compatible; then
+        echo ">>> [DEPS] Existing ${DEEPEP_SRC} uses DeepEP V2.6 deep_jit (requires CUDA>=13 + torch stable ABI); switching to CUDA 12 compatible dual V1+V2 DeepEP ..."
+      elif build_deepep_tree "${DEEPEP_SRC}" && deepep_ok; then
+        BUILT_DEEPEP=1
       fi
-      ldconfig 2>/dev/null || true
-      [[ -f /usr/include/elfutils/libdwfl.h ]] \
-        || fail "elfutils/libdwfl.h still missing after install (expected /usr/include/elfutils/libdwfl.h)"
     fi
-    echo ">>> [DEPS] elfutils dev headers OK (/usr/include/elfutils/libdwfl.h)"
-  fi
 
-  CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
-  echo ">>> [DEPS] compiling DeepEP (${DEEPEP_GEN}, editable, --no-deps) -> log: ${BUILD_LOG}"
-  (
-    cd "${DEEPEP_SRC}"
-    # Drop half-built ninja objects from a previous failed attempt.
-    rm -rf build ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so deep_ep/_C*.so 2>/dev/null || true
-    export CUDA_HOME="${CUDA_HOME_CUR}"
-    export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}"
-    export EP_NCCL_ROOT_DIR="${EP_ROOT}"
-    export NCCL_HOME="${EP_ROOT}"
-    export NCCL_DIR="${EP_ROOT}"
-    export EP_SUPPRESS_NCCL_CHECK=1
-    export MAX_JOBS="${MAX_JOBS:-4}"
-    export LD_LIBRARY_PATH="${EP_ROOT}/lib:${CUDA_HOME_CUR}/lib64:${LD_LIBRARY_PATH:-}"
-    if [[ -n "${NVSHMEM_ROOT}" ]]; then
-      export NVSHMEM_DIR="${NVSHMEM_ROOT}"
-      export LD_LIBRARY_PATH="${NVSHMEM_ROOT}/lib:${NVSHMEM_ROOT}/lib64:${LD_LIBRARY_PATH}"
+    # Case C: Clone & build best compatible DeepEP tier automatically:
+    #   Tier 1 (CUDA>=13 + stable ABI): `main`
+    #   Tier 2 (CUDA 12.x + VComm NCCL 2.32.7): `DEEPEP_DUAL_REF` (`Buffer` V1 + `ElasticBuffer` V2)
+    #   Tier 3 (universal V1 fallback): `DEEPEP_COMPAT_REF` (`v1.2.1` NVSHMEM `Buffer`)
+    if [[ "${BUILT_DEEPEP}" -eq 0 ]] && deepep_v2_jit_env_compatible; then
+      MAIN_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-main"
+      echo ">>> [DEPS] Cloning & building DeepEP main (CUDA>=13 V2) -> ${MAIN_SRC}"
+      if clone_deepep_ref "${MAIN_SRC}" "main" && build_deepep_tree "${MAIN_SRC}" && deepep_ok; then
+        BUILT_DEEPEP=1
+      fi
     fi
-    "${PY_BIN}" -m pip install --no-build-isolation --no-deps -v -e .
-  ) > "${BUILD_LOG}" 2>&1 || {
-    # The tail of the log is only the Python/ninja traceback; surface the
-    # actual nvcc/g++ diagnostics so the root cause is visible immediately.
-    echo "[DEPS-FAIL] DeepEP build failed. First compiler errors in ${BUILD_LOG}:" >&2
-    grep -nE 'error:|error [A-Z]+[0-9]+|fatal error|No such file or directory|undefined reference|FAILED:|nvcc fatal|Killed' \
-      "${BUILD_LOG}" | grep -v 'Error compiling objects' | head -n 30 >&2 || true
-    echo "[DEPS-FAIL] (full log: ${BUILD_LOG}; DeepEP=${DEEPEP_SRC} gen=${DEEPEP_GEN} EP_NCCL_ROOT_DIR=${EP_ROOT} MAX_JOBS=${MAX_JOBS:-4})" >&2
-    fail "DeepEP build from ${DEEPEP_SRC} failed. Fallback: bash scripts/setup_all.sh --deepep-dir ${DEEPEP_SRC}"
-  }
 
-  # V1 must be linked against NVSHMEM, else internode/low-latency kernels are compiled out.
-  if [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]]; then
-    DEEPEP_SO="$(ls "${DEEPEP_SRC}"/deep_ep_cpp*.so "${DEEPEP_SRC}"/build/lib*/deep_ep_cpp*.so 2>/dev/null | head -n 1 || true)"
-    if [[ -n "${DEEPEP_SO}" ]] && ! ldd "${DEEPEP_SO}" 2>/dev/null | grep nvshmem >/dev/null; then
-      fail "${DEEPEP_SO} was built WITHOUT NVSHMEM (internode disabled). Check NVSHMEM_DIR=${NVSHMEM_ROOT} and ${BUILD_LOG}"
+    if [[ "${BUILT_DEEPEP}" -eq 0 ]]; then
+      DUAL_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-dual-${DEEPEP_DUAL_REF:0:7}"
+      echo ">>> [DEPS] Cloning & building dual-backend DeepEP (${DEEPEP_DUAL_REF:0:7}: V1 Buffer + V2 ElasticBuffer) -> ${DUAL_SRC}"
+      if ( [[ -f "${DUAL_SRC}/setup.py" ]] || clone_deepep_ref "${DUAL_SRC}" "${DEEPEP_DUAL_REF}" ) && \
+         build_deepep_tree "${DUAL_SRC}" && deepep_ok; then
+        BUILT_DEEPEP=1
+      fi
     fi
-    echo ">>> [DEPS] DeepEP V1 built with NVSHMEM: ${DEEPEP_SO:-<editable>}"
+
+    if [[ "${BUILT_DEEPEP}" -eq 0 ]]; then
+      COMPAT_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-${DEEPEP_COMPAT_REF}"
+      echo ">>> [DEPS] Falling back to DeepEP ${DEEPEP_COMPAT_REF} (V1 NVSHMEM Buffer) -> ${COMPAT_SRC}"
+      ( [[ -f "${COMPAT_SRC}/setup.py" ]] || clone_deepep_ref "${COMPAT_SRC}" "${DEEPEP_COMPAT_REF}" ) \
+        && build_deepep_tree "${COMPAT_SRC}" \
+        || fail "All DeepEP build tiers failed (see ${BUILD_LOG})."
+    fi
   fi
 fi
 
 # ------------------------------------------------------------------------------
-# 3. Hard preflight: never let setup / Ray start with a half-ready Python env.
+# 5. Re-verify `nvidia/nccl/lib/libnccl.so.2` Symlink & Hard Final Preflight
 # ------------------------------------------------------------------------------
-if ! "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}"; then
-  echo "[DEPS-FAIL] deep_ep still not usable on $(hostname) with ${PY_BIN}." >&2
-  echo "            Check ${BUILD_LOG} and: bash scripts/setup_all.sh" >&2
+if [ "${REPLACE_SYSTEM_NCCL:-1}" = "1" ] && [ -f "${EP_ROOT}/lib/libnccl.so.2.32.7" ]; then
+  NCCL_WHEEL_LIB="$("${PY_BIN}" -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
+  if [ -n "${NCCL_WHEEL_LIB}" ] && [ -d "${NCCL_WHEEL_LIB}" ] && [ -w "${NCCL_WHEEL_LIB}" ] && [ "${NCCL_WHEEL_LIB}" != "${EP_ROOT}/lib" ]; then
+    if [ -f "${NCCL_WHEEL_LIB}/libnccl.so.2" ] && [ ! -L "${NCCL_WHEEL_LIB}/libnccl.so.2" ] && [ ! -f "${NCCL_WHEEL_LIB}/libnccl.so.2.orig_stock" ]; then
+      mv "${NCCL_WHEEL_LIB}/libnccl.so.2" "${NCCL_WHEEL_LIB}/libnccl.so.2.orig_stock"
+    fi
+    cp -f "${EP_ROOT}/lib/libvcomm_pool.so" "${NCCL_WHEEL_LIB}/libvcomm_pool.so" 2>/dev/null || true
+    ln -sf "${EP_ROOT}/lib/libnccl.so.2.32.7" "${NCCL_WHEEL_LIB}/libnccl.so.2"
+    ln -sf libnccl.so.2 "${NCCL_WHEEL_LIB}/libnccl.so"
+  fi
+fi
+
+TORCH_AFTER_VER="$("${PY_BIN}" -c 'import importlib.metadata as m; print(m.version("torch"))')"
+if [ "${TORCH_AFTER_VER}" != "${TORCH_EXACT_VER}" ]; then
+  fail "Container torch version changed unexpectedly (${TORCH_EXACT_VER} -> ${TORCH_AFTER_VER})!"
+fi
+
+if ! EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}"; then
+  echo "[DEPS-FAIL] deep_ep / runtime deps still not usable on $(hostname) with ${PY_BIN}." >&2
+  echo "            Check ${BUILD_LOG}" >&2
   exit 1
 fi
 
-echo ">>> [DEPS-OK] $(hostname): wandb + deep_ep ready for slime/VComm eval"
+echo ">>> [DEPS-OK] $(hostname): all Python + C++/CUDA dependencies (torch=${TORCH_EXACT_VER}, ray, wandb, tms, deep_ep, slime deps) verified!"

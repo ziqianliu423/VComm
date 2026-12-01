@@ -121,6 +121,17 @@ def build_chained_ld_preload(existing_preload: str = "", vcomm_lib_dir: Optional
     hook_so = next((p for p in hook_cands if p and Path(p).is_file()), "")
     nccl_so = next((p for p in nccl_cands if p and Path(p).is_file()), "")
 
+    is_cuda12 = False
+    if "torch" in sys.modules:
+        t_cuda = str(getattr(getattr(sys.modules["torch"], "version", None), "cuda", "") or "")
+        if t_cuda.startswith("12."):
+            is_cuda12 = True
+    if not is_cuda12:
+        for cdir in _discover_cuda_runtime_lib_dirs():
+            if any(Path(cdir).glob("libcudart.so.12*")) and not any(Path(cdir).glob("libcudart.so.13*")):
+                is_cuda12 = True
+                break
+
     tms_items = []
     other_items = []
     for raw in existing_preload.split(":"):
@@ -128,6 +139,12 @@ def build_chained_ld_preload(existing_preload: str = "", vcomm_lib_dir: Optional
         if not item:
             continue
         if "torch_memory_saver" in item:
+            # Upstream THUDM/slime checks `_cu13.abi3.so` before `_cu12.abi3.so`;
+            # torch_memory_saver >= 0.0.10 ships BOTH in the same wheel.
+            if is_cuda12 and "_cu13." in item:
+                cu12_cand = item.replace("_cu13.", "_cu12.")
+                if Path(cu12_cand).is_file():
+                    item = cu12_cand
             if item not in tms_items:
                 tms_items.append(item)
         elif item not in (hook_so, nccl_so) and "libvcomm_pg_hook.so" not in item and "libnccl.so" not in item:
@@ -544,9 +561,64 @@ def auto_activate() -> bool:
     os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
     os.environ.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
     os.environ.setdefault("SLIME_DESTROY_WORLD_PROCESS_GROUP", "0")
-    vcomm_home = os.environ.get("VCOMM_HOME", "/opt/vcomm")
+
+    pkg_dir = Path(__file__).resolve().parent
+    prefix_guess = pkg_dir.parent.parent
+    vcomm_home = os.environ.get("VCOMM_HOME", "")
+    if not vcomm_home:
+        if (prefix_guess / "lib" / "libnccl.so.2.32.7").is_file():
+            vcomm_home = str(prefix_guess)
+        else:
+            vcomm_home = "/opt/vcomm"
+    vcomm_lib_dir = Path(os.environ.get("VCOMM_LIB_DIR", str(Path(vcomm_home) / "lib")))
     if (Path(vcomm_home) / "include" / "nccl.h").is_file():
         os.environ.setdefault("EP_NCCL_ROOT_DIR", vcomm_home)
+    if vcomm_lib_dir.is_dir():
+        os.environ.setdefault("VCOMM_HOME", vcomm_home)
+        os.environ.setdefault("VCOMM_LIB_DIR", str(vcomm_lib_dir))
+
+    # Register VComm's `libvcomm_pool.so` + `libnccl.so.2.32.7` (SONAME `libnccl.so.2`) in
+    # `RTLD_GLOBAL` BEFORE `import torch` or `import deep_ep` runs, so neither PyTorch's
+    # bundled `nvidia/nccl/lib/libnccl.so.2` RPATH nor missing `LD_PRELOAD` can shadow
+    # VComm-NCCL 2.32.7 (`ncclCommSuspend` + `ncclTeamWorld`).
+    cur_preload = os.environ.get("LD_PRELOAD", "")
+    if "libamem" not in cur_preload and os.environ.get("VCOMM_PRELOAD_NCCL_GLOBAL", "1") != "0":
+        try:
+            import ctypes
+
+            for cdir in _discover_cuda_runtime_lib_dirs():
+                for crt in sorted(Path(cdir).glob("libcudart.so.*"), reverse=True):
+                    if crt.is_file():
+                        try:
+                            ctypes.CDLL(str(crt), mode=ctypes.RTLD_GLOBAL)
+                            break
+                        except OSError:
+                            continue
+                else:
+                    continue
+                break
+
+            pool_cands = [
+                vcomm_lib_dir / "libvcomm_pool.so",
+                pkg_dir / "lib" / "libvcomm_pool.so",
+            ]
+            for pc in pool_cands:
+                if pc.is_file():
+                    ctypes.CDLL(str(pc), mode=ctypes.RTLD_GLOBAL)
+                    break
+
+            nccl_cands = [
+                Path(os.environ["VCOMM_NCCL_LIB"]) if os.environ.get("VCOMM_NCCL_LIB") else None,
+                vcomm_lib_dir / "libnccl.so.2.32.7",
+                pkg_dir.parent.parent / "vcomm_nccl" / "build" / "lib" / "libnccl.so.2.32.7",
+            ]
+            for nc in nccl_cands:
+                if nc is not None and nc.is_file():
+                    ctypes.CDLL(str(nc), mode=ctypes.RTLD_GLOBAL)
+                    break
+        except Exception:
+            pass
+
     _sync_expandable_segments_alloc_conf(os.environ)
     try:
         enable_deepep_hook()

@@ -39,8 +39,11 @@ JOBS=$(( JOBS > 48 ? 48 : JOBS ))
 COMPUTE_ARCH="${GPU_ARCH/sm_/compute_}"
 NVCC_GENCODE="-gencode=arch=${COMPUTE_ARCH},code=${GPU_ARCH}"
 
-if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
+if curl -fsSL --connect-timeout 2 --max-time 4 \
+     "https://mirrors.tencent.com/github.com/ziqianliu423/VComm.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
   git config --global url."https://mirrors.tencent.com/github.com/".insteadOf "https://github.com/" || true
+else
+  git config --global --unset-all url."https://mirrors.tencent.com/github.com/".insteadOf 2>/dev/null || true
 fi
 
 if [ -d "${CUDA_HOME}/lib64/stubs" ]; then

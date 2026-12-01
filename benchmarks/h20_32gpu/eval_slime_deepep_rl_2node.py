@@ -44,6 +44,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from argparse import Namespace
 from contextlib import nullcontext
@@ -873,6 +874,7 @@ def run_tp1_rollout_kv_benchmark(
     ctx_len: int,
     vcomm_reclaimed_mb: float,
     trajectories_per_gpu: int = 16,
+    mem_accounting: str = "sglang",
 ) -> Dict[str, float]:
     """Allocate REAL Qwen3-30B-A3B TP=1 weights (56.9 GiB) + runtime + 16K KV-Cache & measure live decode + wave time."""
     _, total_b = torch.cuda.mem_get_info(device)
@@ -894,31 +896,68 @@ def run_tp1_rollout_kv_benchmark(
 
     rollout_tp1_wt = torch.empty((global_total_params,), dtype=torch.bfloat16, device=device)
     rollout_tp1_wt.fill_(0.01)  # physically commit & initialize clean finite BF16 (~14 ms at 4 TB/s H20 HBM3)
-    rt_elems = max(1, (eff_runtime_mb * 1024 * 1024) // 2)
+    torch.cuda.synchronize(device)
+    used_wt_mb = gpu_used_mb()  # residual train-side HBM (after VComm/TMS sleep) + TP=1 weights
+
+    # Two runtime-workspace accountings (both reported, `mem_accounting` picks the headline):
+    #  - legacy: runtime workspace is charged INSIDE util*HBM together with weights+KV (old behaviour).
+    #  - sglang: like SGLang `mem_fraction_static`, weights+KV <= util*HBM and the runtime workspace
+    #    (CUDA graphs, activations, MoE scratch) lives in the remaining (1-util)*HBM slice.
+    legacy_rt_mb = float(eff_runtime_mb)
+    sglang_rt_mb = float(max(512.0, min(float(rollout_runtime_mb), total_mb * (1.0 - rollout_gpu_util) - 1024.0)))
+    acct = "legacy" if str(mem_accounting).lower() == "legacy" else "sglang"
+    # Physically reserve the SMALLER workspace so the KV of BOTH accountings can be really allocated
+    # and benchmarked; the other one is charged analytically against the same measured baseline.
+    phys_rt_mb = min(legacy_rt_mb, sglang_rt_mb)
+    rt_elems = max(1, int(phys_rt_mb * 1024 * 1024) // 2)
     rollout_rt_buf = torch.empty((rt_elems,), dtype=torch.bfloat16, device=device)
     rollout_rt_buf[::524288].zero_()
     torch.cuda.synchronize(device)
 
     free_after_base_b, _ = torch.cuda.mem_get_info(device)
     free_after_base_mb = free_after_base_b / (1024.0 * 1024.0)
-    hbm_rollout_base_mb = gpu_used_mb()
-    kv_with_vcomm_mb = max(0.0, min(gpu_cap_mb - hbm_rollout_base_mb, free_after_base_mb - 2048.0))
-    kv_no_vcomm_mb = max(0.0, kv_with_vcomm_mb - vcomm_reclaimed_mb)
+
+    def _kv_with_mb(rt_mb: float, rt_inside_cap: bool) -> float:
+        cap_term = gpu_cap_mb - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
+        phys_term = free_after_base_mb - (rt_mb - phys_rt_mb) - 2048.0
+        return max(0.0, min(cap_term, phys_term))
+
+    kv_with_by = {"legacy": _kv_with_mb(legacy_rt_mb, True), "sglang": _kv_with_mb(sglang_rt_mb, False)}
+    kv_no_by = {k: max(0.0, v - vcomm_reclaimed_mb) for k, v in kv_with_by.items()}
+    rt_by = {"legacy": legacy_rt_mb, "sglang": sglang_rt_mb}
+    eff_runtime_mb = int(rt_by[acct])
+    hbm_rollout_base_mb = used_wt_mb + rt_by[acct]
+    kv_with_vcomm_mb = kv_with_by[acct]
+    kv_no_vcomm_mb = kv_no_by[acct]
 
     if kv_with_vcomm_mb < seq_kv_mb and eff_ctx_len > 1024:
         while eff_ctx_len > 1024 and (eff_ctx_len * kv_bytes_per_tok) / (1024.0 * 1024.0) > max(256.0, free_after_base_mb - 1536.0):
             eff_ctx_len //= 2
         seq_kv_mb = (eff_ctx_len * kv_bytes_per_tok) / (1024.0 * 1024.0)
 
-    seqs_with_vcomm = max(1, int(kv_with_vcomm_mb // seq_kv_mb))
-    raw_seqs_no_vcomm = int(kv_no_vcomm_mb // seq_kv_mb)
-    no_vcomm_oom = 1.0 if raw_seqs_no_vcomm < 1 else 0.0
-    seqs_no_vcomm = max(1, raw_seqs_no_vcomm)
-    kv_gain_pct = ((kv_with_vcomm_mb - kv_no_vcomm_mb) / kv_no_vcomm_mb * 100.0) if kv_no_vcomm_mb > 1.0 else 999.0
+    def _seq_stats(kv_with: float, kv_no: float) -> Dict[str, float]:
+        s_with = max(1, int(kv_with // seq_kv_mb))
+        raw_no = int(kv_no // seq_kv_mb)
+        return {
+            "seqs_with": float(s_with),
+            "raw_seqs_no": float(raw_no),
+            "seqs_no": float(max(1, raw_no)),
+            "oom_no": 1.0 if raw_no < 1 else 0.0,
+            "kv_gain_pct": ((kv_with - kv_no) / kv_no * 100.0) if kv_no > 1.0 else 999.0,
+        }
 
-    # 2. Actually allocate live PagedAttention KV-Cache for `seqs_with_vcomm` trajectories in freed HBM!
+    st_by = {k: _seq_stats(kv_with_by[k], kv_no_by[k]) for k in ("legacy", "sglang")}
+    seqs_with_vcomm = int(st_by[acct]["seqs_with"])
+    raw_seqs_no_vcomm = int(st_by[acct]["raw_seqs_no"])
+    no_vcomm_oom = st_by[acct]["oom_no"]
+    seqs_no_vcomm = int(st_by[acct]["seqs_no"])
+    kv_gain_pct = st_by[acct]["kv_gain_pct"]
+
+    # 2. Actually allocate live PagedAttention KV-Cache for the largest concurrency of either accounting.
+    max_phys_seqs = max(1, int(max(0.0, free_after_base_mb - 1024.0) // seq_kv_mb))
+    alloc_seqs = min(max_phys_seqs, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
     kv_cache = torch.empty(
-        (num_layers, 2, seqs_with_vcomm, num_kv_heads, eff_ctx_len, head_dim),
+        (num_layers, 2, alloc_seqs, num_kv_heads, eff_ctx_len, head_dim),
         dtype=torch.bfloat16,
         device=device,
     )
@@ -936,6 +975,7 @@ def run_tp1_rollout_kv_benchmark(
     bsz_tps_cache: Dict[int, float] = {}
 
     def _bench_decode_bsz(bsz: int) -> float:
+        bsz = max(1, min(int(bsz), alloc_seqs))
         if bsz in bsz_tps_cache:
             return bsz_tps_cache[bsz]
         q_dec = torch.randn((bsz, num_heads, 1, head_dim), dtype=torch.bfloat16, device=device)
@@ -1014,6 +1054,32 @@ def run_tp1_rollout_kv_benchmark(
     waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
 
+    # Secondary accounting (always reported next to the headline one)
+    acct_extra: Dict[str, float] = {}
+    for a_name in ("legacy", "sglang"):
+        st = st_by[a_name]
+        s_no, s_with = int(st["seqs_no"]), int(st["seqs_with"])
+        t_no = _bench_decode_bsz(s_no)
+        t_with = _bench_decode_bsz(s_with) if s_with != s_no else t_no
+        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]))
+        w_with, r_with = _compute_wave_time_s(s_with, False)
+        acct_extra.update({
+            f"rollout_runtime_mb_{a_name}": rt_by[a_name],
+            f"rollout_kv_no_vcomm_mb_{a_name}": kv_no_by[a_name],
+            f"rollout_kv_with_vcomm_mb_{a_name}": kv_with_by[a_name],
+            f"rollout_kv_gain_pct_{a_name}": st["kv_gain_pct"],
+            f"rollout_seqs_no_vcomm_{a_name}": st["raw_seqs_no"],
+            f"rollout_seqs_with_vcomm_{a_name}": st["seqs_with"],
+            f"rollout_tps_no_vcomm_{a_name}": t_no,
+            f"rollout_tps_with_vcomm_{a_name}": t_with,
+            f"rollout_tps_gain_pct_{a_name}": ((t_with - t_no) / t_no * 100.0) if t_no > 0.0 else 0.0,
+            f"rollout_waves_no_vcomm_{a_name}": float(w_no),
+            f"rollout_waves_with_vcomm_{a_name}": float(w_with),
+            f"rollout_wave_s_no_vcomm_{a_name}": r_no,
+            f"rollout_wave_s_with_vcomm_{a_name}": r_with,
+            f"rollout_wave_speedup_x_{a_name}": (r_no / r_with) if r_with > 0.0 else 1.0,
+        })
+
     kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
     del kv_cache, rollout_rt_buf, rollout_tp1_wt
     torch.cuda.empty_cache()
@@ -1040,66 +1106,142 @@ def run_tp1_rollout_kv_benchmark(
         "rollout_wave_s_with_vcomm": roll_s_with_vcomm,
         "rollout_wave_speedup_x": roll_wave_speedup_x,
         "rollout_no_vcomm_oom": no_vcomm_oom,
+        "rollout_mem_accounting_sglang": 1.0 if acct == "sglang" else 0.0,
+        **acct_extra,
     }
 
 
 class CPUStateOffloader:
-    """Pinned-CPU weight & AdamW optimizer state offloader (used when torch_memory_saver is absent)."""
+    """Contiguous single-slab pinned-CPU weight & optimizer offloader (used when TMS is absent).
+
+    Packs all model parameters + optimizer state tensors into ONE 256B-aligned pinned-CPU buffer
+    and restores them into ONE contiguous GPU buffer on a dedicated non-blocking stream, turning
+    3,000+ small H2D/D2H launches + allocator calls into a single PCIe Gen5 DMA that overlaps
+    cleanly with VComm's NCCL + DeepEP resume.
+    """
+
+    _ALIGN = 256
 
     def __init__(self, model: nn.Module, optimizer: Any) -> None:
         self.model = model
         self.optimizer = optimizer
-        self._cpu_params: Dict[str, torch.Tensor] = {}
-        self._cpu_opt: Dict[Tuple[int, str], torch.Tensor] = {}
+        self._flat_cpu: Optional[torch.Tensor] = None
+        self._flat_gpu: Optional[torch.Tensor] = None
+        self._total_bytes: int = 0
+        # Each slot spec: (kind, target_obj, key_or_none, shape, dtype, off, nbytes)
+        self._slots: List[Tuple[str, Any, Any, Tuple[int, ...], torch.dtype, int, int]] = []
+
+    def _collect_live_slots(self) -> List[Tuple[str, Any, Any, torch.Tensor]]:
+        items: List[Tuple[str, Any, Any, torch.Tensor]] = []
+        for p in self.model.parameters():
+            if p.data.numel() > 0:
+                items.append(("param", p, None, p.data))
+        if hasattr(self.optimizer, "entries"):
+            for e in self.optimizer.entries:
+                for k in ("master", "exp_avg", "exp_avg_sq"):
+                    t = e.get(k, None)
+                    if torch.is_tensor(t) and t.is_cuda and t.numel() > 0:
+                        items.append(("dict", e, k, t))
+        elif hasattr(self.optimizer, "state"):
+            for p in self.model.parameters():
+                st = self.optimizer.state.get(p, None)
+                if not st:
+                    continue
+                for k, v in st.items():
+                    if torch.is_tensor(v) and v.is_cuda and v.numel() > 0:
+                        items.append(("dict", st, k, v))
+        return items
+
+    @staticmethod
+    def _set_slot(kind: str, obj: Any, key: Any, tensor: torch.Tensor) -> None:
+        if kind == "param":
+            obj.data = tensor
+        else:
+            obj[key] = tensor
 
     def offload_to_cpu(self) -> None:
-        for name, p in self.model.named_parameters():
-            if name not in self._cpu_params:
-                self._cpu_params[name] = torch.empty_like(p.data, device="cpu", pin_memory=True)
-            self._cpu_params[name].copy_(p.data, non_blocking=True)
-            p.data = torch.empty((0,), dtype=p.dtype, device=p.device)
+        live = self._collect_live_slots()
+        need_rebuild = len(live) != len(self._slots)
+        if not need_rebuild:
+            for (_, _, _, t), (_, _, _, shp, dt, _, _) in zip(live, self._slots):
+                if tuple(t.shape) != shp or t.dtype != dt:
+                    need_rebuild = True
+                    break
+
+        if need_rebuild or self._flat_cpu is None:
+            off = 0
+            new_slots: List[Tuple[str, Any, Any, Tuple[int, ...], torch.dtype, int, int]] = []
+            for kind, obj, key, t in live:
+                nb = int(t.numel()) * int(t.element_size())
+                off = ((off + self._ALIGN - 1) // self._ALIGN) * self._ALIGN
+                new_slots.append((kind, obj, key, tuple(t.shape), t.dtype, off, nb))
+                off += nb
+            self._slots = new_slots
+            self._total_bytes = max(self._ALIGN, off)
+            self._flat_cpu = torch.empty((self._total_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+
+        assert self._flat_cpu is not None
+        can_single_dma = self._flat_gpu is not None and len(live) == len(self._slots)
+        if can_single_dma:
+            base_ptr = int(self._flat_gpu.data_ptr())
+            for (_, _, _, t), (_, _, _, _, _, off, _) in zip(live, self._slots):
+                if not t.is_contiguous() or int(t.data_ptr()) != base_ptr + off:
+                    can_single_dma = False
+                    break
+
+        if can_single_dma and self._flat_gpu is not None:
+            self._flat_cpu.copy_(self._flat_gpu, non_blocking=True)
+        else:
+            for (_, _, _, t), (_, _, _, _, dt, off, nb) in zip(live, self._slots):
+                src = t if t.is_contiguous() else t.contiguous()
+                self._flat_cpu[off : off + nb].view(dt).copy_(src.view(-1), non_blocking=True)
+
+        for p in self.model.parameters():
             if p.grad is not None:
                 p.grad = None
 
-        if hasattr(self.optimizer, "offload_state_to_cpu"):
-            self.optimizer.offload_state_to_cpu(self._cpu_opt)
-        else:
-            for idx, p in enumerate(self.model.parameters()):
-                st = self.optimizer.state.get(p, None)
-                if not st:
-                    continue
-                for k, v in list(st.items()):
-                    if torch.is_tensor(v) and v.is_cuda:
-                        key = (idx, k)
-                        if key not in self._cpu_opt:
-                            self._cpu_opt[key] = torch.empty_like(v, device="cpu", pin_memory=True)
-                        self._cpu_opt[key].copy_(v, non_blocking=True)
-                        st[k] = torch.empty((0,), dtype=v.dtype, device=v.device)
+        # Wait for D2H DMA to complete BEFORE dropping GPU references & freeing slab!
         torch.cuda.synchronize()
+        empty_by_dt: Dict[Tuple[torch.dtype, torch.device], torch.Tensor] = {}
+        for kind, obj, key, t in live:
+            ek = (t.dtype, t.device)
+            if ek not in empty_by_dt:
+                empty_by_dt[ek] = torch.empty((0,), dtype=t.dtype, device=t.device)
+            self._set_slot(kind, obj, key, empty_by_dt[ek])
+        self._flat_gpu = None
         torch.cuda.empty_cache()
 
-    def onload_to_gpu(self, device: torch.device) -> None:
-        for name, p in self.model.named_parameters():
-            cpu_t = self._cpu_params[name]
-            gpu_t = torch.empty_like(cpu_t, device=device)
-            gpu_t.copy_(cpu_t, non_blocking=True)
-            p.data = gpu_t
+    def begin_onload_async(
+        self, device: torch.device, stream: torch.cuda.Stream
+    ) -> Tuple[torch.cuda.Event, torch.cuda.Event]:
+        assert self._flat_cpu is not None, "begin_onload_async called before offload_to_cpu!"
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(stream):
+            ev0.record(stream)
+            flat_gpu = torch.empty((self._total_bytes,), dtype=torch.uint8, device=device)
+            flat_gpu.copy_(self._flat_cpu, non_blocking=True)
+            ev1.record(stream)
+        self._flat_gpu = flat_gpu
+        for kind, obj, key, shp, dt, off, nb in self._slots:
+            view_t = flat_gpu[off : off + nb].view(dt).view(shp)
+            self._set_slot(kind, obj, key, view_t)
+        return ev0, ev1
 
-        if hasattr(self.optimizer, "onload_state_to_gpu"):
-            self.optimizer.onload_state_to_gpu(self._cpu_opt, device)
-        else:
-            for idx, p in enumerate(self.model.parameters()):
-                st = self.optimizer.state.get(p, None)
-                if not st:
-                    continue
-                for k, v in list(st.items()):
-                    key = (idx, k)
-                    if key in self._cpu_opt:
-                        cpu_v = self._cpu_opt[key]
-                        gpu_v = torch.empty_like(cpu_v, device=device)
-                        gpu_v.copy_(cpu_v, non_blocking=True)
-                        st[k] = gpu_v
-        torch.cuda.synchronize()
+    def finish_onload(
+        self,
+        device: torch.device,
+        stream: torch.cuda.Stream,
+        events: Tuple[torch.cuda.Event, torch.cuda.Event],
+    ) -> float:
+        stream.synchronize()
+        torch.cuda.current_stream(device).wait_stream(stream)
+        return float(events[0].elapsed_time(events[1]))
+
+    def onload_to_gpu(self, device: torch.device) -> None:
+        s = torch.cuda.Stream(device=device)
+        evs = self.begin_onload_async(device, s)
+        self.finish_onload(device, s, evs)
 
 
 def vocab_parallel_action_logprobs(
@@ -1692,6 +1834,9 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.optimizer.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
+        # Re-record after first optimizer.step() so lazy AdamW exp_avg/exp_avg_sq states are attributed
+        # to `optimizer_and_ref_mb` instead of inflating `cuda_graph_static_mb`.
+        self.after_opt_hbm_mb = gpu_used_mb()
 
         self.cpu_offloader = None if self.use_tms else CPUStateOffloader(self.model, self.optimizer)
 
@@ -1908,22 +2053,78 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         }
         return self._last_sleep
 
-    def wake_up(self, tags: Any = None) -> Dict[str, float]:
-        t0 = time.perf_counter()
+    def _onload_weights(self) -> None:
         if self.use_tms:
             from torch_memory_saver import torch_memory_saver
             torch_memory_saver.resume()
         else:
             assert self.cpu_offloader is not None
             self.cpu_offloader.onload_to_gpu(self.device)
-        t_wt_ms = (time.perf_counter() - t0) * 1e3
 
+    def wake_up(self, tags: Any = None) -> Dict[str, float]:
+        # Overlapped onload (default):
+        #  - CPU-offloader path: enqueue ONE contiguous H2D DMA on a dedicated non-blocking stream
+        #    (`_wt_stream`, ~10 ms CPU, zero cross-rank skew), immediately run `reload_process_groups()`
+        #    (NCCL + DeepEP VMM remap, NIC UMR, parallel UDS FD import, 1 TCPStore barrier) concurrently
+        #    while the PCIe Copy Engine transfers weights, then sync `_wt_stream`.
+        #  - TMS path: run `reload_process_groups()` on a helper thread concurrently with `tms.resume()`.
+        # Disable with VCOMM_OVERLAP_ONLOAD=0.
+        overlap = os.environ.get("VCOMM_OVERLAP_ONLOAD", "1") == "1"
         clear_memory()
-        t1 = time.perf_counter()
-        # Exact unmodified Slime `reload_process_groups()` -> VComm resumes NCCL PGs + DeepEP in-place!
-        reload_process_groups()
-        torch.cuda.synchronize()
-        t_vcomm_ms = (time.perf_counter() - t1) * 1e3
+        t_wall0 = time.perf_counter()
+
+        if not hasattr(self, "_wt_onload_stream") or self._wt_onload_stream is None:
+            self._wt_onload_stream = torch.cuda.Stream(device=self.device)
+
+        if overlap and not self.use_tms:
+            assert self.cpu_offloader is not None
+            wt_evs = self.cpu_offloader.begin_onload_async(self.device, self._wt_onload_stream)
+            tc0 = time.perf_counter()
+            reload_process_groups()
+            t_vcomm_ms = (time.perf_counter() - tc0) * 1e3
+            t_wt_ms = self.cpu_offloader.finish_onload(self.device, self._wt_onload_stream, wt_evs)
+            torch.cuda.synchronize(self.device)
+        elif overlap and self.use_tms:
+            comm_box: Dict[str, Any] = {}
+
+            def _comm_resume() -> None:
+                tc0 = time.perf_counter()
+                try:
+                    torch.cuda.set_device(self.device)
+                    reload_process_groups()
+                except BaseException as exc:
+                    comm_box["err"] = exc
+                comm_box["ms"] = (time.perf_counter() - tc0) * 1e3
+
+            th = threading.Thread(target=_comm_resume, name="vcomm-onload", daemon=True)
+            th.start()
+            tw0 = time.perf_counter()
+            self._onload_weights()
+            torch.cuda.synchronize(self.device)
+            t_wt_ms = (time.perf_counter() - tw0) * 1e3
+            th.join()
+            if "err" in comm_box:
+                raise comm_box["err"]
+            t_vcomm_ms = float(comm_box.get("ms", 0.0))
+        else:
+            tw0 = time.perf_counter()
+            self._onload_weights()
+            torch.cuda.synchronize(self.device)
+            t_wt_ms = (time.perf_counter() - tw0) * 1e3
+            tc0 = time.perf_counter()
+            reload_process_groups()
+            torch.cuda.synchronize(self.device)
+            t_vcomm_ms = (time.perf_counter() - tc0) * 1e3
+        t_wall_ms = (time.perf_counter() - t_wall0) * 1e3
+
+        # Per-phase breakdown of the VComm resume (NCCL batch resume, DeepEP local remap / barrier / peer import)
+        brk: Dict[str, float] = {}
+        try:
+            last = vcomm.slime_integration.get_last_comm_lifecycle().get("resume") or {}
+            for k in ("nccl_ms", "ep_ms", "ep_local_ms", "ep_barrier1_ms", "ep_peers_ms", "ep_barrier2_ms"):
+                brk[f"onload_{k}"] = float(last.get(k, 0.0))
+        except Exception:
+            pass
 
         # Verify DeepEP V1 GPU VAs remained strictly invariant across sleep/wake
         va_ok = True
@@ -1939,6 +2140,10 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self._last_wake = {
             "vcomm_onload_ms": t_vcomm_ms,
             "weight_onload_ms": t_wt_ms,
+            "wake_wall_ms": t_wall_ms,
+            "onload_overlap_saved_ms": max(0.0, t_vcomm_ms + t_wt_ms - t_wall_ms),
+            "onload_overlap": 1.0 if overlap else 0.0,
+            **brk,
             "hbm_awake_mb": gpu_used_mb(),
             "va_invariant": 1.0 if va_ok else 0.0,
         }
@@ -1965,6 +2170,7 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     ctx_len=int(self.args.rollout_ctx_len),
                     vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
                     trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 32)),
+                    mem_accounting=str(getattr(self.args, "rollout_mem_accounting", "sglang")),
                 )
             else:
                 rollout_info = run_tp1_rollout_kv_benchmark(
@@ -1983,6 +2189,7 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     ctx_len=int(self.args.rollout_ctx_len),
                     vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
                     trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 16)),
+                    mem_accounting=str(getattr(self.args, "rollout_mem_accounting", "sglang")),
                 )
         torch.cuda.synchronize(self.device)
         t_rollout_bench_ms = (time.perf_counter() - t_roll0) * 1e3
@@ -2281,6 +2488,16 @@ def main() -> None:
     parser.add_argument("--rollout-kv-mb", type=int, default=8192)
     parser.add_argument("--rollout-gpu-util", type=float, default=0.90)
     parser.add_argument("--rollout-runtime-mb", type=int, default=0, help="0 = profile auto (15872 MB on >=16 GPUs, 14336 MB otherwise)")
+    parser.add_argument(
+        "--rollout-mem-accounting",
+        choices=["sglang", "legacy"],
+        default=os.environ.get("VCOMM_ROLLOUT_MEM_ACCOUNTING", "sglang"),
+        help=(
+            "Headline rollout KV accounting. sglang (default): like SGLang mem_fraction_static, weights+KV <= "
+            "util*HBM and the runtime workspace (CUDA graphs/activations) lives in the remaining (1-util) slice. "
+            "legacy: runtime is ALSO charged inside util*HBM (old numbers). Both are always reported."
+        ),
+    )
     parser.add_argument("--rollout-ctx-len", type=int, default=0, help="0 = auto (16384 for 30B-A3B, 32768 for 122B-A10B)")
     parser.add_argument("--trajectories-per-gpu", type=int, default=0, help="0 = auto (16 for 30B-A3B TP=1, 32 for 122B-A10B TP=4)")
     parser.add_argument("--no-mixed-precision-fp32", action="store_true")
@@ -2407,6 +2624,9 @@ def main() -> None:
         "VCOMM_POOL_OPT_SUPERSLAB",
         "VCOMM_POOL_OPT_UMBRELLA",
         "VCOMM_POOL_OPT_BATCH",
+        "VCOMM_OVERLAP_ONLOAD",
+        "VCOMM_DEEPEP_RESUME_FINAL_BARRIER",
+        "VCOMM_ROLLOUT_MEM_ACCOUNTING",
         "PYTHONDONTWRITEBYTECODE",
     ):
         if k in os.environ and os.environ[k]:
@@ -2453,6 +2673,7 @@ def main() -> None:
         rollout_kv_mb=args_cli.rollout_kv_mb,
         rollout_gpu_util=args_cli.rollout_gpu_util,
         rollout_runtime_mb=args_cli.rollout_runtime_mb,
+        rollout_mem_accounting=args_cli.rollout_mem_accounting,
         rollout_ctx_len=args_cli.rollout_ctx_len,
         trajectories_per_gpu=args_cli.trajectories_per_gpu,
         mixed_precision_fp32=(not args_cli.no_mixed_precision_fp32),
@@ -2546,6 +2767,83 @@ def main() -> None:
         avg_t_wall = _avg("t_step_total_with_sync_ms")
         max_err = max(m["graph_err"] for m in all_metrics)
 
+        def _avg_opt(key: str) -> Optional[float]:
+            vals = [float(m[key]) for m in all_metrics if key in m]
+            return (sum(vals) / len(vals)) if vals else None
+
+        # Onload breakdown (rank 0): NCCL batch resume | DeepEP local remap | barrier | peer FD import
+        onload_brk = {
+            k: _avg_opt(k)
+            for k in (
+                "wake_wall_ms", "onload_overlap_saved_ms", "onload_nccl_ms", "onload_ep_ms",
+                "onload_ep_local_ms", "onload_ep_barrier1_ms", "onload_ep_peers_ms", "onload_ep_barrier2_ms",
+            )
+        }
+        avg_wake_wall = onload_brk["wake_wall_ms"] if onload_brk["wake_wall_ms"] is not None else (avg_on + avg_wt_on)
+
+        # Both rollout accountings (headline = --rollout-mem-accounting)
+        acct_summary: Dict[str, Dict[str, Optional[float]]] = {}
+        for a_name in ("sglang", "legacy"):
+            acct_summary[a_name] = {
+                k: _avg_opt(f"rollout_{k}_{a_name}")
+                for k in (
+                    "runtime_mb", "kv_no_vcomm_mb", "kv_with_vcomm_mb", "kv_gain_pct", "seqs_no_vcomm", "seqs_with_vcomm",
+                    "tps_no_vcomm", "tps_with_vcomm", "tps_gain_pct", "waves_no_vcomm", "waves_with_vcomm",
+                    "wave_s_no_vcomm", "wave_s_with_vcomm", "wave_speedup_x",
+                )
+            }
+
+        # Modeled end-to-end RL iteration (rollout wave time is modeled from measured decode tok/s; train &
+        # switch costs are measured). Without VComm the NCCL/DeepEP buffers stay resident (0 switch cost).
+        t_train_s = avg_t_train / 1e3
+        t_wt_switch_s = (avg_wt_off + avg_wt_on) / 1e3
+        t_vcomm_switch_s = (avg_off + max(0.0, avg_wake_wall - avg_wt_on)) / 1e3
+
+        def _e2e(wave_no: Optional[float], wave_with: Optional[float]) -> Dict[str, Optional[float]]:
+            if wave_no is None or wave_with is None:
+                return {"e2e_iter_s_no_vcomm": None, "e2e_iter_s_with_vcomm": None, "e2e_speedup_x": None}
+            no_s = wave_no + t_train_s + t_wt_switch_s
+            yes_s = wave_with + t_train_s + t_wt_switch_s + t_vcomm_switch_s
+            return {
+                "e2e_iter_s_no_vcomm": no_s,
+                "e2e_iter_s_with_vcomm": yes_s,
+                "e2e_speedup_x": (no_s / yes_s) if yes_s > 0 else None,
+                "vcomm_switch_share_pct": (t_vcomm_switch_s / yes_s * 100.0) if yes_s > 0 else None,
+            }
+
+        e2e_head = _e2e(avg_wave_s_no, avg_wave_s_yes)
+        for a_name in ("sglang", "legacy"):
+            acct_summary[a_name].update(
+                _e2e(acct_summary[a_name]["wave_s_no_vcomm"], acct_summary[a_name]["wave_s_with_vcomm"])
+            )
+        head_acct = str(args_cli.rollout_mem_accounting)
+
+        def _f(v: Optional[float], fmt: str = ".1f") -> str:
+            return "n/a" if v is None else format(v, fmt)
+
+        acct_lines = ""
+        for a_name in ("sglang", "legacy"):
+            s = acct_summary[a_name]
+            if s["kv_with_vcomm_mb"] is None:
+                continue
+            acct_lines += (
+                f"  Rollout Acct [{a_name:<6}]{'*' if a_name == head_acct else ' '}      : runtime={_f(s['runtime_mb'], '.0f')} MB | "
+                f"KV {_f((s['kv_no_vcomm_mb'] or 0) / 1024, '.2f')}->{_f((s['kv_with_vcomm_mb'] or 0) / 1024, '.2f')} GiB "
+                f"(+{_f(s['kv_gain_pct'])}%) | seqs {_f(s['seqs_no_vcomm'], '.0f')}->{_f(s['seqs_with_vcomm'], '.0f')} | "
+                f"tok/s +{_f(s['tps_gain_pct'])}% | rollout {_f(s['wave_s_no_vcomm'])}s->{_f(s['wave_s_with_vcomm'])}s | "
+                f"E2E {_f(s['e2e_speedup_x'], '.3f')}x\n"
+            )
+        onload_line = (
+            f"  VComm Onload Breakdown (rank0)  : NCCL={_f(onload_brk['onload_nccl_ms'])} | EP local={_f(onload_brk['onload_ep_local_ms'])} "
+            f"+ barrier={_f(onload_brk['onload_ep_barrier1_ms'])} + peers={_f(onload_brk['onload_ep_peers_ms'])} "
+            f"+ barrier2={_f(onload_brk['onload_ep_barrier2_ms'])} ms | wake wall={_f(avg_wake_wall)} ms "
+            f"(overlap saved {_f(onload_brk['onload_overlap_saved_ms'])} ms)\n"
+        )
+        e2e_line = (
+            f"  Modeled E2E RL Iteration        : {_f(e2e_head['e2e_iter_s_no_vcomm'])}s -> {_f(e2e_head['e2e_iter_s_with_vcomm'])}s "
+            f"(Speedup={_f(e2e_head['e2e_speedup_x'], '.3f')}x, VComm switch = {_f(e2e_head.get('vcomm_switch_share_pct'), '.2f')}% of iter)\n"
+        )
+
         wf = init_summary["hbm_waterfall_mb"]
         eff_tp = min(args_cli.train_tp, args_cli.gpus_per_node, world_size)
         eff_dp = max(1, world_size // max(1, eff_tp))
@@ -2573,6 +2871,9 @@ def main() -> None:
             f"  Graph Verify / RollBench / Wall : GraphVerify={avg_t_gv:.1f} ms | RollBench={avg_t_roll_bench:.1f} ms | StepWall={avg_t_wall:.1f} ms\n"
             f"  Rollout TP={args_cli.rollout_tp} Live Decode Tput   : {avg_tps_no:.1f} -> {avg_tps_yes:.1f} tok/s/GPU (+{avg_tps_gain:.1f}%)\n"
             f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({avg_wave_s_no:.1f}s -> {avg_wave_s_yes:.1f}s, Speedup={avg_wave_sp:.2f}x)\n"
+            f"{onload_line}"
+            f"{acct_lines}"
+            f"{e2e_line}"
             f"  Pre-Captured CUDA Graph Max Err : {max_err:.2e}\n"
             f"================================================================================\n",
             flush=True,
@@ -2666,6 +2967,11 @@ def main() -> None:
                     "avg_t_rollout_bench_ms": avg_t_roll_bench,
                     "avg_t_step_total_with_sync_ms": avg_t_wall,
                     "graph_max_err": max_err,
+                    "rollout_mem_accounting": head_acct,
+                    "avg_wake_wall_ms": avg_wake_wall,
+                    "onload_breakdown_ms": onload_brk,
+                    "e2e_modeled": e2e_head,
+                    "rollout_accounting": acct_summary,
                 },
                 "steps": all_metrics,
             }

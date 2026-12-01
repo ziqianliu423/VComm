@@ -1302,6 +1302,7 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     ctx_len: int,
     vcomm_reclaimed_mb: float,
     trajectories_per_gpu: int = 16,
+    mem_accounting: str = "sglang",
 ) -> Dict[str, float]:
     """
     Allocate REAL `Qwen3.5-122B-A10B` TP=4 BF16 weights (56.86 GiB/GPU) + SGLang runtime +
@@ -1361,16 +1362,34 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
 
     rollout_wt = torch.empty((local_wt_params,), dtype=torch.bfloat16, device=device)
     rollout_wt.fill_(0.01)
-    rt_elems = max(1, (eff_runtime_mb * 1024 * 1024) // 2)
+    torch.cuda.synchronize(device)
+    free_after_wt_b, _ = torch.cuda.mem_get_info(device)
+    used_wt_mb = (total_b - free_after_wt_b) / (1024.0 * 1024.0)
+
+    legacy_rt_mb = float(eff_runtime_mb)
+    sglang_rt_mb = float(max(512.0, min(float(rollout_runtime_mb), total_mb * (1.0 - rollout_gpu_util) - 1024.0)))
+    acct = "legacy" if str(mem_accounting).lower() == "legacy" else "sglang"
+    phys_rt_mb = min(legacy_rt_mb, sglang_rt_mb)
+    rt_elems = max(1, int(phys_rt_mb * 1024 * 1024) // 2)
     rollout_rt_buf = torch.empty((rt_elems,), dtype=torch.bfloat16, device=device)
     rollout_rt_buf[::524288].zero_()
     torch.cuda.synchronize(device)
 
     free_after_base_b, _ = torch.cuda.mem_get_info(device)
     free_after_base_mb = free_after_base_b / (1024.0 * 1024.0)
-    hbm_rollout_base_mb = (total_b - free_after_base_b) / (1024.0 * 1024.0)
-    kv_with_vcomm_mb = max(0.0, min(gpu_cap_mb - hbm_rollout_base_mb, free_after_base_mb - 2048.0))
-    kv_no_vcomm_mb = max(0.0, kv_with_vcomm_mb - vcomm_reclaimed_mb)
+
+    def _kv_with_mb(rt_mb: float, rt_inside_cap: bool) -> float:
+        cap_term = gpu_cap_mb - used_wt_mb - (rt_mb if rt_inside_cap else 0.0)
+        phys_term = free_after_base_mb - (rt_mb - phys_rt_mb) - 2048.0
+        return max(0.0, min(cap_term, phys_term))
+
+    kv_with_by = {"legacy": _kv_with_mb(legacy_rt_mb, True), "sglang": _kv_with_mb(sglang_rt_mb, False)}
+    kv_no_by = {k: max(0.0, v - vcomm_reclaimed_mb) for k, v in kv_with_by.items()}
+    rt_by = {"legacy": legacy_rt_mb, "sglang": sglang_rt_mb}
+    eff_runtime_mb = int(rt_by[acct])
+    hbm_rollout_base_mb = used_wt_mb + rt_by[acct]
+    kv_with_vcomm_mb = kv_with_by[acct]
+    kv_no_vcomm_mb = kv_no_by[acct]
 
     if kv_with_vcomm_mb < seq_cache_mb and eff_ctx_len > 1024:
         while (
@@ -1381,27 +1400,41 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
             eff_ctx_len //= 2
         seq_cache_mb = (eff_ctx_len * kv_bytes_per_tok + deltanet_state_bytes_per_seq) / (1024.0 * 1024.0)
 
-    seqs_with_vcomm = max(1, int(kv_with_vcomm_mb // seq_cache_mb))
-    raw_seqs_no_vcomm = int(kv_no_vcomm_mb // seq_cache_mb)
-    no_vcomm_oom = 1.0 if raw_seqs_no_vcomm < 1 else 0.0
-    seqs_no_vcomm = max(1, raw_seqs_no_vcomm)
-    kv_gain_pct = ((kv_with_vcomm_mb - kv_no_vcomm_mb) / kv_no_vcomm_mb * 100.0) if kv_no_vcomm_mb > 1.0 else 999.0
+    def _seq_stats(kv_with: float, kv_no: float) -> Dict[str, float]:
+        s_with = max(1, int(kv_with // seq_cache_mb))
+        raw_no = int(kv_no // seq_cache_mb)
+        return {
+            "seqs_with": float(s_with),
+            "raw_seqs_no": float(raw_no),
+            "seqs_no": float(max(1, raw_no)),
+            "oom_no": 1.0 if raw_no < 1 else 0.0,
+            "kv_gain_pct": ((kv_with - kv_no) / kv_no * 100.0) if kv_no > 1.0 else 999.0,
+        }
+
+    st_by = {k: _seq_stats(kv_with_by[k], kv_no_by[k]) for k in ("legacy", "sglang")}
+    seqs_with_vcomm = int(st_by[acct]["seqs_with"])
+    raw_seqs_no_vcomm = int(st_by[acct]["raw_seqs_no"])
+    no_vcomm_oom = st_by[acct]["oom_no"]
+    seqs_no_vcomm = int(st_by[acct]["seqs_no"])
+    kv_gain_pct = st_by[acct]["kv_gain_pct"]
 
     # 2. Physically allocate BOTH live 12-layer Full-Attn KV-Cache AND live 36-layer DeltaNet SSM + Conv states!
+    max_phys_seqs = max(1, int(max(0.0, free_after_base_mb - 1024.0) // seq_cache_mb))
+    alloc_seqs = min(max_phys_seqs, max(int(st_by["legacy"]["seqs_with"]), int(st_by["sglang"]["seqs_with"])))
     kv_cache = torch.empty(
-        (num_full_layers, 2, seqs_with_vcomm, local_kv_heads, eff_ctx_len, head_dim),
+        (num_full_layers, 2, alloc_seqs, local_kv_heads, eff_ctx_len, head_dim),
         dtype=torch.bfloat16,
         device=device,
     )
     kv_cache.fill_(0.01)
     ssm_state = torch.empty(
-        (num_lin_layers, seqs_with_vcomm, local_lin_nv, lin_dk, lin_dv),
+        (num_lin_layers, alloc_seqs, local_lin_nv, lin_dk, lin_dv),
         dtype=torch.float32,
         device=device,
     )
     ssm_state.fill_(0.001)
     conv_state = torch.empty(
-        (num_lin_layers, seqs_with_vcomm, local_lin_conv_dim, conv_k - 1),
+        (num_lin_layers, alloc_seqs, local_lin_conv_dim, conv_k - 1),
         dtype=torch.bfloat16,
         device=device,
     )
@@ -1429,6 +1462,7 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     bsz_tps_cache: Dict[int, float] = {}
 
     def _bench_decode_bsz(bsz: int) -> float:
+        bsz = max(1, min(int(bsz), alloc_seqs))
         if bsz in bsz_tps_cache:
             return bsz_tps_cache[bsz]
         q_full = torch.randn((bsz, local_q_heads, 1, head_dim), dtype=torch.bfloat16, device=device)
@@ -1534,6 +1568,31 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
 
+    acct_extra: Dict[str, float] = {}
+    for a_name in ("legacy", "sglang"):
+        st = st_by[a_name]
+        s_no, s_with = int(st["seqs_no"]), int(st["seqs_with"])
+        t_no = _bench_decode_bsz(s_no)
+        t_with = _bench_decode_bsz(s_with) if s_with != s_no else t_no
+        w_no, r_no = _compute_wave_time_s(s_no, bool(st["oom_no"]))
+        w_with, r_with = _compute_wave_time_s(s_with, False)
+        acct_extra.update({
+            f"rollout_runtime_mb_{a_name}": rt_by[a_name],
+            f"rollout_kv_no_vcomm_mb_{a_name}": kv_no_by[a_name],
+            f"rollout_kv_with_vcomm_mb_{a_name}": kv_with_by[a_name],
+            f"rollout_kv_gain_pct_{a_name}": st["kv_gain_pct"],
+            f"rollout_seqs_no_vcomm_{a_name}": st["raw_seqs_no"],
+            f"rollout_seqs_with_vcomm_{a_name}": st["seqs_with"],
+            f"rollout_tps_no_vcomm_{a_name}": t_no,
+            f"rollout_tps_with_vcomm_{a_name}": t_with,
+            f"rollout_tps_gain_pct_{a_name}": ((t_with - t_no) / t_no * 100.0) if t_no > 0.0 else 0.0,
+            f"rollout_waves_no_vcomm_{a_name}": float(w_no),
+            f"rollout_waves_with_vcomm_{a_name}": float(w_with),
+            f"rollout_wave_s_no_vcomm_{a_name}": r_no,
+            f"rollout_wave_s_with_vcomm_{a_name}": r_with,
+            f"rollout_wave_speedup_x_{a_name}": (r_no / r_with) if r_with > 0.0 else 1.0,
+        })
+
     kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
     ssm_alloc_mb = (
         ssm_state.numel() * ssm_state.element_size() + conv_state.numel() * conv_state.element_size()
@@ -1564,6 +1623,8 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
         "rollout_wave_s_with_vcomm": roll_s_with_vcomm,
         "rollout_wave_speedup_x": roll_wave_speedup_x,
         "rollout_no_vcomm_oom": no_vcomm_oom,
+        "rollout_mem_accounting_sglang": 1.0 if acct == "sglang" else 0.0,
+        **acct_extra,
     }
 
 

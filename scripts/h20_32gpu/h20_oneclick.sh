@@ -413,18 +413,38 @@ ensure_node_built_and_loaded() {
 
   if [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
      [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
-     [ ! -f "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
      [ ! -f "${env_file}" ] || \
      [ "${REPO_ROOT}/vcomm_nccl/src/dev_runtime.cc" -nt "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
-     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
-     [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
-     ! nm -D "${vcomm_prefix}/lib/libvcomm_pg_hook.so" 2>/dev/null | grep -q vcomm_tms_enter_disable; then
-    echo ">>> [BUILD] 检测到首次安装或 C++ 源码已更新，执行完整一键编译安装 ..."
+     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pool.so" ]; then
+    echo ">>> [BUILD] 检测到首次安装或 NCCL/Pool C++ 源码已更新，执行完整一键编译安装 ..."
     PREFIX_DIR="${vcomm_prefix}" bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
     if [ "${vcomm_prefix}" = "/opt/vcomm" ] && [ -f /etc/profile.d/vcomm.sh ]; then
       env_file="/etc/profile.d/vcomm.sh"
     else
       env_file="${vcomm_prefix}/env.sh"
+    fi
+  elif [ ! -f "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
+       [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
+       ! nm -D "${vcomm_prefix}/lib/libvcomm_pg_hook.so" 2>/dev/null | grep -q vcomm_tms_enter_disable; then
+    echo ">>> [FAST-BUILD] 仅 vcomm_pg_hook.cpp 更新，增量重编 libvcomm_pg_hook.so (~2s) ..."
+    local cur_cuda="${CUDA_HOME:-/usr/local/cuda}"
+    [ -x "${cur_cuda}/bin/nvcc" ] || cur_cuda="$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)")")"
+    if make -C "${REPO_ROOT}/python/vcomm" all \
+         CUDA_HOME="${cur_cuda}" NCCL_HOME="${vcomm_prefix}" \
+         EXTRA_LDFLAGS="-L${vcomm_prefix}/lib" >/dev/null 2>&1; then
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/lib/"
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/lib/" 2>/dev/null || true
+      mkdir -p "${vcomm_prefix}/python/vcomm/lib"
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/python/vcomm/lib/"
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/python/vcomm/lib/" 2>/dev/null || true
+      cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true
+      cp -f "${REPO_ROOT}/benchmarks/"*.py "${vcomm_prefix}/benchmarks/" 2>/dev/null || true
+      cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py "${vcomm_prefix}/benchmarks/h20_32gpu/" 2>/dev/null || true
+      cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${vcomm_prefix}/scripts/h20_32gpu/" 2>/dev/null || true
+      echo "  [OK] libvcomm_pg_hook.so 增量更新完成"
+    else
+      echo "  [WARN] 增量编译失败，回退至完整编译安装 ..."
+      PREFIX_DIR="${vcomm_prefix}" bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
     fi
   else
     cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true

@@ -348,11 +348,21 @@ class VCommLiveDeepEPAdapter:
             )
             if rc1 != 0:
                 raise RuntimeError(f"vcomm_deepep_resume_local failed (rc={rc1})")
+            t_b1 = time.perf_counter()
+            # Barrier #1 (REQUIRED): every rank must have re-mapped + re-exported its LOCAL NVL buffer and
+            # re-bound its NVSHMEM heap MKeys before any peer imports those FDs or RDMA-writes into it.
             _host_group_barrier(self.group, self.buffer_id)
+            t_p = time.perf_counter()
             rc2 = int(self._lib.vcomm_deepep_resume_peers(self.buffer_id))
             if rc2 != 0:
                 raise RuntimeError(f"vcomm_deepep_resume_peers failed (rc={rc2})")
-            _host_group_barrier(self.group, self.buffer_id)
+            t_b2 = time.perf_counter()
+            # Barrier #2 (redundant, off by default): a rank only dereferences its OWN peer imports, and every
+            # remote target was already live at barrier #1; the first DeepEP kernel syncs ranks anyway.
+            # Skipping it removes one cross-node TCPStore round trip + slowest-rank skew from every onload.
+            if os.environ.get("VCOMM_DEEPEP_RESUME_FINAL_BARRIER", "0") == "1":
+                _host_group_barrier(self.group, self.buffer_id)
+            t_end = time.perf_counter()
             self._local_paused_flag = False
             nvl_after = self._query_ptr(use_rdma=False)
             rdma_after = self._query_ptr(use_rdma=True)
@@ -361,6 +371,10 @@ class VCommLiveDeepEPAdapter:
             return {
                 "elapsed_ms": dt_ms,
                 "local_resume_us": float(elapsed_us.value),
+                "local_resume_ms": (t_b1 - t0) * 1e3,
+                "barrier1_ms": (t_p - t_b1) * 1e3,
+                "peers_ms": (t_b2 - t_p) * 1e3,
+                "barrier2_ms": (t_end - t_b2) * 1e3,
                 "restored_bytes": int(restored.value),
                 "rkey_invariant": True,
                 "va_invariant": va_ok,

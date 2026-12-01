@@ -197,9 +197,19 @@ def ensure_vcomm_runtime_env(env: MutableMapping[str, str], vcomm_lib_dir: Optio
     _sync_expandable_segments_alloc_conf(env)
 
 
+_LAST_COMM_LIFECYCLE: Dict[str, Optional[Dict[str, Any]]] = {"suspend": None, "resume": None}
+
+
+def get_last_comm_lifecycle() -> Dict[str, Optional[Dict[str, Any]]]:
+    """Breakdown of the most recent VComm NCCL+DeepEP suspend/resume issued via slime's
+    `destroy_process_groups()` / `reload_process_groups()` (for benchmark instrumentation)."""
+    return dict(_LAST_COMM_LIFECYCLE)
+
+
 def vcomm_slime_comm_suspend(role_label: str = "actor") -> Dict[str, Any]:
     mgr = get_process_vcomm_manager()
     res = mgr.offload_actor(empty_cache=False)
+    _LAST_COMM_LIFECYCLE["suspend"] = res
     rank_str = os.environ.get("RANK", "0")
     if rank_str == "0" or os.environ.get("VCOMM_VERBOSE_LOG", "0") == "1":
         print(
@@ -214,6 +224,7 @@ def vcomm_slime_comm_suspend(role_label: str = "actor") -> Dict[str, Any]:
 def vcomm_slime_comm_resume(role_label: str = "actor", skip_deepep: bool = False) -> Dict[str, Any]:
     mgr = get_process_vcomm_manager()
     res = mgr.onload_actor(skip_deepep=skip_deepep)
+    _LAST_COMM_LIFECYCLE["resume"] = res
     rank_str = os.environ.get("RANK", "0")
     if rank_str == "0" or os.environ.get("VCOMM_VERBOSE_LOG", "0") == "1":
         print(

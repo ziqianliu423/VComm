@@ -505,7 +505,7 @@ static int sendFdOverUds(int sock, int fdToSend, int32_t status) {
 static int requestFdFromPeerUds(int ownerPid, uint64_t allocUid) {
   char path[108] = {};
   makeFdSockPath(ownerPid, path, sizeof(path));
-  for (int retry = 0; retry < 200; retry++) {
+  for (int retry = 0; retry < 5000; retry++) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) return -1;
     struct sockaddr_un addr = {};
@@ -537,7 +537,7 @@ static int requestFdFromPeerUds(int ownerPid, uint64_t allocUid) {
       return -1;
     }
     close(s);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
   }
   return -1;
 }
@@ -552,7 +552,7 @@ static void ensureFdServerStarted() {
   struct sockaddr_un addr = {};
   addr.sun_family = AF_UNIX;
   snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_fdSrvPath);
-  if (bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || listen(lfd, 64) != 0) {
+  if (bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || listen(lfd, 256) != 0) {
     close(lfd);
     return;
   }
@@ -606,16 +606,36 @@ static CUresult createGdrVmmHandle(int cudaDev, size_t bytes, CUmemGenericAlloca
 static void setLocalAndPeerAccess(CUdeviceptr va, size_t bytes, int ownerDev) {
   int nDevs = 1;
   if (cudaGetDeviceCount(&nDevs) != cudaSuccess || nDevs <= 0) nDevs = 1;
-  CUmemAccessDesc desc = {};
-  desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  if (nDevs > 64) nDevs = 64;
+  CUmemAccessDesc descs[64];
+  size_t cnt = 0;
   for (int d = 0; d < nDevs; d++) {
     int can = 0;
     if (d == ownerDev || (cudaDeviceCanAccessPeer(&can, d, ownerDev) == cudaSuccess && can)) {
-      desc.location.id = d;
-      (void)cuMemSetAccess(va, bytes, &desc, 1);
+      descs[cnt] = {};
+      descs[cnt].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      descs[cnt].location.id = d;
+      descs[cnt].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+      cnt++;
     }
   }
+  if (cnt > 0) {
+    (void)cuMemSetAccess(va, bytes, descs, cnt);
+  }
+}
+
+static cudaStream_t getEpAsyncStream(int cudaDev) {
+  static std::mutex s_mtx;
+  static cudaStream_t s_streams[64] = {};
+  int idx = (cudaDev >= 0 && cudaDev < 64) ? cudaDev : 0;
+  std::lock_guard<std::mutex> lk(s_mtx);
+  if (!s_streams[idx]) {
+    cudaSetDevice(cudaDev);
+    if (cudaStreamCreateWithFlags(&s_streams[idx], cudaStreamNonBlocking) != cudaSuccess) {
+      s_streams[idx] = nullptr;
+    }
+  }
+  return s_streams[idx];
 }
 
 // =========================================================================
@@ -2343,9 +2363,15 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
   auto bit = g_epBuffers.find(bufferId);
   if (bit == g_epBuffers.end()) return -1;
   if (!bit->second.paused) return 0;
-  cudaSetDevice(bit->second.cuda_dev);
+  int cudaDev = bit->second.cuda_dev;
+  cudaSetDevice(cudaDev);
+  // Dedicated non-blocking stream: avoids implicit sync with PyTorch's default/weight-onload streams
+  // and lets 4.8+ GiB GPU zeroing + header H2D restore overlap with CPU dmabuf MR + UMR rebind below.
+  cudaStream_t rStream = getEpAsyncStream(cudaDev);
+  bool needStreamSync = false;
 
   uint64_t restored = 0;
+  std::vector<EpNvshmemChunk*> resumedChunks;
 
   // 1. Remap local NVLink IPC & workspace VMM allocations at exact original VAs
   for (auto& ent : g_epLocalAllocs) {
@@ -2357,11 +2383,21 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
       return -3;
     }
     setLocalAndPeerAccess(ent->va, ent->aligned_size, ent->cuda_dev);
-    cudaMemset(reinterpret_cast<void*>(ent->va), 0, ent->aligned_size);
-    if (ent->stateful_tail_bytes > 0 && ent->host_tail_backup != nullptr) {
-      size_t off = ent->requested_size - ent->stateful_tail_bytes;
-      cudaMemcpy(reinterpret_cast<char*>(ent->va) + off, ent->host_tail_backup, ent->stateful_tail_bytes,
-                 cudaMemcpyHostToDevice);
+    if (rStream) {
+      cudaMemsetAsync(reinterpret_cast<void*>(ent->va), 0, ent->aligned_size, rStream);
+      if (ent->stateful_tail_bytes > 0 && ent->host_tail_backup != nullptr) {
+        size_t off = ent->requested_size - ent->stateful_tail_bytes;
+        cudaMemcpyAsync(reinterpret_cast<char*>(ent->va) + off, ent->host_tail_backup, ent->stateful_tail_bytes,
+                        cudaMemcpyHostToDevice, rStream);
+      }
+      needStreamSync = true;
+    } else {
+      cudaMemset(reinterpret_cast<void*>(ent->va), 0, ent->aligned_size);
+      if (ent->stateful_tail_bytes > 0 && ent->host_tail_backup != nullptr) {
+        size_t off = ent->requested_size - ent->stateful_tail_bytes;
+        cudaMemcpy(reinterpret_cast<char*>(ent->va) + off, ent->host_tail_backup, ent->stateful_tail_bytes,
+                   cudaMemcpyHostToDevice);
+      }
     }
     ent->handle = newH;
     if (ent->export_uid != 0) {
@@ -2376,7 +2412,7 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
     restored += ent->aligned_size;
   }
 
-  // 2. Remap NVSHMEM symmetric VMM heap chunks & locally UMR-rebind Indirect MKeys (0 B RKey exchange!)
+  // 2. Remap NVSHMEM symmetric VMM heap chunks & enqueue async GPU scrub/restore
   for (auto& ch : g_epNvshmemChunks) {
     if (ch->buffer_id != bufferId || !ch->unmapped) continue;
     CUmemGenericAllocationHandle newH = 0;
@@ -2386,16 +2422,28 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
       return -6;
     }
     setLocalAndPeerAccess(ch->va_base, ch->size, ch->cuda_dev);
-    cudaMemset(reinterpret_cast<void*>(ch->va_base), 0, ch->size);
+    if (rStream) {
+      cudaMemsetAsync(reinterpret_cast<void*>(ch->va_base), 0, ch->size, rStream);
+      if (ch->prefix_bytes > 0 && ch->host_prefix_buf != nullptr) {
+        cudaMemcpyAsync(reinterpret_cast<void*>(ch->va_base), ch->host_prefix_buf, ch->prefix_bytes,
+                        cudaMemcpyHostToDevice, rStream);
+      }
+      if (ch->suffix_bytes > 0 && ch->host_suffix_buf != nullptr) {
+        cudaMemcpyAsync(reinterpret_cast<char*>(ch->va_base) + ch->suffix_offset, ch->host_suffix_buf,
+                        ch->suffix_bytes, cudaMemcpyHostToDevice, rStream);
+      }
+      needStreamSync = true;
+    } else {
+      cudaMemset(reinterpret_cast<void*>(ch->va_base), 0, ch->size);
+      if (ch->prefix_bytes > 0 && ch->host_prefix_buf != nullptr) {
+        cudaMemcpy(reinterpret_cast<void*>(ch->va_base), ch->host_prefix_buf, ch->prefix_bytes, cudaMemcpyHostToDevice);
+      }
+      if (ch->suffix_bytes > 0 && ch->host_suffix_buf != nullptr) {
+        cudaMemcpy(reinterpret_cast<char*>(ch->va_base) + ch->suffix_offset, ch->host_suffix_buf, ch->suffix_bytes,
+                   cudaMemcpyHostToDevice);
+      }
+    }
     rebindCpuDmabufVmas(*ch);
-
-    if (ch->prefix_bytes > 0 && ch->host_prefix_buf != nullptr) {
-      cudaMemcpy(reinterpret_cast<void*>(ch->va_base), ch->host_prefix_buf, ch->prefix_bytes, cudaMemcpyHostToDevice);
-    }
-    if (ch->suffix_bytes > 0 && ch->host_suffix_buf != nullptr) {
-      cudaMemcpy(reinterpret_cast<char*>(ch->va_base) + ch->suffix_offset, ch->host_suffix_buf, ch->suffix_bytes,
-                 cudaMemcpyHostToDevice);
-    }
 
     if (ch->export_uid != 0) {
       int newFd = -1;
@@ -2408,14 +2456,23 @@ int vcomm_deepep_resume_local(int bufferId, uint64_t* outRestoredBytes, double* 
       cuMemRelease(newH);
     }
 
+    ch->unmapped = false;
+    restored += ch->size;
+    resumedChunks.push_back(ch.get());
+  }
+
+  // 3. Re-pin dmabuf leaf MRs & UMR-rebind Indirect MKeys on CPU/NIC CONCURRENTLY with GPU rStream scrub!
+  for (EpNvshmemChunk* ch : resumedChunks) {
     if (vcommSymmMrResumeRange(reinterpret_cast<void*>(ch->va_base), ch->size) != VCOMM_SUCCESS) {
       return -7;
     }
-    ch->unmapped = false;
-    restored += ch->size;
   }
 
-  cudaDeviceSynchronize();
+  if (needStreamSync && rStream) {
+    cudaStreamSynchronize(rStream);
+  } else if (!rStream) {
+    cudaDeviceSynchronize();
+  }
   double dt = nowUs() - t0;
   bit->second.last_resume_us = dt;
   if (outRestoredBytes) *outRestoredBytes = restored;
@@ -2439,27 +2496,103 @@ int vcomm_deepep_resume_peers(int bufferId) {
       }
     }
   }
+  if (todo.empty()) {
+    std::lock_guard<std::mutex> lk(g_epMtx);
+    auto bit = g_epBuffers.find(bufferId);
+    if (bit != g_epBuffers.end()) bit->second.paused = false;
+    return 0;
+  }
 
+  // 1. Prefetch POSIX FDs from all intra-node peer PIDs in parallel (avoids 7x serial UDS round-trips
+  //    and prevents 8 ranks from hammering the same peer's accept thread in lockstep).
+  const int myPid = (int)getpid();
+  std::vector<int> recvFds(todo.size(), -1);
+  std::unordered_map<int, std::vector<size_t>> byPeerPid;
+  for (size_t i = 0; i < todo.size(); i++) {
+    if (todo[i].owner_pid != myPid) {
+      byPeerPid[todo[i].owner_pid].push_back(i);
+    }
+  }
+  if (byPeerPid.size() > 1) {
+    std::vector<std::pair<int, std::vector<size_t>>> groups(byPeerPid.begin(), byPeerPid.end());
+    std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    size_t rot = (size_t)(myPid > 0 ? myPid : 0) % groups.size();
+    std::rotate(groups.begin(), groups.begin() + rot, groups.end());
+
+    std::atomic<int> fdErr{0};
+    std::vector<std::thread> ths;
+    ths.reserve(groups.size());
+    for (size_t g = 0; g < groups.size(); g++) {
+      ths.emplace_back([&, g]() {
+        EpBypassGuard thGuard;
+        for (size_t idx : groups[g].second) {
+          int fd = requestFdFromPeerUds(todo[idx].owner_pid, todo[idx].alloc_uid);
+          if (fd < 0) {
+            fdErr.store(1, std::memory_order_relaxed);
+            break;
+          }
+          recvFds[idx] = fd;
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+    if (fdErr.load(std::memory_order_relaxed) != 0) {
+      for (int fd : recvFds) {
+        if (fd >= 0) close(fd);
+      }
+      return -3;
+    }
+  } else {
+    for (auto& kv : byPeerPid) {
+      for (size_t idx : kv.second) {
+        int fd = requestFdFromPeerUds(todo[idx].owner_pid, todo[idx].alloc_uid);
+        if (fd < 0) {
+          for (int ofd : recvFds) {
+            if (ofd >= 0) close(ofd);
+          }
+          return -3;
+        }
+        recvFds[idx] = fd;
+      }
+    }
+  }
+
+  auto closeRemainingFds = [&]() {
+    for (int& fd : recvFds) {
+      if (fd >= 0) {
+        close(fd);
+        fd = -1;
+      }
+    }
+  };
+
+  // 2. Import & map VAs serially on this GPU (avoids per-GPU NVIDIA RM lock self-contention)
   cudaSetDevice(cudaDev);
-  for (const auto& pi : todo) {
+  for (size_t i = 0; i < todo.size(); i++) {
+    const auto& pi = todo[i];
     CUmemGenericAllocationHandle impH = 0;
-    if (pi.owner_pid == (int)getpid()) {
+    if (pi.owner_pid == myPid) {
       std::lock_guard<std::mutex> lk(g_epMtx);
       auto eit = g_epExports.find(pi.alloc_uid);
       if (eit == g_epExports.end() ||
           cuMemRetainAllocationHandle(&impH, reinterpret_cast<void*>(eit->second.local_va)) != CUDA_SUCCESS) {
+        closeRemainingFds();
         return -2;
       }
     } else {
-      int recvFd = requestFdFromPeerUds(pi.owner_pid, pi.alloc_uid);
-      if (recvFd < 0) return -3;
+      int recvFd = recvFds[i];
+      recvFds[i] = -1;
       CUresult cr = cuMemImportFromShareableHandle(&impH, (void*)(uintptr_t)recvFd,
                                                    CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
       close(recvFd);
-      if (cr != CUDA_SUCCESS) return -4;
+      if (cr != CUDA_SUCCESS) {
+        closeRemainingFds();
+        return -4;
+      }
     }
     if (cuMemMap(pi.peer_va, pi.aligned_size, pi.map_offset, impH, 0) != CUDA_SUCCESS) {
       cuMemRelease(impH);
+      closeRemainingFds();
       return -5;
     }
     setLocalAndPeerAccess(pi.peer_va, pi.aligned_size, pi.cuda_dev);

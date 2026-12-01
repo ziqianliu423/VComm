@@ -1531,11 +1531,20 @@ def run_qwen3_5_122b_rollout_kv_benchmark(
     waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
 
+    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
+    ssm_alloc_mb = (
+        ssm_state.numel() * ssm_state.element_size() + conv_state.numel() * conv_state.element_size()
+    ) / (1024.0 * 1024.0)
+
     del kv_cache, ssm_state, conv_state, rollout_rt_buf, rollout_wt
     torch.cuda.empty_cache()
     torch.cuda.synchronize(device)
 
     return {
+        "rollout_base_mb": hbm_rollout_base_mb,
+        "rollout_runtime_eff_mb": float(eff_runtime_mb),
+        "rollout_kv_alloc_mb": kv_alloc_mb,
+        "rollout_ssm_alloc_mb": ssm_alloc_mb,
         "rollout_peak_mb": rollout_peak_mb,
         "rollout_tp1_wt_mb": wt_mb,  # per-GPU Rollout weights (56.86 GiB under TP=4)
         "rollout_kv_no_vcomm_mb": kv_no_vcomm_mb,

@@ -1008,11 +1008,16 @@ def run_tp1_rollout_kv_benchmark(
     waves_with_vcomm, roll_s_with_vcomm = _compute_wave_time_s(seqs_with_vcomm, False)
     roll_wave_speedup_x = (roll_s_no_vcomm / roll_s_with_vcomm) if roll_s_with_vcomm > 0.0 else 1.0
 
+    kv_alloc_mb = (kv_cache.numel() * kv_cache.element_size()) / (1024.0 * 1024.0)
     del kv_cache, rollout_rt_buf, rollout_tp1_wt
     torch.cuda.empty_cache()
     torch.cuda.synchronize(device)
 
     return {
+        "rollout_base_mb": hbm_rollout_base_mb,
+        "rollout_runtime_eff_mb": float(eff_runtime_mb),
+        "rollout_kv_alloc_mb": kv_alloc_mb,
+        "rollout_ssm_alloc_mb": 0.0,
         "rollout_peak_mb": rollout_peak_mb,
         "rollout_tp1_wt_mb": (global_total_params * 2) / (1024.0 * 1024.0),
         "rollout_kv_no_vcomm_mb": kv_no_vcomm_mb,
@@ -1477,6 +1482,9 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 )
 
             _, total_hbm_b = torch.cuda.mem_get_info(self.device)
+            self.total_gpu_hbm_mb = total_hbm_b / (1024.0 * 1024.0)
+            torch.cuda.synchronize(self.device)
+            self.after_model_hbm_mb = gpu_used_mb()
             total_hbm_gib = total_hbm_b / float(1024 ** 3)
             # Estimate Megatron Distributed FP32 Optimizer HBM (`experts` local + `non-experts` / DP)
             est_exp_params = sum(p.numel() for n, p in self.model.named_parameters() if ".mlp.experts." in n)
@@ -1562,6 +1570,10 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     f"expected {QWEN3_30B_A3B_EXACT_ACTIVE_PARAMS}"
                 )
 
+            _, total_hbm_b = torch.cuda.mem_get_info(self.device)
+            self.total_gpu_hbm_mb = total_hbm_b / (1024.0 * 1024.0)
+            torch.cuda.synchronize(self.device)
+            self.after_model_hbm_mb = gpu_used_mb()
             self.use_fp32_opt = bool(getattr(args, "mixed_precision_fp32", True) and self.use_tms)
             if self.use_fp32_opt:
                 # Real Megatron/Slime GRPO training memory: BF16 Ref Policy (4.11 GiB) + FP32 Master (8.22 GiB) + FP32 AdamW (16.44 GiB)
@@ -1571,6 +1583,9 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             else:
                 self.ref_policy_weights = None
                 self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=2e-4, weight_decay=0.01, foreach=False)
+
+        torch.cuda.synchronize(self.device)
+        self.after_opt_hbm_mb = gpu_used_mb()
 
         # Synchronized seed per DP group so all TP ranks process identical input sequences!
         g_tok = torch.Generator(device=self.device)
@@ -1727,7 +1742,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 f"  NCCL Groups      : WORLD({ws}) + TP({self.tp_size}, NVLink P2P) + PP({pp_sz_lbl}, RDMA) + DP({self.dp_size}) + EP({ws}) + WeightSync(excluded)\n"
                 f"  CUDA Graph Mode  : {self.graph_mode}\n"
                 f"  HBM Breakdown    : Base={self.baseline_hbm_mb:.1f} MB -> +NCCL={self.after_nccl_hbm_mb:.1f} MB"
-                f" -> +DeepEP={self.after_deepep_hbm_mb:.1f} MB -> +Actor+Opt+Graph={self.active_full_hbm_mb:.1f} MB\n"
+                f" -> +DeepEP={self.after_deepep_hbm_mb:.1f} MB -> +Weights={self.after_model_hbm_mb:.1f} MB"
+                f" -> +Opt/Ref={self.after_opt_hbm_mb:.1f} MB -> +Graph={self.active_full_hbm_mb:.1f} MB\n"
                 f"  VComm-NCCL Stats : {json.dumps(self.nccl_stats_init)}\n"
                 f"  VComm-DeepEP     : {json.dumps(self.ep_stats_init)}\n"
                 f"================================================================================\n",
@@ -1737,6 +1753,48 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         # Follow exact `MegatronTrainRayActor.init()` convention: sleep at end of init!
         self.sleep()
         return 0
+
+    def get_init_summary(self) -> Dict[str, Any]:
+        """Return complete initialization HBM waterfall, exact param counts, and VComm stats."""
+        nccl_mb = max(0.0, self.after_nccl_hbm_mb - self.baseline_hbm_mb)
+        deepep_mb = max(0.0, self.after_deepep_hbm_mb - self.after_nccl_hbm_mb)
+        model_wt_mb = max(0.0, self.after_model_hbm_mb - self.after_deepep_hbm_mb)
+        opt_ref_mb = max(0.0, self.after_opt_hbm_mb - self.after_model_hbm_mb)
+        graph_mb = max(0.0, self.active_full_hbm_mb - self.after_opt_hbm_mb)
+        return {
+            "gpu_name": torch.cuda.get_device_name(self.device),
+            "total_gpu_hbm_mb": self.total_gpu_hbm_mb,
+            "model_arch": self.model_arch,
+            "backend_mode": self.backend_mode,
+            "graph_mode": self.graph_mode,
+            "use_tms": self.use_tms,
+            "use_fp32_opt": self.use_fp32_opt,
+            "use_dist_fp32_opt": self.use_dist_fp32_opt,
+            "has_gpu_ref_policy": self.ref_policy_weights is not None,
+            "tp_size": self.tp_size,
+            "dp_size": self.dp_size,
+            "ep_size": dist.get_world_size(),
+            "pp_size": dist.get_world_size(group=self.pp_group) if self.pp_group is not None else 1,
+            "rollout_tp": self.rollout_tp,
+            "global_total_params": self.global_total_params,
+            "global_active_params": self.global_active_params,
+            "local_params_per_gpu": self.local_params,
+            "hbm_waterfall_mb": {
+                "base_cuda_mb": round(self.baseline_hbm_mb, 2),
+                "nccl_comms_mb": round(nccl_mb, 2),
+                "deepep_buffers_mb": round(deepep_mb, 2),
+                "model_weights_bf16_mb": round(model_wt_mb, 2),
+                "optimizer_and_ref_mb": round(opt_ref_mb, 2),
+                "cuda_graph_static_mb": round(graph_mb, 2),
+                "train_resident_total_mb": round(self.active_full_hbm_mb, 2),
+                "cumulative_after_nccl_mb": round(self.after_nccl_hbm_mb, 2),
+                "cumulative_after_deepep_mb": round(self.after_deepep_hbm_mb, 2),
+                "cumulative_after_model_mb": round(self.after_model_hbm_mb, 2),
+                "cumulative_after_opt_mb": round(self.after_opt_hbm_mb, 2),
+            },
+            "vcomm_nccl_stats": self.nccl_stats_init,
+            "vcomm_deepep_stats": self.ep_stats_init,
+        }
 
     def sleep(self, tags: Any = None) -> Dict[str, float]:
         clear_memory()
@@ -1814,7 +1872,11 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         return self._last_wake
 
     def train(self, rollout_id: int, rollout_data_ref: Any = None, *extra_args: Any, **extra_kwargs: Any) -> Dict[str, Any]:
+        torch.cuda.synchronize(self.device)
+        t_step_start = time.perf_counter()
+
         # 1. Asymmetric Colocated Rollout Phase WHILE Train Actor is ASLEEP!
+        t_roll0 = time.perf_counter()
         with _tms_ctx(self.use_tms), torch.no_grad():
             if self.model_arch == "qwen3_5_122b_a10b":
                 from qwen3_5_122b_a10b import run_qwen3_5_122b_rollout_kv_benchmark
@@ -1849,11 +1911,14 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                     vcomm_reclaimed_mb=float(self._last_sleep.get("vcomm_reclaimed_mb", 0.0)),
                     trajectories_per_gpu=int(getattr(self.args, "trajectories_per_gpu", 16)),
                 )
+        torch.cuda.synchronize(self.device)
+        t_rollout_bench_ms = (time.perf_counter() - t_roll0) * 1e3
 
         # 2. Wake up Slime Actor via VComm
         wake_info = self.wake_up()
 
         # 3. Verify pre-captured CUDA Graph replay (ZERO re-capture!) + cross-node PP RDMA + DeepEP live parity
+        t_gv0 = time.perf_counter()
         with _tms_ctx(self.use_tms), torch.no_grad():
             fresh_x = torch.randn_like(self.static_x)
             self.static_x.copy_(fresh_x)
@@ -1898,6 +1963,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 del pp_probe
 
             del fresh_x, got, ref
+        torch.cuda.synchronize(self.device)
+        t_graph_verify_ms = (time.perf_counter() - t_gv0) * 1e3
         assert graph_err == 0.0, f"Slime Step {rollout_id}: CUDA Graph replay mismatch={graph_err}!"
 
         # 4. Run 2 inner GRPO policy optimization steps through EXACT Policy Actor (DeepEP + TP + DP + AdamW)!
@@ -1908,21 +1975,39 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         )
         v_start = self.model.lm_head.vocab_start
         v_end = self.model.lm_head.vocab_end
+        t_ref0 = time.perf_counter()
         with torch.no_grad():
             ref_logits, _ = self.model(tokens)
             old_logp = vocab_parallel_action_logprobs(ref_logits, tokens, self.tp_group, v_start, v_end).detach()
             del ref_logits
             advantages = torch.ones((int(self.args.batch_size),), dtype=torch.float32, device=self.device)
+        torch.cuda.synchronize(self.device)
+        t_ref_logp_ms = (time.perf_counter() - t_ref0) * 1e3
 
         step_losses: List[float] = []
+        t_train_fwd_ms = 0.0
+        t_train_bwd_ms = 0.0
+        t_train_opt_ms = 0.0
+        train_peak_hbm_mb = gpu_used_mb()
         for _ in range(2):
             self.optimizer.zero_grad(set_to_none=True)
+            torch.cuda.synchronize(self.device)
+            tf0 = time.perf_counter()
             logits, aux_loss = self.model(tokens)
             pg_loss = compute_grpo_loss(logits, tokens, old_logp, advantages, self.tp_group, v_start, v_end)
             val = float(pg_loss.detach().item())
             total_loss = pg_loss + 0.002 * aux_loss
+            torch.cuda.synchronize(self.device)
+            t_train_fwd_ms += (time.perf_counter() - tf0) * 1e3
+
+            tb0 = time.perf_counter()
             total_loss.backward()
+            torch.cuda.synchronize(self.device)
+            t_train_bwd_ms += (time.perf_counter() - tb0) * 1e3
+            train_peak_hbm_mb = max(train_peak_hbm_mb, gpu_used_mb())
             del logits, aux_loss, pg_loss, total_loss
+
+            to0 = time.perf_counter()
             if self.use_dist_fp32_opt:
                 self.optimizer.step(max_grad_norm=1.0)
             else:
@@ -1938,18 +2023,32 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 else:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
                     self.optimizer.step()
+            torch.cuda.synchronize(self.device)
+            t_train_opt_ms += (time.perf_counter() - to0) * 1e3
+            train_peak_hbm_mb = max(train_peak_hbm_mb, gpu_used_mb())
             assert math.isfinite(val), f"Non-finite GRPO loss {val} at step {rollout_id}!"
             step_losses.append(round(val, 5))
 
+        t_train_total_ms = t_ref_logp_ms + t_train_fwd_ms + t_train_bwd_ms + t_train_opt_ms
         del tokens, old_logp, advantages
         torch.cuda.empty_cache()
 
         # 5. Sleep Actor back to Rollout state via Slime `destroy_process_groups()`
         sleep_info = self.sleep()
+        t_step_wall_ms = (time.perf_counter() - t_step_start) * 1e3
         return {
             "rollout_id": rollout_id,
             "graph_err": graph_err,
             "grpo_losses": step_losses,
+            "train_peak_hbm_mb": train_peak_hbm_mb,
+            "t_rollout_bench_ms": t_rollout_bench_ms,
+            "t_graph_verify_ms": t_graph_verify_ms,
+            "t_ref_logp_ms": t_ref_logp_ms,
+            "t_train_fwd_ms": t_train_fwd_ms,
+            "t_train_bwd_ms": t_train_bwd_ms,
+            "t_train_opt_ms": t_train_opt_ms,
+            "t_train_total_ms": t_train_total_ms,
+            "t_step_wall_ms": t_step_wall_ms,
             **rollout_info,
             **sleep_info,
             **wake_info,
@@ -2265,6 +2364,7 @@ def main() -> None:
     elif hasattr(train_group, "async_init"):
         ray.get(train_group.async_init(slime_args, role="actor"))
 
+    init_summary: Dict[str, Any] = ray.get(train_group._actor_handlers[0].get_init_summary.remote())
     ctx_k_lbl = f"{args_cli.rollout_ctx_len // 1024}K"
     all_metrics: List[Dict[str, Any]] = []
     try:
@@ -2274,39 +2374,62 @@ def main() -> None:
             uw_ms = ray.get([a.update_weights.remote() for a in train_group._actor_handlers])[0]
             r0 = step_res[0]
             r0["update_weights_ms"] = uw_ms
+            r0["t_step_total_with_sync_ms"] = r0["t_step_wall_ms"] + uw_ms
             all_metrics.append(r0)
             print(
                 f"  [Slime Step {step}/{args_cli.steps}] "
-                f"Offload={r0['vcomm_offload_ms']:.1f} ms (+Wt={r0['weight_offload_ms']:.1f} ms) | "
-                f"HBM {r0['hbm_before_mb']:.0f}->{r0['hbm_sleep_mb']:.0f} MB "
+                f"Offload={r0['vcomm_offload_ms']:.1f}ms (+Wt={r0['weight_offload_ms']:.1f}ms) | "
+                f"Onload={r0['vcomm_onload_ms']:.1f}ms (+Wt={r0['weight_onload_ms']:.1f}ms) | "
+                f"Train={r0['t_train_total_ms']:.0f}ms (Ref={r0['t_ref_logp_ms']:.0f}/Fwd={r0['t_train_fwd_ms']:.0f}/"
+                f"Bwd={r0['t_train_bwd_ms']:.0f}/Opt={r0['t_train_opt_ms']:.0f}) | "
+                f"HBM TrainPeak={r0['train_peak_hbm_mb']/1024:.1f}GiB Sleep={r0['hbm_sleep_mb']/1024:.1f}GiB "
                 f"(VComm -{r0['vcomm_reclaimed_mb']:.0f} + Wt -{r0['weight_reclaimed_mb']:.0f} MB) | "
-                f"RolloutTP{args_cli.rollout_tp} Peak={r0['rollout_peak_mb']:.0f} MB | "
+                f"RolloutTP{args_cli.rollout_tp} Peak={r0['rollout_peak_mb']/1024:.1f}GiB | "
                 f"KV {r0['rollout_kv_no_vcomm_mb']/1024:.1f}->{r0['rollout_kv_with_vcomm_mb']/1024:.1f} GiB "
                 f"(+{r0['rollout_kv_gain_pct']:.1f}%, {ctx_k_lbl} seqs {int(r0['rollout_seqs_no_vcomm'])}->{int(r0['rollout_seqs_with_vcomm'])}, "
                 f"Decode {r0['rollout_tps_no_vcomm']:.0f}->{r0['rollout_tps_with_vcomm']:.0f} tok/s +{r0['rollout_tps_gain_pct']:.1f}%) | "
-                f"Onload={r0['vcomm_onload_ms']:.1f} ms | ExclSync={uw_ms:.1f} ms | "
-                f"GraphErr={r0['graph_err']:.2e} | GRPO={r0['grpo_losses']}",
+                f"ExclSync={uw_ms:.1f}ms | GraphErr={r0['graph_err']:.2e} | GRPO={r0['grpo_losses']}",
                 flush=True,
             )
 
-        avg_off = sum(m["vcomm_offload_ms"] for m in all_metrics) / len(all_metrics)
-        avg_on = sum(m["vcomm_onload_ms"] for m in all_metrics) / len(all_metrics)
-        avg_uw = sum(m["update_weights_ms"] for m in all_metrics) / len(all_metrics)
-        avg_vcomm_rec = sum(m["vcomm_reclaimed_mb"] for m in all_metrics) / len(all_metrics)
+        def _avg(key: str) -> float:
+            return sum(float(m[key]) for m in all_metrics) / float(len(all_metrics))
+
+        avg_off = _avg("vcomm_offload_ms")
+        avg_on = _avg("vcomm_onload_ms")
+        avg_wt_off = _avg("weight_offload_ms")
+        avg_wt_on = _avg("weight_onload_ms")
+        avg_uw = _avg("update_weights_ms")
+        avg_vcomm_rec = _avg("vcomm_reclaimed_mb")
+        avg_wt_rec = _avg("weight_reclaimed_mb")
         max_rec = max(m["reclaimed_total_mb"] for m in all_metrics)
-        avg_kv_no = sum(m["rollout_kv_no_vcomm_mb"] for m in all_metrics) / len(all_metrics) / 1024.0
-        avg_kv_yes = sum(m["rollout_kv_with_vcomm_mb"] for m in all_metrics) / len(all_metrics) / 1024.0
-        avg_kv_gain = sum(m["rollout_kv_gain_pct"] for m in all_metrics) / len(all_metrics)
-        avg_seq_no = sum(m["rollout_seqs_no_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_seq_yes = sum(m["rollout_seqs_with_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_tps_no = sum(m["rollout_tps_no_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_tps_yes = sum(m["rollout_tps_with_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_tps_gain = sum(m["rollout_tps_gain_pct"] for m in all_metrics) / len(all_metrics)
-        avg_waves_no = sum(m["rollout_waves_no_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_waves_yes = sum(m["rollout_waves_with_vcomm"] for m in all_metrics) / len(all_metrics)
-        avg_wave_sp = sum(m["rollout_wave_speedup_x"] for m in all_metrics) / len(all_metrics)
+        max_train_peak_gib = max(m["train_peak_hbm_mb"] for m in all_metrics) / 1024.0
+        avg_sleep_gib = _avg("hbm_sleep_mb") / 1024.0
+        avg_roll_peak_gib = _avg("rollout_peak_mb") / 1024.0
+        avg_kv_no = _avg("rollout_kv_no_vcomm_mb") / 1024.0
+        avg_kv_yes = _avg("rollout_kv_with_vcomm_mb") / 1024.0
+        avg_kv_gain = _avg("rollout_kv_gain_pct")
+        avg_seq_no = _avg("rollout_seqs_no_vcomm")
+        avg_seq_yes = _avg("rollout_seqs_with_vcomm")
+        avg_tps_no = _avg("rollout_tps_no_vcomm")
+        avg_tps_yes = _avg("rollout_tps_with_vcomm")
+        avg_tps_gain = _avg("rollout_tps_gain_pct")
+        avg_waves_no = _avg("rollout_waves_no_vcomm")
+        avg_waves_yes = _avg("rollout_waves_with_vcomm")
+        avg_wave_s_no = _avg("rollout_wave_s_no_vcomm")
+        avg_wave_s_yes = _avg("rollout_wave_s_with_vcomm")
+        avg_wave_sp = _avg("rollout_wave_speedup_x")
+        avg_t_ref = _avg("t_ref_logp_ms")
+        avg_t_fwd = _avg("t_train_fwd_ms")
+        avg_t_bwd = _avg("t_train_bwd_ms")
+        avg_t_opt = _avg("t_train_opt_ms")
+        avg_t_train = _avg("t_train_total_ms")
+        avg_t_gv = _avg("t_graph_verify_ms")
+        avg_t_roll_bench = _avg("t_rollout_bench_ms")
+        avg_t_wall = _avg("t_step_total_with_sync_ms")
         max_err = max(m["graph_err"] for m in all_metrics)
 
+        wf = init_summary["hbm_waterfall_mb"]
         eff_tp = min(args_cli.train_tp, args_cli.gpus_per_node, world_size)
         eff_dp = max(1, world_size // max(1, eff_tp))
         opt_lbl = "Dist-FP32 Master+AdamW" if args_cli.model_arch == "qwen3_5_122b_a10b" else "FP32 Master+AdamW+Ref"
@@ -2315,13 +2438,24 @@ def main() -> None:
             f"=== [PASS] REAL THUDM/SLIME + EXACT {model_display.upper()} + REAL DEEPEP + VCOMM ===\n"
             f"  World Size                      : {world_size} GPUs ({args_cli.num_nodes}x{args_cli.gpus_per_node}) | Profile={eff_profile}\n"
             f"  Asymmetric RL Layout            : Train TP{eff_tp}+EP{world_size}+DP{eff_dp} ({opt_lbl}) <-> Rollout TP{args_cli.rollout_tp} ({model_display})\n"
-            f"  Avg VComm Comm+DeepEP Offload   : {avg_off:.2f} ms (Reclaimed {avg_vcomm_rec:.1f} MB Comm/GPU)\n"
-            f"  Avg VComm Comm+DeepEP Onload    : {avg_on:.2f} ms\n"
-            f"  Avg Excluded WeightSync Bcast   : {avg_uw:.2f} ms (executed while Train asleep!)\n"
-            f"  Peak Total Reclaimed HBM / GPU  : {max_rec:.1f} MB (VComm Comm + TMS Weights/Opt)\n"
+            f"  --- [HBM Breakdown / GPU ({init_summary['total_gpu_hbm_mb']/1024:.1f} GiB Total)] ---\n"
+            f"  Init Train Waterfall            : Base={wf['base_cuda_mb']/1024:.2f} + NCCL={wf['nccl_comms_mb']/1024:.2f} "
+            f"+ DeepEP={wf['deepep_buffers_mb']/1024:.2f} + Weights={wf['model_weights_bf16_mb']/1024:.2f} "
+            f"+ Opt/Ref={wf['optimizer_and_ref_mb']/1024:.2f} + Graph={wf['cuda_graph_static_mb']/1024:.2f} "
+            f"= Resident {wf['train_resident_total_mb']/1024:.2f} GiB\n"
+            f"  Train Peak / Sleep / Reclaimed  : TrainPeak={max_train_peak_gib:.2f} GiB -> Sleep={avg_sleep_gib:.2f} GiB "
+            f"(VComm -{avg_vcomm_rec/1024:.2f} GiB + TMS Wt/Opt -{avg_wt_rec/1024:.2f} GiB = -{max_rec/1024:.2f} GiB)\n"
+            f"  Rollout TP={args_cli.rollout_tp} HBM Breakdown      : Wt={_avg('rollout_tp1_wt_mb')/1024:.2f} + Runtime={_avg('rollout_runtime_eff_mb')/1024:.2f} "
+            f"+ KV={_avg('rollout_kv_alloc_mb')/1024:.2f} + DeltaNetSSM={_avg('rollout_ssm_alloc_mb')/1024:.2f} "
+            f"-> Peak={avg_roll_peak_gib:.2f} GiB\n"
             f"  Rollout TP={args_cli.rollout_tp} {ctx_k_lbl} Cache         : {avg_kv_no:.2f} -> {avg_kv_yes:.2f} GiB (+{avg_kv_gain:.1f}% | {avg_seq_no:.0f} -> {avg_seq_yes:.0f} seqs/replica)\n"
+            f"  --- [Stage Time Breakdown (Avg / Step)] ---\n"
+            f"  VComm Switch (Offload / Onload) : {avg_off:.2f} ms / {avg_on:.2f} ms (Total Comm Switch={avg_off+avg_on:.2f} ms)\n"
+            f"  TMS Weight+Opt (Off / Onload)   : {avg_wt_off:.2f} ms / {avg_wt_on:.2f} ms | Excl WeightSync={avg_uw:.2f} ms\n"
+            f"  Train GRPO (2 steps) Breakdown  : Total={avg_t_train:.1f} ms (RefLogp={avg_t_ref:.1f} | Fwd={avg_t_fwd:.1f} | Bwd={avg_t_bwd:.1f} | Opt+Sync={avg_t_opt:.1f})\n"
+            f"  Graph Verify / RollBench / Wall : GraphVerify={avg_t_gv:.1f} ms | RollBench={avg_t_roll_bench:.1f} ms | StepWall={avg_t_wall:.1f} ms\n"
             f"  Rollout TP={args_cli.rollout_tp} Live Decode Tput   : {avg_tps_no:.1f} -> {avg_tps_yes:.1f} tok/s/GPU (+{avg_tps_gain:.1f}%)\n"
-            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({args_cli.trajectories_per_gpu} seqs/replica) | Rollout Speedup={avg_wave_sp:.2f}x\n"
+            f"  Long-CoT Multi-Wave Rollout     : {avg_waves_no:.1f} -> {avg_waves_yes:.1f} waves ({avg_wave_s_no:.1f}s -> {avg_wave_s_yes:.1f}s, Speedup={avg_wave_sp:.2f}x)\n"
             f"  Pre-Captured CUDA Graph Max Err : {max_err:.2e}\n"
             f"================================================================================\n",
             flush=True,
@@ -2331,28 +2465,96 @@ def main() -> None:
             out_p = Path(args_cli.out_csv)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             lines = [
-                "step,world_size,deepep_backend,hbm_before_mb,hbm_sleep_mb,vcomm_reclaimed_mb,weight_reclaimed_mb,"
-                "reclaimed_total_mb,rollout_peak_mb,rollout_kv_no_vcomm_mb,rollout_kv_with_vcomm_mb,rollout_kv_gain_pct,"
-                "rollout_seqs_no_vcomm,rollout_seqs_with_vcomm,rollout_tps_no_vcomm,rollout_tps_with_vcomm,rollout_tps_gain_pct,"
+                "step,world_size,model_arch,deepep_backend,"
+                "hbm_base_mb,hbm_nccl_mb,hbm_deepep_mb,hbm_model_wt_mb,hbm_opt_ref_mb,hbm_graph_mb,hbm_train_resident_mb,"
+                "hbm_train_peak_mb,hbm_before_mb,hbm_after_vcomm_mb,hbm_sleep_mb,hbm_awake_mb,"
+                "vcomm_reclaimed_mb,weight_reclaimed_mb,reclaimed_total_mb,"
+                "rollout_wt_mb,rollout_runtime_eff_mb,rollout_base_mb,rollout_kv_alloc_mb,rollout_ssm_alloc_mb,rollout_peak_mb,"
+                "rollout_kv_no_vcomm_mb,rollout_kv_with_vcomm_mb,rollout_kv_gain_pct,"
+                "rollout_seqs_no_vcomm,rollout_seqs_with_vcomm,rollout_no_vcomm_oom,"
+                "rollout_tps_no_vcomm,rollout_tps_with_vcomm,rollout_tps_gain_pct,"
+                "rollout_waves_no_vcomm,rollout_waves_with_vcomm,rollout_wave_s_no_vcomm,rollout_wave_s_with_vcomm,rollout_wave_speedup_x,"
                 "vcomm_offload_ms,vcomm_onload_ms,weight_offload_ms,weight_onload_ms,excluded_weight_sync_ms,"
-                "graph_max_err,grpo_loss_0,grpo_loss_1"
+                "t_rollout_bench_ms,t_graph_verify_ms,t_ref_logp_ms,t_train_fwd_ms,t_train_bwd_ms,t_train_opt_ms,"
+                "t_train_total_ms,t_step_wall_ms,t_step_total_with_sync_ms,"
+                "va_invariant,graph_max_err,grpo_loss_0,grpo_loss_1"
             ]
             for m in all_metrics:
                 g0 = m["grpo_losses"][0] if len(m["grpo_losses"]) > 0 else 0.0
                 g1 = m["grpo_losses"][1] if len(m["grpo_losses"]) > 1 else g0
                 lines.append(
-                    f"{m['rollout_id']},{world_size},{args_cli.deepep_backend},"
-                    f"{m['hbm_before_mb']:.1f},{m['hbm_sleep_mb']:.1f},{m['vcomm_reclaimed_mb']:.1f},"
-                    f"{m['weight_reclaimed_mb']:.1f},{m['reclaimed_total_mb']:.1f},{m['rollout_peak_mb']:.1f},"
+                    f"{m['rollout_id']},{world_size},{args_cli.model_arch},{args_cli.deepep_backend},"
+                    f"{wf['base_cuda_mb']:.1f},{wf['nccl_comms_mb']:.1f},{wf['deepep_buffers_mb']:.1f},"
+                    f"{wf['model_weights_bf16_mb']:.1f},{wf['optimizer_and_ref_mb']:.1f},{wf['cuda_graph_static_mb']:.1f},"
+                    f"{wf['train_resident_total_mb']:.1f},"
+                    f"{m['train_peak_hbm_mb']:.1f},{m['hbm_before_mb']:.1f},{m['hbm_after_vcomm_mb']:.1f},"
+                    f"{m['hbm_sleep_mb']:.1f},{m['hbm_awake_mb']:.1f},"
+                    f"{m['vcomm_reclaimed_mb']:.1f},{m['weight_reclaimed_mb']:.1f},{m['reclaimed_total_mb']:.1f},"
+                    f"{m['rollout_tp1_wt_mb']:.1f},{m['rollout_runtime_eff_mb']:.1f},{m['rollout_base_mb']:.1f},"
+                    f"{m['rollout_kv_alloc_mb']:.1f},{m['rollout_ssm_alloc_mb']:.1f},{m['rollout_peak_mb']:.1f},"
                     f"{m['rollout_kv_no_vcomm_mb']:.1f},{m['rollout_kv_with_vcomm_mb']:.1f},{m['rollout_kv_gain_pct']:.2f},"
-                    f"{int(m['rollout_seqs_no_vcomm'])},{int(m['rollout_seqs_with_vcomm'])},"
+                    f"{int(m['rollout_seqs_no_vcomm'])},{int(m['rollout_seqs_with_vcomm'])},{int(m['rollout_no_vcomm_oom'])},"
                     f"{m['rollout_tps_no_vcomm']:.2f},{m['rollout_tps_with_vcomm']:.2f},{m['rollout_tps_gain_pct']:.2f},"
+                    f"{int(m['rollout_waves_no_vcomm'])},{int(m['rollout_waves_with_vcomm'])},"
+                    f"{m['rollout_wave_s_no_vcomm']:.2f},{m['rollout_wave_s_with_vcomm']:.2f},{m['rollout_wave_speedup_x']:.3f},"
                     f"{m['vcomm_offload_ms']:.2f},{m['vcomm_onload_ms']:.2f},"
                     f"{m['weight_offload_ms']:.2f},{m['weight_onload_ms']:.2f},{m['update_weights_ms']:.2f},"
-                    f"{m['graph_err']:.2e},{g0:.5f},{g1:.5f}"
+                    f"{m['t_rollout_bench_ms']:.2f},{m['t_graph_verify_ms']:.2f},{m['t_ref_logp_ms']:.2f},"
+                    f"{m['t_train_fwd_ms']:.2f},{m['t_train_bwd_ms']:.2f},{m['t_train_opt_ms']:.2f},"
+                    f"{m['t_train_total_ms']:.2f},{m['t_step_wall_ms']:.2f},{m['t_step_total_with_sync_ms']:.2f},"
+                    f"{int(m['va_invariant'])},{m['graph_err']:.2e},{g0:.5f},{g1:.5f}"
                 )
             out_p.write_text("\n".join(lines) + "\n")
-            print(f"  [Saved CSV] {out_p}", flush=True)
+
+            json_p = out_p.with_suffix(".json")
+            full_report = {
+                "model_display": model_display,
+                "world_size": world_size,
+                "num_nodes": args_cli.num_nodes,
+                "gpus_per_node": args_cli.gpus_per_node,
+                "profile": eff_profile,
+                "cli_args": vars(args_cli),
+                "init_summary": init_summary,
+                "summary": {
+                    "avg_vcomm_offload_ms": avg_off,
+                    "avg_vcomm_onload_ms": avg_on,
+                    "avg_weight_offload_ms": avg_wt_off,
+                    "avg_weight_onload_ms": avg_wt_on,
+                    "avg_excluded_weight_sync_ms": avg_uw,
+                    "avg_vcomm_reclaimed_mb": avg_vcomm_rec,
+                    "avg_weight_reclaimed_mb": avg_wt_rec,
+                    "peak_total_reclaimed_mb": max_rec,
+                    "max_train_peak_hbm_gib": max_train_peak_gib,
+                    "avg_sleep_hbm_gib": avg_sleep_gib,
+                    "avg_rollout_peak_hbm_gib": avg_roll_peak_gib,
+                    "avg_rollout_kv_no_vcomm_gib": avg_kv_no,
+                    "avg_rollout_kv_with_vcomm_gib": avg_kv_yes,
+                    "avg_rollout_kv_gain_pct": avg_kv_gain,
+                    "avg_rollout_seqs_no_vcomm": avg_seq_no,
+                    "avg_rollout_seqs_with_vcomm": avg_seq_yes,
+                    "avg_rollout_tps_no_vcomm": avg_tps_no,
+                    "avg_rollout_tps_with_vcomm": avg_tps_yes,
+                    "avg_rollout_tps_gain_pct": avg_tps_gain,
+                    "avg_rollout_waves_no_vcomm": avg_waves_no,
+                    "avg_rollout_waves_with_vcomm": avg_waves_yes,
+                    "avg_rollout_wave_s_no_vcomm": avg_wave_s_no,
+                    "avg_rollout_wave_s_with_vcomm": avg_wave_s_yes,
+                    "avg_rollout_wave_speedup_x": avg_wave_sp,
+                    "avg_t_ref_logp_ms": avg_t_ref,
+                    "avg_t_train_fwd_ms": avg_t_fwd,
+                    "avg_t_train_bwd_ms": avg_t_bwd,
+                    "avg_t_train_opt_ms": avg_t_opt,
+                    "avg_t_train_total_ms": avg_t_train,
+                    "avg_t_graph_verify_ms": avg_t_gv,
+                    "avg_t_rollout_bench_ms": avg_t_roll_bench,
+                    "avg_t_step_total_with_sync_ms": avg_t_wall,
+                    "graph_max_err": max_err,
+                },
+                "steps": all_metrics,
+            }
+            json_p.write_text(json.dumps(full_report, indent=2) + "\n")
+            print(f"  [Saved CSV ] {out_p}", flush=True)
+            print(f"  [Saved JSON] {json_p}", flush=True)
     finally:
         try:
             ray.get([a.shutdown_clean.remote() for a in train_group._actor_handlers], timeout=15)

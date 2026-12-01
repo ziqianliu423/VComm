@@ -368,13 +368,33 @@ def execute_worker_task(task: Dict[str, Any], hw_profile: Dict[str, Any], node_r
             env_r = dict(base_env)
             env_r["RANK"] = str(global_rank)
             env_r["LOCAL_RANK"] = str(idx_in_list if task.get("compact_local_rank", False) else gpu_id)
+            env_r["LOCAL_WORLD_SIZE"] = str(len(local_ranks))
             env_r["PHYSICAL_GPU_ID"] = str(gpu_id)
             env_r["WORLD_SIZE"] = str(world_size)
             env_r["NODE_RANK"] = str(node_rank)
             env_r["MASTER_ADDR"] = master_addr
             env_r["MASTER_PORT"] = str(master_port)
             if env_r.get("AMEM_ENABLE") == "1":
-                env_r["AMEM_GROUPID"] = str(200 + node_rank)
+                try:
+                    base_gid = int(env_r.get("AMEM_GROUPID", "200") or "200")
+                except ValueError:
+                    base_gid = 200
+                env_r["AMEM_GROUPID"] = str(base_gid + node_rank)
+            if env_r.get("AUTO_NODE_FABRIC") == "1":
+                node_if = hw_profile.get("socket_ifname", "")
+                if node_if:
+                    env_r["NCCL_SOCKET_IFNAME"] = node_if
+                    env_r["GLOO_SOCKET_IFNAME"] = node_if
+                    env_r["NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME"] = node_if
+                node_gid = str(hw_profile.get("gid_index", 3))
+                env_r["NCCL_IB_GID_INDEX"] = node_gid
+                env_r["NVSHMEM_IB_GID_INDEX"] = node_gid
+                node_nics = hw_profile.get("active_nics", [])
+                if node_nics:
+                    env_r["NCCL_IB_HCA"] = "=" + ",".join(node_nics)
+                    nv_hcas = ",".join(f"{n}:1" for n in node_nics)
+                    env_r["NVSHMEM_HCA_LIST"] = nv_hcas
+                    env_r["NVSHMEM_IB_HCA"] = nv_hcas
             if task.get("isolate_cuda_visible_devices", False):
                 env_r["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
                 env_r["LOCAL_RANK"] = "0"

@@ -17,8 +17,16 @@
 #       # Node 1 (Worker):
 #       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 1 28.49.193.42
 #
+#   - 4-node (32 GPUs, 4x8 H20):
+#       # Node 0 (Master):
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 4 0 <MASTER_IP>
+#       # Node 1 / 2 / 3 (Workers):
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 4 1 <MASTER_IP>
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 4 2 <MASTER_IP>
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 4 3 <MASTER_IP>
+#
 # Optional env overrides:
-#   SIZES_MB="1,8,32,128,512"  EP_TOKENS="512,2048,4096"  HIDDEN=4096  ITERS=20
+#   SIZES_MB="1,8,32,128,512"  EP_TOKENS="512,2048,4096"  HIDDEN=4096  ITERS=20  TRIALS=7
 # ==============================================================================
 
 set -euo pipefail
@@ -174,6 +182,7 @@ mkdir -p "${OUT_DIR}"
 NAT_JSON="${OUT_DIR}/bench_native_${WORLD_SIZE}gpu.json"
 VCM_JSON="${OUT_DIR}/bench_vcomm_${WORLD_SIZE}gpu.json"
 CMP_CSV="${OUT_DIR}/bench_nccl_deepep_vcomm_${WORLD_SIZE}gpu.csv"
+TRIALS_JSON="${OUT_DIR}/bench_nccl_deepep_vcomm_${WORLD_SIZE}gpu_all_trials.json"
 
 SIZES_MB="${SIZES_MB:-1,8,32,128,512}"
 EP_TOKENS="${EP_TOKENS:-512,2048,4096}"
@@ -182,7 +191,7 @@ EXPERTS="${EXPERTS:-64}"
 TOPK="${TOPK:-4}"
 WARMUP="${WARMUP:-10}"
 ITERS="${ITERS:-20}"
-TRIALS="${TRIALS:-5}"
+TRIALS="${TRIALS:-7}"
 
 PORT_NATIVE="${PORT_NATIVE:-29611}"
 PORT_VCOMM="${PORT_VCOMM:-29612}"
@@ -276,7 +285,7 @@ env "${NATIVE_ENV[@]}" torchrun \
   --out-json "${NAT_JSON}" \
   "${BENCH_COMMON_ARGS[@]}"
 
-sleep 2
+sleep 3
 
 # ==============================================================================
 # Phase 2: VComm + NCCL + VComm + DeepEP (Steady-State + Offload/Onload + Post-Resume)
@@ -316,5 +325,6 @@ env "${VCOMM_ENV[@]}" torchrun \
 if [ "${NODE_RANK}" = "0" ] && [ -f "${NAT_JSON}" ] && [ -f "${VCM_JSON}" ]; then
   VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
     --compare-json "${NAT_JSON}" "${VCM_JSON}" \
-    --out-csv "${CMP_CSV}"
+    --out-csv "${CMP_CSV}" \
+    --out-trials-json "${TRIALS_JSON}"
 fi

@@ -84,12 +84,15 @@ def bench_nccl_allreduce(
     bus_factor = 2.0 * (world_size - 1) / float(world_size) if world_size > 1 else 1.0
     num_trials = max(1, int(trials))
 
-    # Global pre-warmup across small + medium message sizes so NCCL Tree/NVLS/Ring channels,
-    # RoCE QPs, and PyTorch allocator caches are fully hot before measuring the first point.
-    for pre_mb in (1.0, 32.0):
+    # Global pre-warmup across small + medium + large message sizes so NCCL Tree/NVLS/Ring channels,
+    # cross-node RoCEv2 QPs, and freshly resumed VComm mappings are fully hot before Trial 0.
+    max_req_mb = max(sizes_mb) if sizes_mb else 512.0
+    pre_sizes = [p for p in (1.0, 32.0, 128.0, 512.0) if p <= max_req_mb] or [max_req_mb]
+    for pre_mb in pre_sizes:
         pre_numel = max(1, int(round(pre_mb * 1024 * 1024)) // 2)
         pre_buf = torch.zeros((pre_numel,), dtype=torch.bfloat16, device=device)
-        pre_works = [dist.all_reduce(pre_buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(10)]
+        pre_iters = 8 if pre_mb >= 128.0 else 12
+        pre_works = [dist.all_reduce(pre_buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(pre_iters)]
         pre_works[-1].wait()
         torch.cuda.synchronize(device)
         for w in pre_works[:-1]:
@@ -105,7 +108,7 @@ def bench_nccl_allreduce(
         buf = torch.zeros((numel,), dtype=torch.bfloat16, device=device)
 
         # Adaptive warmup & iters so small/medium messages span >= 10 ms per trial (immune to micro-jitter)
-        eff_warmup = max(warmup, 20 if mb <= 32.0 else 10)
+        eff_warmup = max(warmup, 20 if mb <= 32.0 else 12)
         if mb <= 8.0:
             eff_iters = max(iters, 80)
         elif mb <= 32.0:
@@ -113,18 +116,19 @@ def bench_nccl_allreduce(
         else:
             eff_iters = max(iters, 20)
 
-        w_works = [dist.all_reduce(buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(eff_warmup)]
-        w_works[-1].wait()
-        torch.cuda.synchronize(device)
-        for w in w_works[:-1]:
-            w.wait()
-        del w_works
-
+        # Run GC BEFORE per-size warmup so warmup flows directly into Trial 0 with zero pause
         trial_ms_list: List[float] = []
         gc.collect()
         was_gc = gc.isenabled()
         gc.disable()
         try:
+            w_works = [dist.all_reduce(buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(eff_warmup)]
+            w_works[-1].wait()
+            torch.cuda.synchronize(device)
+            for w in w_works[:-1]:
+                w.wait()
+            del w_works
+
             for _ in range(num_trials):
                 dist.barrier(device_ids=[local_rank])
                 torch.cuda.synchronize(device)
@@ -149,19 +153,22 @@ def bench_nccl_allreduce(
                 gc.enable()
 
         avg_ms = float(statistics.median(trial_ms_list))
+        min_ms = float(min(trial_ms_list))
         algbw = (actual_bytes / (avg_ms * 1e-3)) / 1e9 if avg_ms > 0 else 0.0
         busbw = algbw * bus_factor
+        min_busbw = ((actual_bytes / (min_ms * 1e-3)) / 1e9) * bus_factor if min_ms > 0 else 0.0
         results.append(
             {
                 "size_mb": float(mb),
                 "bytes": float(actual_bytes),
                 "avg_ms": round(avg_ms, 4),
-                "min_ms": round(min(trial_ms_list), 4),
+                "min_ms": round(min_ms, 4),
                 "max_ms": round(max(trial_ms_list), 4),
                 "trials_ms": [round(v, 4) for v in trial_ms_list],
                 "eff_iters": int(eff_iters),
                 "algbw_gbps": round(algbw, 2),
                 "busbw_gbps": round(busbw, 2),
+                "min_busbw_gbps": round(min_busbw, 2),
             }
         )
         del buf
@@ -225,26 +232,26 @@ def bench_deepep(
         eff_warmup = max(warmup, 10)
         eff_iters = max(iters, 20) if num_tokens <= 512 else max(min(iters, 20), 10)
 
-        # Warmup data-plane dispatch & combine
-        for _ in range(eff_warmup):
-            if is_elastic:
-                rx, _, _, _, _ = ep_buf.dispatch(
-                    x, topk_idx=None, topk_weights=None, handle=handle, num_sms=16, do_cpu_sync=False
-                )
-                _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w, num_sms=16)
-            else:
-                rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
-                _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
-        torch.cuda.synchronize(device)
-
         disp_trials: List[float] = []
         comb_trials: List[float] = []
         last_rx = recv_x
 
+        # Run GC BEFORE per-token warmup so warmup flows directly into Trial 0 with zero pause
         gc.collect()
         was_gc = gc.isenabled()
         gc.disable()
         try:
+            for _ in range(eff_warmup):
+                if is_elastic:
+                    rx, _, _, _, _ = ep_buf.dispatch(
+                        x, topk_idx=None, topk_weights=None, handle=handle, num_sms=16, do_cpu_sync=False
+                    )
+                    _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w, num_sms=16)
+                else:
+                    rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
+                    _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
+            torch.cuda.synchronize(device)
+
             for _ in range(num_trials):
                 dist.barrier(device_ids=[local_rank])
                 torch.cuda.synchronize(device)
@@ -291,6 +298,9 @@ def bench_deepep(
         disp_ms = float(statistics.median(disp_trials))
         comb_ms = float(statistics.median(comb_trials))
         tot_ms = disp_ms + comb_ms
+        min_disp_ms = float(min(disp_trials))
+        min_comb_ms = float(min(comb_trials))
+        min_tot_ms = min_disp_ms + min_comb_ms
 
         # Effective bytes sent per rank on dispatch (each token sent to min(num_topk, world_size) distinct ranks)
         distinct_dests = min(num_topk, world_size)
@@ -298,6 +308,7 @@ def bench_deepep(
         disp_bw = (disp_bytes / (disp_ms * 1e-3)) / 1e9 if disp_ms > 0 else 0.0
         comb_bw = (disp_bytes / (comb_ms * 1e-3)) / 1e9 if comb_ms > 0 else 0.0
         tot_bw = ((2.0 * disp_bytes) / (tot_ms * 1e-3)) / 1e9 if tot_ms > 0 else 0.0
+        min_tot_bw = ((2.0 * disp_bytes) / (min_tot_ms * 1e-3)) / 1e9 if min_tot_ms > 0 else 0.0
 
         results.append(
             {
@@ -308,12 +319,16 @@ def bench_deepep(
                 "dispatch_ms": round(disp_ms, 4),
                 "combine_ms": round(comb_ms, 4),
                 "total_ms": round(tot_ms, 4),
+                "min_dispatch_ms": round(min_disp_ms, 4),
+                "min_combine_ms": round(min_comb_ms, 4),
+                "min_total_ms": round(min_tot_ms, 4),
                 "disp_trials_ms": [round(v, 4) for v in disp_trials],
                 "comb_trials_ms": [round(v, 4) for v in comb_trials],
                 "eff_iters": int(eff_iters),
                 "dispatch_bw_gbps": round(disp_bw, 2),
                 "combine_bw_gbps": round(comb_bw, 2),
                 "total_bw_gbps": round(tot_bw, 2),
+                "min_total_bw_gbps": round(min_tot_bw, 2),
             }
         )
         del x, topk_idx, topk_w, recv_x, recv_idx, recv_w, handle, comb_x, last_rx
@@ -374,22 +389,56 @@ def print_single_report(data: Dict[str, Any]) -> None:
     print(f"{'=' * 92}\n", flush=True)
 
 
-def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = None) -> None:
+def compare_reports(
+    native_path: str,
+    vcomm_path: str,
+    out_csv: Optional[str] = None,
+    out_trials_json: Optional[str] = None,
+) -> None:
     nat = json.loads(Path(native_path).read_text(encoding="utf-8"))
     vc = json.loads(Path(vcomm_path).read_text(encoding="utf-8"))
 
     ws = vc["world_size"]
     nodes = vc["num_nodes"]
     lws = vc["local_world_size"]
+    bus_factor = 2.0 * (ws - 1) / float(ws) if ws > 1 else 1.0
+
+    def _nccl_min_ms(r: Dict[str, Any]) -> float:
+        ts = r.get("trials_ms")
+        if ts:
+            return float(min(ts))
+        return float(r.get("min_ms", r["avg_ms"]))
+
+    def _nccl_min_bw(r: Dict[str, Any]) -> float:
+        ms = _nccl_min_ms(r)
+        b = float(r.get("bytes", r["size_mb"] * 1024.0 * 1024.0))
+        return ((b / (ms * 1e-3)) / 1e9) * bus_factor if ms > 0 else 0.0
+
+    def _ep_min_tot_ms(r: Dict[str, Any]) -> float:
+        dt = r.get("disp_trials_ms")
+        ct = r.get("comb_trials_ms")
+        if dt and ct:
+            return float(min(dt)) + float(min(ct))
+        return float(r.get("min_total_ms", r["total_ms"]))
+
+    def _ep_min_tot_bw(r: Dict[str, Any]) -> float:
+        ms = _ep_min_tot_ms(r)
+        disp_bytes = float(r["payload_mb"]) * 1024.0 * 1024.0
+        return ((2.0 * disp_bytes) / (ms * 1e-3)) / 1e9 if ms > 0 else 0.0
+
+    num_trials_detected = 1
+    if nat.get("nccl_allreduce") and nat["nccl_allreduce"][0].get("trials_ms"):
+        num_trials_detected = len(nat["nccl_allreduce"][0]["trials_ms"])
+
     print(f"\n{'=' * 116}")
     print(
-        f"=== [SUMMARY] Native vs VComm Performance Comparison | world_size={ws} ({nodes}x{lws}) | "
+        f"=== [SUMMARY - MEDIAN ({num_trials_detected} trials)] Native vs VComm | world_size={ws} ({nodes}x{lws}) | "
         f"GPU={vc['gpu_name']} ==="
     )
     print(f"  Native NCCL Lib : {nat['env']['nccl_libs']}")
     print(f"  VComm  NCCL Lib : {vc['env']['nccl_libs']}")
     print(f"{'-' * 116}")
-    print("  1) NCCL AllReduce (BF16, WORLD)")
+    print("  1) NCCL AllReduce (BF16, WORLD) — Median")
     print(
         f"  {'MsgSize':>9} | {'Native(ms)':>10} | {'Nat BusBW':>10} | "
         f"{'VComm(ms)':>10} | {'VC BusBW':>10} | {'Delta':>8} | "
@@ -398,11 +447,14 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
 
     csv_rows: List[str] = [
         "category,point,native_ms,native_bw_gbps,vcomm_ms,vcomm_bw_gbps,vcomm_overhead_pct,"
-        "vcomm_post_resume_ms,vcomm_post_resume_bw_gbps,post_resume_overhead_pct"
+        "vcomm_post_resume_ms,vcomm_post_resume_bw_gbps,post_resume_overhead_pct,"
+        "native_min_ms,native_min_bw_gbps,vcomm_min_ms,vcomm_min_bw_gbps,vcomm_min_overhead_pct,"
+        "post_resume_min_ms,post_resume_min_bw_gbps,post_resume_min_overhead_pct"
     ]
 
     vc_post_nccl = {r["size_mb"]: r for r in vc.get("nccl_allreduce_post_resume", [])}
     vc_nccl = {r["size_mb"]: r for r in vc["nccl_allreduce"]}
+    trials_nccl_out: List[Dict[str, Any]] = []
     for nr in nat["nccl_allreduce"]:
         sz = nr["size_mb"]
         vr = vc_nccl.get(sz)
@@ -410,15 +462,30 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
         if not vr:
             continue
         delta = (vr["avg_ms"] - nr["avg_ms"]) / nr["avg_ms"] * 100.0 if nr["avg_ms"] > 0 else 0.0
+        n_min, n_min_bw = _nccl_min_ms(nr), _nccl_min_bw(nr)
+        v_min, v_min_bw = _nccl_min_ms(vr), _nccl_min_bw(vr)
+        v_min_d = (v_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+        trials_nccl_out.append(
+            {
+                "size_mb": float(sz),
+                "native_trials_ms": nr.get("trials_ms", [nr["avg_ms"]]),
+                "vcomm_steady_trials_ms": vr.get("trials_ms", [vr["avg_ms"]]),
+                "vcomm_post_resume_trials_ms": pr.get("trials_ms", [pr["avg_ms"]]) if pr else [],
+            }
+        )
         if pr:
             pr_delta = (pr["avg_ms"] - nr["avg_ms"]) / nr["avg_ms"] * 100.0 if nr["avg_ms"] > 0 else 0.0
+            p_min, p_min_bw = _nccl_min_ms(pr), _nccl_min_bw(pr)
+            p_min_d = (p_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
             pr_ms_s = f"{pr['avg_ms']:>11.4f}"
             pr_bw_s = f"{pr['busbw_gbps']:>7.2f} GB"
             pr_d_s = f"{pr_delta:>+7.2f}%"
             csv_rows.append(
                 f"nccl_allreduce,{sz}MB,{nr['avg_ms']:.4f},{nr['busbw_gbps']:.2f},"
                 f"{vr['avg_ms']:.4f},{vr['busbw_gbps']:.2f},{delta:.2f},"
-                f"{pr['avg_ms']:.4f},{pr['busbw_gbps']:.2f},{pr_delta:.2f}"
+                f"{pr['avg_ms']:.4f},{pr['busbw_gbps']:.2f},{pr_delta:.2f},"
+                f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},"
+                f"{p_min:.4f},{p_min_bw:.2f},{p_min_d:.2f}"
             )
         else:
             pr_ms_s = f"{'N/A':>11}"
@@ -426,7 +493,8 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
             pr_d_s = f"{'N/A':>8}"
             csv_rows.append(
                 f"nccl_allreduce,{sz}MB,{nr['avg_ms']:.4f},{nr['busbw_gbps']:.2f},"
-                f"{vr['avg_ms']:.4f},{vr['busbw_gbps']:.2f},{delta:.2f},,,"
+                f"{vr['avg_ms']:.4f},{vr['busbw_gbps']:.2f},{delta:.2f},,,,"
+                f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},,,"
             )
         print(
             f"  {sz:>6.1f} MB | {nr['avg_ms']:>10.4f} | {nr['busbw_gbps']:>7.2f} GB | "
@@ -434,9 +502,10 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
             f"{pr_ms_s} | {pr_bw_s} | {pr_d_s}"
         )
 
+    trials_ep_out: List[Dict[str, Any]] = []
     if nat.get("deepep") and vc.get("deepep"):
         print(f"{'-' * 116}")
-        print(f"  2) DeepEP V1 Dispatch+Combine (BF16, mode={vc.get('deepep_mode', 'n/a')})")
+        print(f"  2) DeepEP V1 Dispatch+Combine (BF16, mode={vc.get('deepep_mode', 'n/a')}) — Median")
         print(
             f"  {'Tokens':>9} | {'Native(ms)':>10} | {'Nat TotBW':>10} | "
             f"{'VComm(ms)':>10} | {'VC TotBW':>10} | {'Delta':>8} | "
@@ -451,15 +520,34 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
             if not vr:
                 continue
             delta = (vr["total_ms"] - nr["total_ms"]) / nr["total_ms"] * 100.0 if nr["total_ms"] > 0 else 0.0
+            n_min, n_min_bw = _ep_min_tot_ms(nr), _ep_min_tot_bw(nr)
+            v_min, v_min_bw = _ep_min_tot_ms(vr), _ep_min_tot_bw(vr)
+            v_min_d = (v_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+            trials_ep_out.append(
+                {
+                    "tokens": int(tok),
+                    "payload_mb": int(round(nr["payload_mb"])),
+                    "native_disp_trials_ms": nr.get("disp_trials_ms", [nr["dispatch_ms"]]),
+                    "native_comb_trials_ms": nr.get("comb_trials_ms", [nr["combine_ms"]]),
+                    "vcomm_steady_disp_trials_ms": vr.get("disp_trials_ms", [vr["dispatch_ms"]]),
+                    "vcomm_steady_comb_trials_ms": vr.get("comb_trials_ms", [vr["combine_ms"]]),
+                    "vcomm_post_resume_disp_trials_ms": pr.get("disp_trials_ms", [pr["dispatch_ms"]]) if pr else [],
+                    "vcomm_post_resume_comb_trials_ms": pr.get("comb_trials_ms", [pr["combine_ms"]]) if pr else [],
+                }
+            )
             if pr:
                 pr_delta = (pr["total_ms"] - nr["total_ms"]) / nr["total_ms"] * 100.0 if nr["total_ms"] > 0 else 0.0
+                p_min, p_min_bw = _ep_min_tot_ms(pr), _ep_min_tot_bw(pr)
+                p_min_d = (p_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
                 pr_ms_s = f"{pr['total_ms']:>11.4f}"
                 pr_bw_s = f"{pr['total_bw_gbps']:>7.2f} GB"
                 pr_d_s = f"{pr_delta:>+7.2f}%"
                 csv_rows.append(
                     f"deepep_disp_comb,{tok}tok,{nr['total_ms']:.4f},{nr['total_bw_gbps']:.2f},"
                     f"{vr['total_ms']:.4f},{vr['total_bw_gbps']:.2f},{delta:.2f},"
-                    f"{pr['total_ms']:.4f},{pr['total_bw_gbps']:.2f},{pr_delta:.2f}"
+                    f"{pr['total_ms']:.4f},{pr['total_bw_gbps']:.2f},{pr_delta:.2f},"
+                    f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},"
+                    f"{p_min:.4f},{p_min_bw:.2f},{p_min_d:.2f}"
                 )
             else:
                 pr_ms_s = f"{'N/A':>11}"
@@ -467,12 +555,77 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
                 pr_d_s = f"{'N/A':>8}"
                 csv_rows.append(
                     f"deepep_disp_comb,{tok}tok,{nr['total_ms']:.4f},{nr['total_bw_gbps']:.2f},"
-                    f"{vr['total_ms']:.4f},{vr['total_bw_gbps']:.2f},{delta:.2f},,,"
+                    f"{vr['total_ms']:.4f},{vr['total_bw_gbps']:.2f},{delta:.2f},,,,"
+                    f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},,,"
                 )
             print(
                 f"  {tok:>5d} tok | {nr['total_ms']:>10.4f} | {nr['total_bw_gbps']:>7.2f} GB | "
                 f"{vr['total_ms']:>10.4f} | {vr['total_bw_gbps']:>7.2f} GB | {delta:>+7.2f}% | "
                 f"{pr_ms_s} | {pr_bw_s} | {pr_d_s}"
+            )
+
+    # Also print Symmetric Best-of-N (Uncongested Fabric Floor) table for multi-tenant RoCEv2 clarity
+    print(f"{'=' * 116}")
+    print(
+        f"=== [SUMMARY - BEST-OF-{num_trials_detected} UNCONGESTED FLOOR (Symmetric)] "
+        f"world_size={ws} ({nodes}x{lws}) | GPU={vc['gpu_name']} ==="
+    )
+    print("  1) NCCL AllReduce (BF16, WORLD) — Best-of-N Uncongested")
+    print(
+        f"  {'MsgSize':>9} | {'Native(ms)':>10} | {'Nat BusBW':>10} | "
+        f"{'VComm(ms)':>10} | {'VC BusBW':>10} | {'Delta':>8} | "
+        f"{'PostRes(ms)':>11} | {'PR BusBW':>10} | {'PR Delta':>8}"
+    )
+    for nr in nat["nccl_allreduce"]:
+        sz = nr["size_mb"]
+        vr = vc_nccl.get(sz)
+        pr = vc_post_nccl.get(sz)
+        if not vr:
+            continue
+        n_min, n_bw = _nccl_min_ms(nr), _nccl_min_bw(nr)
+        v_min, v_bw = _nccl_min_ms(vr), _nccl_min_bw(vr)
+        vd = (v_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+        if pr:
+            p_min, p_bw = _nccl_min_ms(pr), _nccl_min_bw(pr)
+            pd = (p_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+            p_ms_s, p_bw_s, p_d_s = f"{p_min:>11.4f}", f"{p_bw:>7.2f} GB", f"{pd:>+7.2f}%"
+        else:
+            p_ms_s, p_bw_s, p_d_s = f"{'N/A':>11}", f"{'N/A':>10}", f"{'N/A':>8}"
+        print(
+            f"  {sz:>6.1f} MB | {n_min:>10.4f} | {n_bw:>7.2f} GB | "
+            f"{v_min:>10.4f} | {v_bw:>7.2f} GB | {vd:>+7.2f}% | "
+            f"{p_ms_s} | {p_bw_s} | {p_d_s}"
+        )
+
+    if nat.get("deepep") and vc.get("deepep"):
+        print(f"{'-' * 116}")
+        print(f"  2) DeepEP V1 Dispatch+Combine (BF16, mode={vc.get('deepep_mode', 'n/a')}) — Best-of-N Uncongested")
+        print(
+            f"  {'Tokens':>9} | {'Native(ms)':>10} | {'Nat TotBW':>10} | "
+            f"{'VComm(ms)':>10} | {'VC TotBW':>10} | {'Delta':>8} | "
+            f"{'PostRes(ms)':>11} | {'PR TotBW':>10} | {'PR Delta':>8}"
+        )
+        vc_ep = {r["tokens"]: r for r in vc["deepep"]}
+        vc_post_ep = {r["tokens"]: r for r in vc.get("deepep_post_resume", [])}
+        for nr in nat["deepep"]:
+            tok = nr["tokens"]
+            vr = vc_ep.get(tok)
+            pr = vc_post_ep.get(tok)
+            if not vr:
+                continue
+            n_min, n_bw = _ep_min_tot_ms(nr), _ep_min_tot_bw(nr)
+            v_min, v_bw = _ep_min_tot_ms(vr), _ep_min_tot_bw(vr)
+            vd = (v_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+            if pr:
+                p_min, p_bw = _ep_min_tot_ms(pr), _ep_min_tot_bw(pr)
+                pd = (p_min - n_min) / n_min * 100.0 if n_min > 0 else 0.0
+                p_ms_s, p_bw_s, p_d_s = f"{p_min:>11.4f}", f"{p_bw:>7.2f} GB", f"{pd:>+7.2f}%"
+            else:
+                p_ms_s, p_bw_s, p_d_s = f"{'N/A':>11}", f"{'N/A':>10}", f"{'N/A':>8}"
+            print(
+                f"  {tok:>5d} tok | {n_min:>10.4f} | {n_bw:>7.2f} GB | "
+                f"{v_min:>10.4f} | {v_bw:>7.2f} GB | {vd:>+7.2f}% | "
+                f"{p_ms_s} | {p_bw_s} | {p_d_s}"
             )
 
     if vc.get("vcomm_offload"):
@@ -494,6 +647,34 @@ def compare_reports(native_path: str, vcomm_path: str, out_csv: Optional[str] = 
         p.write_text("\n".join(csv_rows) + "\n", encoding="utf-8")
         print(f"[Saved CSV] {p}")
 
+    if out_trials_json:
+        vo = vc.get("vcomm_offload") or {}
+        all_trials_payload = {
+            "metadata": {
+                "world_size": ws,
+                "num_nodes": nodes,
+                "local_world_size": lws,
+                "gpu_name": vc.get("gpu_name", ""),
+                "native_nccl_libs": nat.get("env", {}).get("nccl_libs", []),
+                "vcomm_nccl_libs": vc.get("env", {}).get("nccl_libs", []),
+                "deepep_mode": vc.get("deepep_mode", ""),
+                "num_trials": num_trials_detected,
+                "offload_ms": vo.get("total_offload_ms", 0.0),
+                "onload_ms": vo.get("total_onload_ms", 0.0),
+                "hbm_before_mb": vo.get("hbm_before_mb", 0.0),
+                "hbm_after_mb": vo.get("hbm_sleep_mb", 0.0),
+                "hbm_reclaimed_mb": vo.get("reclaimed_mb", 0.0),
+                "rkey_invariant": vo.get("rkey_invariant", True),
+                "va_invariant": vo.get("va_invariant", True),
+            },
+            "nccl_allreduce": trials_nccl_out,
+            "deepep_disp_comb": trials_ep_out,
+        }
+        tp = Path(out_trials_json)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text(json.dumps(all_trials_payload, indent=2) + "\n", encoding="utf-8")
+        print(f"[Saved All-Trials JSON] {tp}")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Native vs VComm for NCCL AllReduce & DeepEP")
@@ -507,16 +688,22 @@ def main() -> None:
     parser.add_argument("--rdma-mb", type=int, default=512)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=20)
-    parser.add_argument("--trials", type=int, default=5, help="Number of independent trials per point (median reported)")
+    parser.add_argument("--trials", type=int, default=7, help="Number of independent trials per point (median + best-of-N reported)")
     parser.add_argument("--skip-deepep", action="store_true")
     parser.add_argument("--no-offload-cycle", action="store_true")
     parser.add_argument("--out-json", type=str, default="")
     parser.add_argument("--compare-json", nargs=2, metavar=("NATIVE_JSON", "VCOMM_JSON"), default=None)
     parser.add_argument("--out-csv", type=str, default="")
+    parser.add_argument("--out-trials-json", type=str, default="")
     args = parser.parse_args()
 
     if args.compare_json:
-        compare_reports(args.compare_json[0], args.compare_json[1], args.out_csv or None)
+        compare_reports(
+            args.compare_json[0],
+            args.compare_json[1],
+            args.out_csv or None,
+            args.out_trials_json or None,
+        )
         return
 
     sizes_mb = [float(x.strip()) for x in args.sizes_mb.split(",") if x.strip()]
@@ -551,7 +738,7 @@ def main() -> None:
     except Exception:
         pass
 
-    def _stage(msg: str, timeout_s: int = 60) -> float:
+    def _stage(msg: str, timeout_s: int = 120) -> float:
         faulthandler.cancel_dump_traceback_later()
         if timeout_s > 0:
             faulthandler.dump_traceback_later(timeout_s, repeat=False)
@@ -624,16 +811,32 @@ def main() -> None:
                 explicitly_destroy=True,
             )
         else:
+            hint_nvl = 0
+            hint_rdma = 0
+            for fn_name in ("get_dispatch_config", "get_combine_config"):
+                fn = getattr(deep_ep.Buffer, fn_name, None)
+                if callable(fn):
+                    try:
+                        cfg = fn(world_size)
+                        if hasattr(cfg, "get_nvl_buffer_size_hint"):
+                            hint_nvl = max(hint_nvl, int(cfg.get_nvl_buffer_size_hint(args.hidden * 2, world_size)))
+                        if num_nodes > 1 and hasattr(cfg, "get_rdma_buffer_size_hint"):
+                            hint_rdma = max(hint_rdma, int(cfg.get_rdma_buffer_size_hint(args.hidden * 2, world_size)))
+                    except Exception:
+                        pass
+            if hint_nvl > num_nvl_bytes:
+                num_nvl_bytes = ((hint_nvl + align_b - 1) // align_b) * align_b
             if num_nodes > 1:
-                num_rdma_bytes = ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
+                req_rdma = ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
+                num_rdma_bytes = max(req_rdma, ((hint_rdma + align_b - 1) // align_b) * align_b)
                 deepep_mode = "v1_hybrid_nvl_rdma"
             else:
                 num_rdma_bytes = 0
                 deepep_mode = "v1_nvl"
 
             t_s = _stage(
-                f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={args.nvl_mb}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
-                timeout_s=90,
+                f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={num_nvl_bytes // (1024 * 1024)}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
+                timeout_s=180,
             )
             ep_buf = deep_ep.Buffer(
                 dist.group.WORLD,
@@ -794,12 +997,12 @@ def main() -> None:
                 if rank != 0:
                     store.add("vcomm_bench_exit_ack", 1)
                 else:
-                    deadline = time.monotonic() + 5.0
+                    deadline = time.monotonic() + 15.0
                     while time.monotonic() < deadline:
                         if store.add("vcomm_bench_exit_ack", 0) >= world_size - 1:
                             break
                         time.sleep(0.02)
-                    time.sleep(0.1)
+                    time.sleep(0.15)
             elif rank == 0 and world_size > 1:
                 time.sleep(0.5)
         except Exception:

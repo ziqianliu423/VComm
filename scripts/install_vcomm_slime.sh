@@ -245,6 +245,9 @@ info = {
 }
 print("=== [VComm Container Runtime Status] ===")
 print(json.dumps(info, indent=2))
+if isinstance(deepep_hooked, str):
+    print("[WARN] deep_ep is NOT importable: " + deepep_hooked)
+    print("[WARN] Slime/DeepEP eval will fail; run scripts/h20_32gpu/ensure_runtime_deps.sh")
 assert ver.value == 23207 and has_suspend, "VComm-NCCL v2.32.7 not active!"
 if isinstance(deepep_hooked, bool):
     assert deepep_hooked, "DeepEP V1 Buffer auto-hook not active!"

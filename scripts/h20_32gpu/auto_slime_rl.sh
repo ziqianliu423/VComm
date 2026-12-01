@@ -222,6 +222,7 @@ export VCOMM_POOL_OPT_BATCH=1
 export SLIME_DESTROY_WORLD_PROCESS_GROUP=0
 export EP_NCCL_ROOT_DIR=/opt/vcomm
 export EP_SUPPRESS_NCCL_CHECK=1
+export WANDB_MODE="${WANDB_MODE:-disabled}"
 export NCCL_CUMEM_ENABLE=1
 export NCCL_NET_GDR_LEVEL=SYS
 export NCCL_NET_PLUGIN=none
@@ -243,6 +244,10 @@ if [ -n "${NVSHMEM_HCAS}" ]; then
   export NVSHMEM_HCA_LIST="${NVSHMEM_HCAS}"
 fi
 ulimit -l unlimited 2>/dev/null || true
+
+# HARD dependency preflight: install wandb + build/verify real DeepEP on THIS
+# node before Ray workers are created (previously only a soft sanity import).
+bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
 
 # Quick sanity check of Slime + DeepEP + Ray imports (with full VComm env loaded)
 python3 - <<'PY'

@@ -264,6 +264,9 @@ export NVSHMEM_IB_TRAFFIC_CLASS=160
 export NVSHMEM_ENABLE_NIC_PE_MAPPING=1
 export NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}
 export PYTHONDONTWRITEBYTECODE=1
+# slime/observability/logging_utils.py imports wandb unconditionally; keep Ray
+# actors from blocking on a wandb login during benchmarks (user can override).
+export WANDB_MODE="\${WANDB_MODE:-disabled}"
 export VCOMM_OUT_DIR=${OUT_DIR}
 export LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_HOME}/lib64:\${LD_LIBRARY_PATH:-}
 export PATH=/opt/vcomm/bin:${PY_BIN_DIR}:${CUDA_HOME}/bin:\${PATH}
@@ -285,6 +288,11 @@ grep -q "/etc/profile.d/vcomm.sh" ~/.bashrc 2>/dev/null || echo "source /etc/pro
 # shellcheck source=/dev/null
 source /etc/profile.d/vcomm.sh
 
+# HARD dependency preflight (was a soft "[INFO] deep_ep: not installed" before).
+# Installs wandb and builds/imports real DeepEP on THIS node; fails the setup
+# instead of falsely printing "100% ready!" when a Ray worker would die later.
+bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
+
 if [ "${WITH_BASELINES}" = "1" ]; then
   echo "=== [Optional] Building Upstream NCCL 2.32.7 + Ant AMem -> /opt/vcomm_baselines ==="
   CUDA_HOME="${CUDA_HOME}" GPU_ARCH=sm_90 bash "${REPO_ROOT}/scripts/h20_32gpu/build_optional_baselines.sh"
@@ -295,11 +303,16 @@ vcomm-doctor
 python3 -c '
 import torch
 print("Torch:", torch.__version__, "| CUDA_avail:", torch.cuda.is_available(), "| GPUs:", torch.cuda.device_count())
-for pkg in ("vllm", "deep_ep", "mooncake"):
+for pkg in ("vllm", "mooncake"):
     try:
         m = __import__(pkg)
         print(f"  [OK] {pkg}:", getattr(m, "__version__", getattr(m, "__file__", "loaded")))
     except Exception as e:
-        print(f"  [INFO] {pkg}: {e}")
+        print(f"  [OPTIONAL] {pkg}: {e}")
+# HARD requirements: slime imports wandb unconditionally; eval imports deep_ep.
+import wandb, deep_ep
+bufs = [n for n in ("Buffer", "ElasticBuffer", "EPBuffer", "BucketBuffer") if hasattr(deep_ep, n)]
+assert bufs, "deep_ep exposes no buffer class: " + str(deep_ep.__file__)
+print("  [OK] wandb:", wandb.__version__, "| deep_ep:", deep_ep.__file__, "| buffers:", bufs)
 '
 echo "=== [DONE] Container on ${MY_IP} (${SOCK_IF}, HCAs=${IB_HCA_SPEC:-auto}) is 100% ready! ==="

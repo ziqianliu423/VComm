@@ -407,16 +407,6 @@ ensure_node_built_and_loaded() {
         python3 -m pip install -q --no-deps torch_memory_saver 2>/dev/null || true
     fi
   fi
-  python3 -c '
-for pkg in ("ray", "torch_memory_saver", "slime", "deep_ep"):
-    try:
-        m = __import__(pkg)
-        val = getattr(m, "__version__", None) or getattr(m, "__file__", "ok")
-        print(f"  [PY-OK] {pkg}: {val}")
-    except Exception as e:
-        print(f"  [PY-INFO] {pkg}: not installed ({e})")
-'
-
   # Ensure THUDM/slime is registered & early-hooked
   local slime_rpg
   slime_rpg="$(find /root /sgl-workspace /opt /workspace -maxdepth 4 -path "*/slime/utils/reloadable_process_group.py" 2>/dev/null | head -n 1 || true)"
@@ -448,6 +438,12 @@ PY
   # shellcheck source=/dev/null
   source /etc/profile.d/vcomm.sh
   ulimit -l unlimited 2>/dev/null || true
+
+  # HARD preflight: wandb (slime logging_utils) + real deep_ep (eval actor init).
+  # Previously this was a best-effort "[PY-INFO]" print, so setup could report
+  # "100% ready!" while Ray actors died on ModuleNotFoundError. Run AFTER
+  # sourcing vcomm.sh so the DeepEP build/import sees the full VComm env.
+  bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
 }
 
 export_cluster_env() {
@@ -463,6 +459,9 @@ export_cluster_env() {
   export VCOMM_ENABLE_OFFLOAD=1
   export VCOMM_AUTOLOAD=1
   export VCOMM_DSTATE_SAFE_PSUTIL=1
+  # slime/observability/logging_utils.py imports wandb unconditionally; benchmarks
+  # must never block on a wandb login / API key prompt inside Ray workers.
+  export WANDB_MODE="${WANDB_MODE:-disabled}"
   export RAY_memory_monitor_refresh_ms=0
   export RAY_USAGE_STATS_ENABLED=0
   export VCOMM_POOL_ENABLE_OFFLOAD=1

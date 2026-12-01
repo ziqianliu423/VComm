@@ -618,8 +618,8 @@ PY
       ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-16384}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-16}"
-      MAX_RESP_LEN="${MAX_RESP_LEN:-16384}"
-      NUM_PROMPTS="${NUM_PROMPTS:-32}"
+      MAX_RESP_LEN="${MAX_RESP_LEN:-24576}"
+      NUM_PROMPTS="${NUM_PROMPTS:-64}"
     fi
 
     if [ "${MODE}" = "rl" ] || [ "${MODE}" = "all" ]; then

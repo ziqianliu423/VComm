@@ -143,11 +143,12 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "ep": 16,
         "rollout_tp": 1,
         "model_bf16_gib": 56.87,
-        "rollout_ws_gib": 16.5,
+        "rollout_ws_gib": 17.5,
         "train_nvl_mb": 2040,
         "train_rdma_mb": 2040,
-        "rollout_nvl_mb": 1024,
+        "rollout_nvl_mb": 2040,
         "rollout_rdma_mb": 2040,
+        "act_scale_mult": 117,  # Exact 16K Long-CoT 48L Top-8 MoE activation footprint (~88 GiB full)
         "kv_bytes_per_tok_per_gpu": int(48 * 2 * 4 * 128 * 2),  # Asymmetric TP=1 Rollout (96 KiB/tok/GPU)
     },
     "Mixtral-8x22B": {

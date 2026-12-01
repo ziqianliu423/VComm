@@ -203,6 +203,43 @@ if ! deepep_ok; then
     fi
   done
 
+  # DeepEP V2's third-party/deep_jit (utils/exception.hpp) includes
+  # <elfutils/libdwfl.h> and links libdw for symbolized backtraces. Slim CUDA
+  # images don't ship it -> "fatal error: elfutils/libdwfl.h: No such file".
+  if [[ -d "${DEEPEP_SRC}/third-party/deep_jit" ]] || grep -rqs 'libdwfl' "${DEEPEP_SRC}/third-party" 2>/dev/null; then
+    elfutils_ok() {
+      [[ -f /usr/include/elfutils/libdwfl.h ]] && \
+        { ldconfig -p 2>/dev/null | grep 'libdw\.so' >/dev/null || ls /usr/lib*/libdw.so /usr/lib/x86_64-linux-gnu/libdw.so >/dev/null 2>&1; }
+    }
+    if ! elfutils_ok; then
+      echo ">>> [DEPS] DeepEP deep_jit needs elfutils dev headers (elfutils/libdwfl.h + libdw.so) -> installing ..."
+      if command -v apt-get >/dev/null 2>&1; then
+        if [[ ${#PIP_INDEX[@]} -gt 0 ]]; then
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+            [[ -f "$f" ]] && sed -i 's|https\?://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https\?://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
+          done
+        fi
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq >/dev/null 2>&1 || apt-get update || true
+        apt-get install -y -qq --no-install-recommends libdw-dev libelf-dev zlib1g-dev \
+          || fail "apt-get install libdw-dev libelf-dev failed (needed by DeepEP deep_jit)"
+        rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+      elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y elfutils-devel elfutils-libelf-devel zlib-devel \
+          || fail "dnf install elfutils-devel failed (needed by DeepEP deep_jit)"
+      elif command -v yum >/dev/null 2>&1; then
+        yum install -y elfutils-devel elfutils-libelf-devel zlib-devel \
+          || fail "yum install elfutils-devel failed (needed by DeepEP deep_jit)"
+      else
+        fail "no apt-get/dnf/yum to install elfutils dev headers (elfutils/libdwfl.h)"
+      fi
+      ldconfig 2>/dev/null || true
+      [[ -f /usr/include/elfutils/libdwfl.h ]] \
+        || fail "elfutils/libdwfl.h still missing after install (expected /usr/include/elfutils/libdwfl.h)"
+    fi
+    echo ">>> [DEPS] elfutils dev headers OK (/usr/include/elfutils/libdwfl.h)"
+  fi
+
   CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
   echo ">>> [DEPS] compiling DeepEP (${DEEPEP_GEN}, editable, --no-deps) -> log: ${BUILD_LOG}"
   (

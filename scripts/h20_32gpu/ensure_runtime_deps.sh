@@ -133,12 +133,48 @@ if ! deepep_ok; then
     fi
   fi
 
+  # DeepEP V2 needs git submodules (third-party/deep_jit ...). An existing
+  # checkout cloned without --recursive fails deep inside ninja with a missing
+  # header, so always sync/init them (same logic as setup_all.sh:1277).
+  if [[ -f "${DEEPEP_SRC}/.gitmodules" ]]; then
+    NEED_SUBMOD=0
+    if git -C "${DEEPEP_SRC}" submodule status --recursive 2>/dev/null | grep -qE '^[[:space:]]*-'; then
+      NEED_SUBMOD=1
+    fi
+    if grep -q "deep_jit" "${DEEPEP_SRC}/.gitmodules" && \
+       [[ ! -f "${DEEPEP_SRC}/third-party/deep_jit/include/deep_jit/backend/cuda/driver.hpp" ]]; then
+      NEED_SUBMOD=1
+    fi
+    if [[ "${NEED_SUBMOD}" -eq 1 ]]; then
+      echo ">>> [DEPS] initializing DeepEP git submodules (third-party/deep_jit ...)"
+      git -C "${DEEPEP_SRC}" submodule sync --recursive || true
+      git -C "${DEEPEP_SRC}" submodule update --init --recursive \
+        || fail "DeepEP submodule init failed in ${DEEPEP_SRC} (check network / mirrors.tencent.com)"
+    fi
+  fi
+
   # V1 (NVSHMEM) vs V2 (NCCL GIN) detection, same heuristic as setup_all.sh:1302.
   DEEPEP_GEN="v1_nvshmem"
   if grep -rqE 'nccl_device\.h|EP_NCCL_ROOT_DIR|deep_jit' \
        "${DEEPEP_SRC}/csrc" "${DEEPEP_SRC}/setup.py" "${DEEPEP_SRC}/deep_ep" 2>/dev/null; then
     DEEPEP_GEN="v2_nccl_gin"
   fi
+
+  # V2 compiles against NCCL device headers (nccl_device.h + nccl_device/core.h).
+  # Prefer the VComm-NCCL build tree; /opt/vcomm/include only has a copied subset.
+  EP_ROOT="${EP_NCCL_ROOT_DIR:-}"
+  if [[ "${DEEPEP_GEN}" = "v2_nccl_gin" ]]; then
+    has_nccl_dev() { [[ -f "$1/include/nccl_device.h" && -f "$1/include/nccl_device/core.h" && -e "$1/lib/libnccl.so" ]]; }
+    if [[ -z "${EP_ROOT}" ]] || ! has_nccl_dev "${EP_ROOT}"; then
+      EP_ROOT=""
+      for cand in "${REPO_ROOT}/vcomm_nccl/build" /opt/vcomm; do
+        if has_nccl_dev "${cand}"; then EP_ROOT="${cand}"; break; fi
+      done
+    fi
+    [[ -n "${EP_ROOT}" ]] || fail "DeepEP V2 needs NCCL>=2.30 device headers (include/nccl_device.h + include/nccl_device/core.h + lib/libnccl.so). Not found in ${REPO_ROOT}/vcomm_nccl/build or /opt/vcomm. Run: bash scripts/h20_32gpu/setup_tencent_h20_node.sh"
+    echo ">>> [DEPS] DeepEP V2 EP_NCCL_ROOT_DIR=${EP_ROOT}"
+  fi
+  EP_ROOT="${EP_ROOT:-/opt/vcomm}"
 
   NVSHMEM_ROOT=""
   if [[ "${DEEPEP_GEN}" = "v1_nvshmem" ]]; then
@@ -168,10 +204,11 @@ if ! deepep_ok; then
   done
 
   CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
-  EP_ROOT="${EP_NCCL_ROOT_DIR:-/opt/vcomm}"
   echo ">>> [DEPS] compiling DeepEP (${DEEPEP_GEN}, editable, --no-deps) -> log: ${BUILD_LOG}"
   (
     cd "${DEEPEP_SRC}"
+    # Drop half-built ninja objects from a previous failed attempt.
+    rm -rf build ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so deep_ep/_C*.so 2>/dev/null || true
     export CUDA_HOME="${CUDA_HOME_CUR}"
     export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0}"
     export EP_NCCL_ROOT_DIR="${EP_ROOT}"
@@ -184,10 +221,14 @@ if ! deepep_ok; then
       export NVSHMEM_DIR="${NVSHMEM_ROOT}"
       export LD_LIBRARY_PATH="${NVSHMEM_ROOT}/lib:${NVSHMEM_ROOT}/lib64:${LD_LIBRARY_PATH}"
     fi
-    "${PY_BIN}" -m pip install --no-build-isolation --no-deps -e .
+    "${PY_BIN}" -m pip install --no-build-isolation --no-deps -v -e .
   ) > "${BUILD_LOG}" 2>&1 || {
-    echo "[DEPS-FAIL] DeepEP build failed; last 40 lines of ${BUILD_LOG}:" >&2
-    tail -n 40 "${BUILD_LOG}" >&2 || true
+    # The tail of the log is only the Python/ninja traceback; surface the
+    # actual nvcc/g++ diagnostics so the root cause is visible immediately.
+    echo "[DEPS-FAIL] DeepEP build failed. First compiler errors in ${BUILD_LOG}:" >&2
+    grep -nE 'error:|error [A-Z]+[0-9]+|fatal error|No such file or directory|undefined reference|FAILED:|nvcc fatal|Killed' \
+      "${BUILD_LOG}" | grep -v 'Error compiling objects' | head -n 30 >&2 || true
+    echo "[DEPS-FAIL] (full log: ${BUILD_LOG}; DeepEP=${DEEPEP_SRC} gen=${DEEPEP_GEN} EP_NCCL_ROOT_DIR=${EP_ROOT} MAX_JOBS=${MAX_JOBS:-4})" >&2
     fail "DeepEP build from ${DEEPEP_SRC} failed. Fallback: bash scripts/setup_all.sh --deepep-dir ${DEEPEP_SRC}"
   }
 fi

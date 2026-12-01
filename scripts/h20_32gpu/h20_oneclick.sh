@@ -364,8 +364,43 @@ print(base)
 PY
 }
 
+clean_gpu_procs() {
+  # Kill every leftover process holding /dev/nvidia* or /dev/infiniband/uverbs*
+  # on THIS node (old eval / vLLM / SGLang / torchrun / Ray workers), lock-free
+  # and D-state safe (see clean_gpu.sh), then wait until HBM is actually freed.
+  if [ "${SKIP_GPU_CLEAN:-0}" = "1" ]; then
+    echo ">>> [CLEAN] SKIP_GPU_CLEAN=1，跳过 GPU 残留进程清理"
+    return 0
+  fi
+  echo ">>> [CLEAN] 启动前清理本节点占用 GPU / RDMA 的残留进程 ..."
+  bash "${SCRIPT_DIR}/clean_gpu.sh" || true
+
+  local thr="${GPU_CLEAN_MAX_USED_MB:-2048}" used="" i
+  for i in $(seq 1 "${GPU_CLEAN_WAIT_S:-20}"); do
+    used="$(timeout -k 1 3 nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null \
+      | tr -d ' ' | sort -n | tail -n 1 || true)"
+    if [ -z "${used}" ]; then
+      echo "  [WARN] nvidia-smi 无响应，无法确认显存已释放（若后续 CUDA 卡住请重启容器）"
+      return 0
+    fi
+    if [ "${used}" -le "${thr}" ] 2>/dev/null; then
+      echo "  [OK] 本节点所有 GPU 显存占用 <= ${thr} MiB（最大 ${used} MiB），GPU 已干净"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "  [WARN] 清理后仍有 GPU 占用 ${used} MiB > ${thr} MiB（可能是宿主机/其他容器进程，本容器内不可见）："
+  timeout -k 1 3 nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader 2>/dev/null || true
+  timeout -k 1 3 nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+  if [ "${GPU_CLEAN_STRICT:-0}" = "1" ]; then
+    echo "  [FAIL] GPU_CLEAN_STRICT=1：GPU 未清空，终止启动" >&2
+    exit 1
+  fi
+}
+
 clean_stale_processes() {
   safe_stop_ray
+  clean_gpu_procs
 }
 
 ensure_node_built_and_loaded() {
@@ -517,6 +552,11 @@ case "${CMD}" in
     safe_stop_ray
     ;;
 
+  clean)
+    safe_stop_ray
+    clean_gpu_procs
+    ;;
+
   worker)
     MASTER_IP="${2:?用法: bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>}"
     RAY_PORT="${RAY_HEAD_PORT:-6389}"
@@ -525,6 +565,7 @@ case "${CMD}" in
     GPUS_PER_NODE="${GPUS_PER_NODE:-$(detect_gpu_count)}"
 
     safe_stop_ray
+    clean_gpu_procs
     ensure_node_built_and_loaded "1"
     export_cluster_env "${MY_IP}" "${SOCK_IF}"
     AGENT_LISTEN_PORT="$(pick_free_port "${RAY_AGENT_LISTEN_PORT:-52365}" "${MY_IP}")"
@@ -560,6 +601,7 @@ case "${CMD}" in
       echo ">>> [MASTER] REUSE_RAY=1：直接复用现有 Ray 集群 (${MASTER_IP}:${RAY_PORT})，无需重启从节点 ..."
     else
       safe_stop_ray
+      clean_gpu_procs
       RAY_PORT="$(pick_free_port "${REQ_RAY_PORT}" "${MY_IP}")"
       if [ "${RAY_PORT}" != "${REQ_RAY_PORT}" ]; then
         echo ">>> [MASTER] 端口 ${REQ_RAY_PORT} 仍被占用，已自动切换空闲 Ray 端口: ${RAY_PORT}"
@@ -737,6 +779,9 @@ PY
 用法 (2x8 / 4x8 H20 一键安装与高收益 Slime RL 启动器):
   0. D-state 安全清理 Ray 并安装全局 psutil D-state 免疫补丁 (绝不卡死，替代 ray stop --force):
        bash scripts/h20_32gpu/h20_oneclick.sh stop
+     (停 Ray + 清理所有占用 GPU/RDMA 的残留进程并等待显存释放；master/worker 启动时也会自动执行):
+       bash scripts/h20_32gpu/h20_oneclick.sh clean
+     (跳过自动清理: SKIP_GPU_CLEAN=1；清不干净即终止: GPU_CLEAN_STRICT=1)
 
   1. 所有机器分别执行一键安装与环境自检:
        bash scripts/h20_32gpu/h20_oneclick.sh setup

@@ -174,20 +174,35 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
 
 
 def ensure_pg_hook_synced(ctrl: ClusterController, node_list: List[int], repo_root: Path) -> None:
-    """Ensure `libvcomm_pg_hook.so` and `python/vcomm/*.py` are up-to-date on all participating nodes."""
+    """Ensure `libvcomm_pool.so`, `libvcomm_pg_hook.so`, and scripts are up-to-date on all participating nodes."""
     cmd = f"""
 set -euo pipefail
 cd "{repo_root}"
 if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
+  CUDA_HOME_CUR="${{CUDA_HOME:-/usr/local/cuda}}"
+  if [ ! -d "${{CUDA_HOME_CUR}}/include" ]; then
+    for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
+      if [ -d "${{cand}}/include" ]; then CUDA_HOME_CUR="${{cand}}"; break; fi
+    done
+  fi
+  if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
+     [ vcomm_pool/src/vcomm_pool.cpp -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+     [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+     ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
+    make -C vcomm_pool build/libvcomm_pool.so CUDA_HOME="${{CUDA_HOME_CUR}}"
+    mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
+    cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
+    cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+    PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
+    if [ -n "${{PY_NCCL_DIR}}" ] && [ -d "${{PY_NCCL_DIR}}" ]; then
+      cp -f vcomm_pool/build/libvcomm_pool.so "${{PY_NCCL_DIR}}/libvcomm_pool.so"
+    fi
+    echo "[REBUILT] libvcomm_pool.so"
+  fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ python/vcomm/csrc/vcomm_pg_hook.cpp -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+     [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
-    CUDA_HOME_CUR="${{CUDA_HOME:-/usr/local/cuda}}"
-    if [ ! -d "${{CUDA_HOME_CUR}}/include" ]; then
-      for cand in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do
-        if [ -d "${{cand}}/include" ]; then CUDA_HOME_CUR="${{cand}}"; break; fi
-      done
-    fi
     mkdir -p python/vcomm/lib /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
     g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
       python/vcomm/csrc/vcomm_pg_hook.cpp \
@@ -207,7 +222,7 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
 fi
 echo "[OK] VComm runtime synced"
 """
-    print(f"\n=== [Sync Check] Verifying libvcomm_pg_hook.so & scripts on nodes {node_list} ===", flush=True)
+    print(f"\n=== [Sync Check] Verifying libvcomm_pool.so, libvcomm_pg_hook.so & scripts on nodes {node_list} ===", flush=True)
     res = ctrl.run_single_per_node(
         node_list, ["bash", "-lc", cmd], cwd=str(repo_root), timeout_sec=300.0, label="sync_vcomm_ablation_runtime"
     )
@@ -297,10 +312,11 @@ def finalize_and_report(
     )
 
     print("\n" + "=" * 134)
+    n_grps_disp = next((r.get("nccl_groups", 0) for r in enriched if r.get("nccl_groups", 0) > 0), 10)
     print(
         f" [VCOMM ABLATION SUMMARY: vcomm-base -> vcomm-fast] "
         f"{num_nodes} nodes x {world_size // max(num_nodes, 1)} GPUs = {world_size} GPUs | "
-        f"Buffers: NCCL (P2P + RDMA) + DeepEP ({setting_meta.get('deepep_backend', 'auto')})"
+        f"Complex Setting: {n_grps_disp} NCCL Groups (P2P + RDMA + Hybrid AlltoAll + NVLS) + DeepEP ({setting_meta.get('deepep_backend', 'auto')})"
     )
     print("=" * 134)
     print(
@@ -334,15 +350,15 @@ def main() -> None:
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29640")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "2")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
-    ap.add_argument("--iters", type=int, default=5, help="Cycles for opt2=1 configs (1 cold + N-1 steady)")
-    ap.add_argument("--base-iters", type=int, default=4, help="Cycles for opt2=0 configs (1 cold + N-1 steady)")
+    ap.add_argument("--iters", type=int, default=int(os.environ.get("ITERS", "5")), help="Cycles for opt2=1 configs (1 cold + N-1 steady)")
+    ap.add_argument("--base-iters", type=int, default=int(os.environ.get("BASE_ITERS", "3")), help="Cycles for opt2=0 configs (1 cold + N-1 steady)")
     ap.add_argument("--nccl-channels", type=int, default=int(os.environ.get("NCCL_CHANNELS", "8")))
-    ap.add_argument("--nvls-enable", type=int, default=1, choices=[0, 1])
-    ap.add_argument("--nvl-mb", type=int, default=int(os.environ.get("DEEPEP_NVL_MB", "256")))
+    ap.add_argument("--nvls-enable", type=int, default=int(os.environ.get("NVLS_ENABLE", "1")), choices=[0, 1])
+    ap.add_argument("--nvl-mb", type=int, default=int(os.environ.get("DEEPEP_NVL_MB", "512")))
     ap.add_argument("--rdma-mb", type=int, default=int(os.environ.get("DEEPEP_RDMA_MB", "1024")))
-    ap.add_argument("--deepep-backend", choices=["auto", "v1_hybrid", "symmep"], default="auto")
+    ap.add_argument("--deepep-backend", choices=["auto", "v1_hybrid", "symmep"], default=os.environ.get("DEEPEP_BACKEND", "auto"))
     ap.add_argument("--configs", default=",".join(c[0] for c in ABLATION_ORDER), help="Comma-separated config subset")
-    ap.add_argument("--timeout", type=float, default=1200.0, help="Per-config timeout in seconds")
+    ap.add_argument("--timeout", type=float, default=1800.0, help="Per-config timeout in seconds")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     ap.add_argument("--summarize-json-dir", default="", help="Aggregate pre-generated per-config JSONs (torchrun mode)")
     args = ap.parse_args()
@@ -372,7 +388,7 @@ def main() -> None:
             if log_p.is_file():
                 samps = parse_prof_lines(log_p.read_text(encoding="utf-8", errors="ignore"))
                 n_it = args.base_iters if opt2 == 0 else args.iters
-                prof = aggregate_prof_steady(samps, n_it, int(rec.get("tracked_comms", 5)), opt4)
+                prof = aggregate_prof_steady(samps, n_it, int(rec.get("tracked_comms", 10)), opt4)
                 rec.update(prof)
             records.append(rec)
         finalize_and_report(
@@ -427,6 +443,9 @@ def main() -> None:
             "NCCL_CUMEM_ENABLE": "1",
             "NCCL_NET_GDR_LEVEL": "SYS",
             "NCCL_NET_PLUGIN": "none",
+            "NCCL_PROFILER_PLUGIN": "none",
+            "NCCL_TUNER_PLUGIN": "none",
+            "NCCL_ENV_PLUGIN": "none",
             "NCCL_MNNVL_ENABLE": "0",
             "NCCL_NVLS_ENABLE": str(args.nvls_enable),
             "NCCL_BUFFSIZE": "4194304",
@@ -526,7 +545,7 @@ def main() -> None:
                 backend_seen = str(parsed.get("deepep_backend", backend_seen))
                 prof_samples = parse_prof_lines(r0_err)
                 prof_agg = aggregate_prof_steady(
-                    prof_samples, n_it, int(parsed.get("nccl_groups", 5)), opt4
+                    prof_samples, n_it, int(parsed.get("nccl_groups", 10)), opt4
                 )
                 parsed.update(prof_agg)
                 records.append(parsed)

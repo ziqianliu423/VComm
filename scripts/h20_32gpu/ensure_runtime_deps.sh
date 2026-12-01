@@ -124,6 +124,18 @@ CUDA_MAJOR="${TORCH_INFO#*|}"
 
 TORCH_PIN_FILE="/tmp/.vcomm_torch_pin_$$.txt"
 printf 'torch==%s\n' "${TORCH_EXACT_VER}" > "${TORCH_PIN_FILE}"
+# Also freeze the image's NumPy: NGC/vendor torch images (e.g. 2.7.0a0+nv25.4) ship
+# NumPy 1.26.x and their compiled extensions break on NumPy 2. Letting pip "upgrade"
+# NumPy as a side effect of datasets/pyarrow repairs is never safe here.
+NUMPY_CUR_VER="$("${PY_BIN}" -c 'import numpy; print(numpy.__version__)' 2>/dev/null || true)"
+if [ -n "${NUMPY_CUR_VER}" ] && [ "${VCOMM_ALLOW_NUMPY_UPGRADE:-0}" != "1" ]; then
+  printf 'numpy==%s\n' "${NUMPY_CUR_VER}" >> "${TORCH_PIN_FILE}"
+  # pyarrow >= 26 hard-requires NumPy 2 at import time (not in its pip metadata,
+  # so the resolver cannot see it). Cap it whenever we are on NumPy 1.x.
+  if [ "${NUMPY_CUR_VER%%.*}" -lt 2 ] 2>/dev/null; then
+    printf 'pyarrow<26\n' >> "${TORCH_PIN_FILE}"
+  fi
+fi
 trap 'rm -f "${TORCH_PIN_FILE}"' EXIT
 
 pip_install_safe() {
@@ -136,11 +148,35 @@ pip_install_safe() {
     return 0
   fi
   if [ "${#PIP_INDEX[@]}" -gt 0 ]; then
-    if "${PY_BIN}" -m pip install -q --no-deps "${PIP_INDEX[@]}" "$@"; then
+    if "${PY_BIN}" -m pip install -q --no-deps -c "${TORCH_PIN_FILE}" "${PIP_INDEX[@]}" "$@"; then
       return 0
     fi
   fi
-  "${PY_BIN}" -m pip install -q --no-deps "$@"
+  "${PY_BIN}" -m pip install -q --no-deps -c "${TORCH_PIN_FILE}" "$@"
+}
+
+ensure_pyarrow_numpy_compat() {
+  # Self-heal "pyarrow requires NumPy 2.0 or newer, found 1.26.4" (and the same
+  # error surfacing through `import datasets`) without touching NumPy/torch.
+  if "${PY_BIN}" -c 'import pyarrow, datasets' >/dev/null 2>&1; then
+    return 0
+  fi
+  local np_major cap
+  np_major="$("${PY_BIN}" -c 'import numpy; print(numpy.__version__.split(".")[0])' 2>/dev/null || echo 2)"
+  if [ "${np_major}" -ge 2 ] 2>/dev/null; then
+    return 0
+  fi
+  for cap in "<26" "<22" "<20" "<18"; do
+    echo ">>> [DEPS] NumPy ${NUMPY_CUR_VER:-1.x} is pinned by the torch image -> installing pyarrow${cap} (NumPy-1.x compatible) ..."
+    "${PY_BIN}" -m pip install -q --no-deps ${PIP_INDEX[@]+"${PIP_INDEX[@]}"} "pyarrow${cap}" \
+      || "${PY_BIN}" -m pip install -q --no-deps "pyarrow${cap}" \
+      || continue
+    if "${PY_BIN}" -c 'import pyarrow, datasets' >/dev/null 2>&1; then
+      echo ">>> [DEPS] pyarrow $("${PY_BIN}" -c 'import pyarrow; print(pyarrow.__version__)') + datasets OK on NumPy ${NUMPY_CUR_VER:-1.x}"
+      return 0
+    fi
+  done
+  echo "  [WARN] could not find a pyarrow compatible with NumPy ${NUMPY_CUR_VER:-1.x}" >&2
 }
 
 detect_cuda_home() {
@@ -360,6 +396,7 @@ if [ "${#REPAIR_SPECS[@]}" -gt 0 ]; then
     done
   }
 fi
+ensure_pyarrow_numpy_compat
 
 "${PY_BIN}" - <<'PY' || fail "Core Python dependencies for THUDM/slime + VComm are still missing!"
 import importlib

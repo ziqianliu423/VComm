@@ -1203,11 +1203,15 @@ class CPUStateOffloader:
         # Wait for D2H DMA to complete BEFORE dropping GPU references & freeing slab!
         torch.cuda.synchronize()
         empty_by_dt: Dict[Tuple[torch.dtype, torch.device], torch.Tensor] = {}
-        for kind, obj, key, t in live:
+        t: Any = None
+        for i in range(len(live)):
+            kind, obj, key, t = live[i]
             ek = (t.dtype, t.device)
             if ek not in empty_by_dt:
                 empty_by_dt[ek] = torch.empty((0,), dtype=t.dtype, device=t.device)
             self._set_slot(kind, obj, key, empty_by_dt[ek])
+            live[i] = ("", None, None, empty_by_dt[ek])  # drop strong ref to view of _flat_gpu!
+        del live, t
         self._flat_gpu = None
         torch.cuda.empty_cache()
 
@@ -2193,6 +2197,13 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
                 )
         torch.cuda.synchronize(self.device)
         t_rollout_bench_ms = (time.perf_counter() - t_roll0) * 1e3
+        # Align all ranks on CPU (0 B GPU HBM) after the standalone per-GPU rollout benchmark, matching
+        # real Slime where `ray.get(rollout)` completes before `wake_up()` is issued across actors;
+        # otherwise 500-900 ms of rollout-bench variance across ranks gets billed to `onload_nccl_ms`.
+        try:
+            dist.barrier(group=get_gloo_group())
+        except Exception:
+            pass
 
         # 2. Wake up Slime Actor via VComm
         wake_info = self.wake_up()

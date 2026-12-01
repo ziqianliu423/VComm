@@ -333,6 +333,7 @@ PY
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
       MAX_RESP_LEN="${MAX_RESP_LEN:-32768}"
+      NUM_PROMPTS="${NUM_PROMPTS:-128}"
     else
       MODEL_ARCH="${MODEL_ARCH:-qwen3_30b_a3b}"
       MODEL_NAME="${MODEL_NAME:-Qwen3-30B-A3B}"
@@ -340,6 +341,7 @@ PY
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-16384}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-16}"
       MAX_RESP_LEN="${MAX_RESP_LEN:-16384}"
+      NUM_PROMPTS="${NUM_PROMPTS:-32}"
     fi
 
     if [ "${MODE}" = "rl" ] || [ "${MODE}" = "all" ]; then
@@ -370,12 +372,13 @@ PY
     if [ "${MODE}" = "e2e" ] || [ "${MODE}" = "all" ]; then
       echo ""
       echo "========================================================================"
-      echo ">>> [2] 运行双向共置 RL 端到端对比 (${MODEL_NAME}: No-Offload vs Full_Teardown vs VCommPool_Full)"
+      echo ">>> [2] 运行双向共置 RL 端到端对比 (${MODEL_NAME}: No-Offload vs AMem vs Full_Teardown vs VCommPool_Full)"
       echo "========================================================================"
       E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
       rm -f "${E2E_LOG}"
       PORT_BASE=29610
-      for SCHEME in No-Offload Full_Teardown VCommPool_Full; do
+      E2E_SCHEMES="${E2E_SCHEMES:-No-Offload AMem Full_Teardown VCommPool_Full}"
+      for SCHEME in ${E2E_SCHEMES}; do
         PORT_BASE=$(( PORT_BASE + 10 ))
         echo "  -> Running scheme: ${SCHEME} ..."
         OUT_LINE="$(python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \
@@ -387,7 +390,7 @@ PY
           --model-name="${MODEL_NAME}" \
           --scheme="${SCHEME}" \
           --steps="${E2E_STEPS:-4}" \
-          --num-prompts="${NUM_PROMPTS:-32}" \
+          --num-prompts="${NUM_PROMPTS}" \
           --group-size="${GROUP_SIZE:-8}" \
           --max-resp-len="${MAX_RESP_LEN}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
         echo "${OUT_LINE#JSON_E2E_SUMMARY,}" >> "${E2E_LOG}"
@@ -400,22 +403,24 @@ from pathlib import Path
 rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
 cluster_lbl = sys.argv[2]
 base_no = next((r for r in rows if r["scheme"] == "No-Offload"), rows[0])
-base_td = next((r for r in rows if r["scheme"] == "Full_Teardown"), rows[0])
 
-print("\n" + "=" * 114)
-print(f"=== [{cluster_lbl} H20 E2E RL SUMMARY] Model={rows[0]['model']} | Long-CoT Online GRPO ===")
-print(f"{'Scheme':<18} | {'E2E tok/s':>11} | {'vs NoOff':>9} | {'vs Teardn':>9} | {'Avail KV':>9} | {'Waves':>6} | {'Roll(s)':>8} | {'Switch+Graph(s)':>15}")
-print("-" * 114)
+print("\n" + "=" * 142)
+print(f"=== [{cluster_lbl} H20 E2E RL SUMMARY] Model={rows[0]['model']} | Rollout Larger-Batch + Train Less-Recompute + CUDA Graph Re-Capture ===")
+print(
+    f"{'Scheme':<16} | {'E2E tok/s':>10} | {'vs NoOff':>8} | {'Avail KV':>9} | {'MaxBS':>5} | {'Waves':>5} | "
+    f"{'Recompute':<28} | {'Roll(s)':>7} | {'Train(s)':>8} | {'Switch(s)':>9} | {'GraphRecap(s)':>13}"
+)
+print("-" * 142)
 for r in rows:
     m = r["mem_ref"]
     sp_no = r["e2e_tok_per_s"] / max(1e-6, base_no["e2e_tok_per_s"])
-    sp_td = r["e2e_tok_per_s"] / max(1e-6, base_td["e2e_tok_per_s"])
-    sw_tot = r["t_comm_switch_s"] + r["t_graph_recapture_s"]
     print(
-        f"{r['scheme']:<18} | {r['e2e_tok_per_s']:>11.1f} | {sp_no:>8.2f}x | {sp_td:>8.2f}x | "
-        f"{m['avail_kv_gib']:>6.2f} GB | {int(m['rollout_waves']):>6d} | {r['t_rollout_s']:>8.2f} | {sw_tot:>14.3f}s"
+        f"{r['scheme']:<16} | {r['e2e_tok_per_s']:>10.1f} | {sp_no:>7.2f}x | "
+        f"{m['avail_kv_gib']:>6.2f} GB | {int(m['rollout_max_bs']):>5d} | {int(m['rollout_waves']):>5d} | "
+        f"{str(m['train_recompute_policy']):<28} | {r['t_rollout_s']:>7.2f} | {r['t_train_s']:>8.2f} | "
+        f"{r['t_comm_switch_s']:>8.3f}s | {r['t_graph_recapture_s']:>12.3f}s"
     )
-print("=" * 114 + "\n")
+print("=" * 142 + "\n")
 PY
     fi
 

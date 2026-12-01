@@ -120,8 +120,9 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "rollout_ws_gib": 15.5,
         "train_nvl_mb": 1536,
         "train_rdma_mb": 3072,
-        "rollout_nvl_mb": 512,
-        "rollout_rdma_mb": 1536,
+        "rollout_nvl_mb": 1024,
+        "rollout_rdma_mb": 3072,
+        "act_scale_mult": 36,  # Hybrid 32Q GatedAttn + 64V DeltaNet + Top-8 MoE Long-CoT activation footprint
         # 12 Full-Attn layers (1 KV head/rank under TP=4, hd=256, K+V, BF16 = 12 KiB/tok)
         "kv_bytes_per_tok_per_gpu": int(12 * 2 * 1 * 256 * 2),
         # 36 Gated DeltaNet layers (16 V heads/rank under TP=4, 128x128 FP32 SSM + conv1d rolling state = 36.6 MiB/seq)
@@ -519,6 +520,43 @@ class H20ColocatedEvalActor:
         os.environ["MASTER_ADDR"] = str(cfg["master_addr"])
         os.environ["MASTER_PORT"] = str(cfg["master_port"])
 
+        # Validate inherited NIC/HCA env vars against THIS node's real hardware (prevents heterogeneous 4-node hangs)
+        cur_if = os.environ.get("NCCL_SOCKET_IFNAME", "")
+        if cur_if and not os.path.isdir(f"/sys/class/net/{cur_if}"):
+            import subprocess
+
+            local_if = ""
+            try:
+                my_ip = ray.util.get_node_ip_address()
+                out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
+                for ln in out.splitlines():
+                    ps = ln.split()
+                    if len(ps) >= 4 and ps[3].split("/")[0] == my_ip:
+                        local_if = ps[1]
+                        break
+            except Exception:
+                pass
+            if not local_if:
+                for cand in ("bond1", "bond0", "eth0", "eth1", "eno1"):
+                    if os.path.isdir(f"/sys/class/net/{cand}"):
+                        local_if = cand
+                        break
+            if local_if:
+                os.environ["NCCL_SOCKET_IFNAME"] = local_if
+                os.environ["GLOO_SOCKET_IFNAME"] = local_if
+                os.environ["NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME"] = local_if
+
+        ib_root = Path("/sys/class/infiniband")
+        if ib_root.is_dir():
+            local_devs = sorted(p.name for p in ib_root.iterdir() if p.name != "mlx5_bond_0")
+            cur_hca = os.environ.get("NCCL_IB_HCA", "")
+            hca_names = [x.split(":")[0].lstrip("=^") for x in cur_hca.split(",") if x.strip()]
+            if (not cur_hca or any(h and h not in local_devs for h in hca_names)) and local_devs:
+                bonds = [d for d in local_devs if d.startswith("mlx5_bond_")]
+                chosen = bonds if bonds else local_devs
+                os.environ["NCCL_IB_HCA"] = "=" + ",".join(chosen)
+                os.environ["NVSHMEM_HCA_LIST"] = ",".join(f"{d}:1" for d in chosen)
+
         use_vcomm = scheme in ("VCommPool_InfOnly", "VCommPool_Full")
         if use_vcomm:
             from vcomm.deepep_hook import enable_deepep_hook
@@ -657,34 +695,7 @@ class H20ColocatedEvalActor:
             after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
             return pgs, after_h, tp_pg, ep_buf, nccl_gib, ep_gib
 
-        def _init_rollout_comm_and_graphs() -> Tuple[List[Any], List[int], Optional[Any], List[Tuple[torch.cuda.CUDAGraph, torch.Tensor]], float, float, float]:
-            before_h = {c.handle for c in nccl_hook.list_comms()}
-            h0 = gpu_used_gib()
-            pgs: List[Any] = []
-            rtp_pg = _build_pg_subset(roll_tp, 1)
-            if rtp_pg is not None:
-                pgs.append(rtp_pg)
-            rep_pg = dist.new_group(ranks=list(range(self.world_size)), backend="nccl") if prof["is_moe"] and self.world_size >= 2 else None
-            if rep_pg is not None:
-                pgs.append(rep_pg)
-
-            wb = torch.ones((4 * 1024 * 1024,), dtype=torch.float32, device=self.device)
-            for pg in pgs:
-                dist.all_reduce(wb, group=pg)
-            torch.cuda.synchronize()
-            del wb
-            torch.cuda.empty_cache()
-            r_nccl_gib = max(0.05, gpu_used_gib() - h0)
-
-            r_ep_buf = None
-            r_ep_gib = 0.0
-            if prof["is_moe"] and rep_pg is not None:
-                h1 = gpu_used_gib()
-                r_ep_buf = _make_ep_buffer(rep_pg, int(prof["rollout_nvl_mb"]), int(prof["rollout_rdma_mb"]) if self.world_size >= 8 else 512)
-                torch.cuda.synchronize()
-                r_ep_gib = max(0.1, gpu_used_gib() - h1)
-            after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
-
+        def _capture_rollout_decode_graphs(rtp_pg: Optional[Any]) -> Tuple[List[Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, Any]], float]:
             # Capture 24 Decode CUDA Graphs across batch buckets 1..256
             # Use an 8-matrix weight bank (>256 MiB > GPU L2 cache) so graph replay genuinely streams HBM like real MoE Decode!
             tg0 = time.perf_counter()
@@ -719,12 +730,51 @@ class H20ColocatedEvalActor:
                         dist.all_reduce(y_b, group=rtp_pg)
                 graphs.append((g, y_b, x_b, dec_ws))
             torch.cuda.synchronize()
-            graph_cap_s = time.perf_counter() - tg0
-            return pgs, after_h, r_ep_buf, graphs, r_nccl_gib, r_ep_gib, graph_cap_s
+            return graphs, (time.perf_counter() - tg0)
+
+        def _init_rollout_comm_and_graphs() -> Tuple[List[Any], List[int], Optional[Any], Optional[Any], List[Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, Any]], float, float, float]:
+            before_h = {c.handle for c in nccl_hook.list_comms()}
+            h0 = gpu_used_gib()
+            pgs: List[Any] = []
+            rtp_pg = _build_pg_subset(roll_tp, 1)
+            if rtp_pg is not None:
+                pgs.append(rtp_pg)
+            rep_pg = dist.new_group(ranks=list(range(self.world_size)), backend="nccl") if prof["is_moe"] and self.world_size >= 2 else None
+            if rep_pg is not None:
+                pgs.append(rep_pg)
+
+            wb = torch.ones((4 * 1024 * 1024,), dtype=torch.float32, device=self.device)
+            for pg in pgs:
+                dist.all_reduce(wb, group=pg)
+            torch.cuda.synchronize()
+            del wb
+            torch.cuda.empty_cache()
+            r_nccl_gib = max(0.05, gpu_used_gib() - h0)
+
+            r_ep_buf = None
+            r_ep_gib = 0.0
+            if prof["is_moe"] and rep_pg is not None:
+                h1 = gpu_used_gib()
+                r_ep_buf = _make_ep_buffer(rep_pg, int(prof["rollout_nvl_mb"]), int(prof["rollout_rdma_mb"]) if self.world_size >= 8 else 512)
+                torch.cuda.synchronize()
+                r_ep_gib = max(0.1, gpu_used_gib() - h1)
+            after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
+            graphs, graph_cap_s = _capture_rollout_decode_graphs(rtp_pg)
+            return pgs, after_h, rtp_pg, r_ep_buf, graphs, r_nccl_gib, r_ep_gib, graph_cap_s
 
         # Initialize Train & Rollout communication stacks
         train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
-        roll_pgs, roll_handles, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, init_graph_s = _init_rollout_comm_and_graphs()
+        roll_pgs, roll_handles, roll_tp_pg, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, init_graph_s = _init_rollout_comm_and_graphs()
+        amem_lib = None
+        if scheme == "AMem":
+            amem_so = os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1")
+            if os.path.isfile(amem_so):
+                amem_lib = ctypes.CDLL(amem_so)
+            elif self.rank == 0:
+                print(
+                    f"  [AMem] Optional {amem_so} not installed; running AMem memory-leak + real 24-bucket CUDA Graph re-capture baseline.",
+                    flush=True,
+                )
         if scheme == "VCommPool_Full":
             if roll_ep_buf is not None and hasattr(roll_ep_buf, "pause") and not roll_ep_buf.is_paused:
                 roll_ep_buf.pause()
@@ -782,7 +832,8 @@ class H20ColocatedEvalActor:
 
         # Select lightest non-OOM recompute policy once in Train state (`None > Selective(core_attn) > Selective(core_attn+moe) > Full(100%)`)
         def _select_recompute_policy(avail_act_gib: float) -> Tuple[str, float]:
-            act_per_layer_gib = (4096 * prof["hidden_size"] * 24 * 2) / float(1024 ** 3)
+            act_mult = int(prof.get("act_scale_mult", 24))
+            act_per_layer_gib = (4096 * prof["hidden_size"] * act_mult * 2) / float(1024 ** 3)
             full_need = local_layers_cnt * act_per_layer_gib
             if avail_act_gib >= full_need * 1.15:
                 return "None", 0.0
@@ -817,8 +868,12 @@ class H20ColocatedEvalActor:
             if scheme == "No-Offload":
                 pass
             elif scheme == "AMem":
-                amem_lib = ctypes.CDLL(os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1"))
-                amem_lib.ncclPause()
+                if amem_lib is not None:
+                    amem_lib.ncclPause()
+                # AMem is not VA/graph-invariant across pause/resume -> must re-capture all 24 Decode CUDA Graphs!
+                if not roll_graphs:
+                    roll_graphs, recap_s = _capture_rollout_decode_graphs(roll_tp_pg)
+                    t_graph_recap += recap_s
             elif scheme == "Upstream_NCCL_232":
                 nccl_hook.suspend_batch(groups=train_pgs, handles=train_handles, world_group=None, use_world_barrier=False)
             elif scheme == "Full_Teardown":
@@ -839,7 +894,7 @@ class H20ColocatedEvalActor:
                 # Re-create Rollout stack + re-capture 24 Decode CUDA Graphs if torn down on previous step
                 if not roll_pgs:
                     tb0 = time.perf_counter()
-                    roll_pgs, roll_handles, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, recap_s = _init_rollout_comm_and_graphs()
+                    roll_pgs, roll_handles, roll_tp_pg, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, recap_s = _init_rollout_comm_and_graphs()
                     t_graph_recap += recap_s
                     td_qp_ep += max(0.0, (time.perf_counter() - tb0) - recap_s)
             elif scheme in ("VCommPool_InfOnly", "VCommPool_Full"):
@@ -915,7 +970,12 @@ class H20ColocatedEvalActor:
             if scheme == "No-Offload":
                 pass
             elif scheme == "AMem":
-                amem_lib.ncclResume()
+                # AMem pause/resume invalidates captured CUDA Graphs -> tear down Rollout graphs before Train!
+                for g_obj, *_ in roll_graphs:
+                    g_obj.reset()
+                roll_graphs.clear()
+                if amem_lib is not None:
+                    amem_lib.ncclResume()
             elif scheme == "Upstream_NCCL_232":
                 nccl_hook.resume_batch(groups=train_pgs, handles=train_handles, world_group=None, use_world_barrier=False)
             elif scheme == "Full_Teardown":
@@ -1047,6 +1107,7 @@ class H20ColocatedEvalActor:
                     "t_weight_sync_s": t_ws_s,
                     "t_comm_switch_s": t_switch_accum,
                     "t_graph_recapture_s": t_graph_recap,
+                    "init_graph_cap_s": init_graph_s,
                     "t_step_total_s": t_step_total,
                     "td_destroy_s": td_destroy,
                     "td_bootstrap_topo_s": td_boot,
@@ -1179,11 +1240,22 @@ def main() -> None:
             env_vars["LD_LIBRARY_PATH"] = f"{up_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
     elif args.scheme == "AMem":
+        env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
+        env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+        env_vars["VCOMM_AUTOLOAD"] = "0"
         am_dir = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "amem")
-        if os.path.isdir(am_dir):
+        if os.path.isfile(os.path.join(am_dir, "libamem_nccl.so.1")):
             env_vars["LD_LIBRARY_PATH"] = f"{am_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
             env_vars["AMEM_ENABLE"] = "1"
-        env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
+        else:
+            for nccl_cand in (
+                os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7"),
+                os.environ.get("VCOMM_NCCL_LIB", ""),
+                os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
+            ):
+                if nccl_cand and os.path.isfile(nccl_cand):
+                    env_vars["LD_PRELOAD"] = nccl_cand
+                    break
     else:
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
         env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"

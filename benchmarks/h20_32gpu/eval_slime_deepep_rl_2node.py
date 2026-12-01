@@ -1207,16 +1207,60 @@ def _build_orthogonal_groups(
     return groups
 
 
+def _sanitize_local_network_env(rank: int = -1) -> None:
+    """Validate inherited socket IF & RDMA HCA env vars against THIS node's real hardware (prevents heterogeneous 4-node hangs)."""
+    import subprocess
+
+    # 1. Verify socket interface exists locally; if not, match local Ray node IP -> real interface
+    cur_if = os.environ.get("NCCL_SOCKET_IFNAME", "")
+    if cur_if and not os.path.isdir(f"/sys/class/net/{cur_if}"):
+        local_if = ""
+        try:
+            my_ip = ray.util.get_node_ip_address()
+            out = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[3].split("/")[0] == my_ip:
+                    local_if = parts[1]
+                    break
+        except Exception:
+            pass
+        if not local_if:
+            for cand in ("bond1", "bond0", "eth0", "eth1", "eno1"):
+                if os.path.isdir(f"/sys/class/net/{cand}"):
+                    local_if = cand
+                    break
+        if local_if:
+            os.environ["NCCL_SOCKET_IFNAME"] = local_if
+            os.environ["GLOO_SOCKET_IFNAME"] = local_if
+            os.environ["NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME"] = local_if
+            if rank % 8 == 0:
+                print(f"  [NetFix Rank {rank}] Overrode missing IF '{cur_if}' -> local '{local_if}'", flush=True)
+
+    # 2. Verify RDMA HCAs exist locally on /sys/class/infiniband
+    ib_root = Path("/sys/class/infiniband")
+    if ib_root.is_dir():
+        local_devs = sorted(p.name for p in ib_root.iterdir() if p.name != "mlx5_bond_0")
+        cur_hca = os.environ.get("NCCL_IB_HCA", "")
+        hca_names = [x.split(":")[0].lstrip("=^") for x in cur_hca.split(",") if x.strip()]
+        missing = [h for h in hca_names if h and h not in local_devs]
+        if (not cur_hca or missing) and local_devs:
+            bonds = [d for d in local_devs if d.startswith("mlx5_bond_")]
+            chosen = bonds if bonds else local_devs
+            os.environ["NCCL_IB_HCA"] = "=" + ",".join(chosen)
+            os.environ["NVSHMEM_HCA_LIST"] = ",".join(f"{d}:1" for d in chosen)
+            if rank % 8 == 0:
+                print(
+                    f"  [NetFix Rank {rank}] Overrode HCA '{cur_hca}' -> local '{os.environ['NCCL_IB_HCA']}'",
+                    flush=True,
+                )
+
+
 class RealSlimeDeepEP2NodeActor(TrainRayActor):
     """Real unmodified `THUDM/slime` TrainRayActor exercising VComm NCCL(P2P+RDMA) + Real DeepEP + GRPO."""
 
     def __init__(self, world_size: int, rank: int, master_addr: str | None, master_port: int | None):
-        ib_root = Path("/sys/class/infiniband")
-        if ib_root.is_dir() and not os.environ.get("NCCL_IB_HCA"):
-            devs = sorted(p.name for p in ib_root.iterdir() if p.name != "mlx5_bond_0")
-            if devs:
-                os.environ.setdefault("NCCL_IB_HCA", f"={devs[0]}")
-                os.environ.setdefault("NVSHMEM_HCA_LIST", f"{devs[0]}:1")
+        _sanitize_local_network_env(rank)
         os.environ.setdefault("NCCL_MULTI_RANK_GPU_ENABLE", "1")
         super().__init__(world_size, rank, master_addr, master_port)
         n_phys = max(1, torch.cuda.device_count())
@@ -1230,6 +1274,12 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         super_sig = inspect.signature(TrainRayActor.init)
         fwd_kwargs = {k: v for k, v in extra_kwargs.items() if k in super_sig.parameters}
         super().init(args, role, **fwd_kwargs)
+        if int(os.environ.get("RANK", "0")) == 0:
+            print(
+                f"  [Init 1/6] Registering default PG (IF={os.environ.get('NCCL_SOCKET_IFNAME')}, "
+                f"HCA={os.environ.get('NCCL_IB_HCA')}, GID={os.environ.get('NCCL_IB_GID_INDEX')}) ...",
+                flush=True,
+            )
         register_default_process_group(timeout=timedelta(minutes=args.distributed_timeout_minutes))
 
         import deep_ep
@@ -1292,6 +1342,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         req_train_tp = int(getattr(args, "train_tp", 0))
         if req_train_tp <= 0:
             req_train_tp = 2 if self.model_arch == "qwen3_5_122b_a10b" else 4
+        if rk == 0:
+            print(f"  [Init 2/6] Building & warming up 6 orthogonal NCCL groups (ws={ws}, TP={req_train_tp}) ...", flush=True)
         ortho = _build_orthogonal_groups(rk, ws, gpn, tp_size_override=req_train_tp)
         self.tp_group = ortho["tp"]
         self.pp_group = ortho["pp"]
@@ -1317,6 +1369,11 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.after_nccl_hbm_mb = gpu_used_mb()
 
         # 2. Initialize REAL DeepEP Buffer (ElasticBuffer V2 OR Buffer V1 with NVLink IPC + RDMA!)
+        if rk == 0:
+            print(
+                f"  [Init 3/6] Initializing DeepEP ({self.backend_mode}, NVL={args.nvl_mb}MB, RDMA={args.rdma_mb}MB) ...",
+                flush=True,
+            )
         self.num_experts = max(int(args.num_experts), ws * 2)
         if self.num_experts % ws != 0:
             self.num_experts = ((self.num_experts + ws - 1) // ws) * ws
@@ -1411,6 +1468,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
             torch.cuda.empty_cache()
 
         # 3. Build Exact Official Zero-Weight Policy Actor directly on GPU (0 GB CPU RAM spike!)
+        if rk == 0:
+            print(f"  [Init 4/6] Building {self.model_arch} + Optimizer directly on GPU ...", flush=True)
         self.tp_size = dist.get_world_size(group=self.tp_group) if self.tp_group is not None else 1
         self.tp_rank = dist.get_rank(group=self.tp_group) if self.tp_group is not None else 0
         self.dp_size = dist.get_world_size(group=self.dp_group) if self.dp_group is not None else 1
@@ -1588,6 +1647,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.after_opt_hbm_mb = gpu_used_mb()
 
         # Synchronized seed per DP group so all TP ranks process identical input sequences!
+        if rk == 0:
+            print(f"  [Init 5/6] Running warmup Forward+Backward+Opt step (HBM={self.after_opt_hbm_mb/1024:.1f} GiB) ...", flush=True)
         g_tok = torch.Generator(device=self.device)
         g_tok.manual_seed(12345 + self.dp_rank)
         init_tokens = torch.randint(
@@ -1625,6 +1686,8 @@ class RealSlimeDeepEP2NodeActor(TrainRayActor):
         self.cpu_offloader = None if self.use_tms else CPUStateOffloader(self.model, self.optimizer)
 
         # 4. Pre-capture a Joint CUDA Graph spanning BOTH Real DeepEP AND NCCL (TP P2P + PP/DP RDMA)
+        if rk == 0:
+            print("  [Init 6/6] Capturing Joint DeepEP + NCCL CUDA Graph ...", flush=True)
         with _tms_ctx(self.use_tms):
             self.static_x = torch.randn((self.max_tokens, int(args.hidden_size)), dtype=torch.bfloat16, device=self.device)
             static_topk_idx = torch.randint(0, self.num_experts, (self.max_tokens, int(args.num_topk)), dtype=torch.int64, device=self.device)

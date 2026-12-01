@@ -387,8 +387,10 @@ ensure_node_built_and_loaded() {
     cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
   fi
 
-  # Ensure Ray & optional torch_memory_saver are available
+  # Ensure Ray & optional torch_memory_saver are available (PEP 668 safe via PIP_BREAK_SYSTEM_PACKAGES=1)
+  export PIP_BREAK_SYSTEM_PACKAGES=1
   if ! python3 -c "import ray" >/dev/null 2>&1; then
+    echo ">>> [PIP] 正在安装 ray[default] ..."
     if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
       python3 -m pip install -q -i https://mirrors.tencent.com/pypi/simple "ray[default]" || true
     else
@@ -396,12 +398,23 @@ ensure_node_built_and_loaded() {
     fi
   fi
   if ! python3 -c "import torch_memory_saver" >/dev/null 2>&1; then
+    echo ">>> [PIP] 正在安装 torch_memory_saver ..."
     if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then
-      python3 -m pip install -q --no-deps -i https://mirrors.tencent.com/pypi/simple torch_memory_saver 2>/dev/null || true
+      python3 -m pip install -q --no-deps --no-build-isolation -i https://mirrors.tencent.com/pypi/simple torch_memory_saver 2>/dev/null || \
+        python3 -m pip install -q --no-deps -i https://mirrors.tencent.com/pypi/simple torch_memory_saver 2>/dev/null || true
     else
-      python3 -m pip install -q --no-deps torch_memory_saver 2>/dev/null || true
+      python3 -m pip install -q --no-deps --no-build-isolation torch_memory_saver 2>/dev/null || \
+        python3 -m pip install -q --no-deps torch_memory_saver 2>/dev/null || true
     fi
   fi
+  python3 -c '
+for pkg in ("ray", "torch_memory_saver", "slime", "deep_ep"):
+    try:
+        m = __import__(pkg)
+        print(f"  [PY-OK] {pkg}: {getattr(m, \"__version__\", getattr(m, \"__file__\", \"ok\"))}")
+    except Exception as e:
+        print(f"  [PY-INFO] {pkg}: not installed ({e})")
+'
 
   # Ensure THUDM/slime is registered & early-hooked
   local slime_rpg

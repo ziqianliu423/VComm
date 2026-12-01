@@ -2196,7 +2196,44 @@ def build_node_ordered_placement_group(
     for rank_i, (_, ip, g_id, _) in enumerate(indexed):
         node_summary.setdefault(ip, []).append(rank_i)
     print(f"=== [Ray PlacementGroup] Contiguous rank->node mapping: {node_summary} ===", flush=True)
+    _check_unique_hostnames(pg, world_size)
     return pg, reordered_bundles, reordered_gpu_ids
+
+
+@ray.remote(num_gpus=1, num_cpus=1)
+def _probe_bundle_hostname() -> Tuple[str, str]:
+    import socket as _socket
+
+    return ray.util.get_node_ip_address(), _socket.gethostname()
+
+
+def _check_unique_hostnames(pg: Any, world_size: int) -> None:
+    """NVSHMEM (DeepEP V1) groups PEs into nodes purely by gethostname().
+
+    Identical container hostnames on different machines (e.g. all `TENCENT64`)
+    make NVSHMEM exchange CUDA VMM handles over local UNIX sockets with remote
+    PEs -> `exchange_heap_memory_handle: Fatal IPC Failure`. Fail fast here.
+    """
+    futs = [
+        _probe_bundle_hostname.options(
+            scheduling_strategy=PlacementGroupSchedulingStrategy(
+                placement_group=pg,
+                placement_group_bundle_index=i,
+            )
+        ).remote()
+        for i in range(world_size)
+    ]
+    host_by_ip: Dict[str, str] = dict(ray.get(futs))
+    print(f"=== [Hostname Check] ip->hostname seen by Ray workers: {host_by_ip} ===", flush=True)
+    if len(set(host_by_ip.values())) < len(host_by_ip):
+        raise RuntimeError(
+            "Different nodes report the SAME hostname to Ray workers: "
+            f"{host_by_ip}. NVSHMEM/DeepEP V1 would treat them as one node and die with "
+            "'exchange_heap_memory_handle: Fatal IPC Failure'. Restart every node via "
+            "`bash scripts/h20_32gpu/h20_oneclick.sh master|worker ...` (it LD_PRELOADs "
+            "libvcomm_hostname_shim.so with VCOMM_HOSTNAME_OVERRIDE=<host>-<ip>) or give each "
+            "container a unique hostname."
+        )
 
 
 def main() -> None:

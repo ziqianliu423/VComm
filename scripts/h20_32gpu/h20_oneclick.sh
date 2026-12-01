@@ -531,6 +531,38 @@ export_cluster_env() {
   if [ -z "${NVSHMEM_HCA_LIST:-}" ] && [ -n "${nvshmem_hcas}" ]; then
     export NVSHMEM_HCA_LIST="${nvshmem_hcas}"
   fi
+  ensure_unique_hostname "${my_ip}"
+}
+
+ensure_unique_hostname() {
+  # NVSHMEM (DeepEP V1 internode) decides which PEs share a node ONLY from
+  # gethostname(). Tencent H20 containers all report the same hostname
+  # (e.g. TENCENT64) -> NVSHMEM thinks every PE is local and dies with
+  #   "exchange_heap_memory_handle: Fatal IPC Failure ... No such file or directory".
+  # Unprivileged fix: LD_PRELOAD a tiny gethostname()/uname() shim into ray start
+  # (inherited by raylet + every Ray worker on this node) with a per-node name.
+  local my_ip="$1"
+  if [ "${VCOMM_UNIQUE_HOSTNAME:-1}" = "0" ]; then
+    echo ">>> [HOSTNAME] VCOMM_UNIQUE_HOSTNAME=0，跳过主机名唯一化"
+    return 0
+  fi
+  local real_host src so
+  real_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
+  src="${SCRIPT_DIR}/vcomm_hostname_shim.c"
+  so="/opt/vcomm/lib/libvcomm_hostname_shim.so"
+  mkdir -p /opt/vcomm/lib
+  if [ ! -f "${so}" ] || [ "${src}" -nt "${so}" ]; then
+    if ! gcc -shared -fPIC -O2 -o "${so}" "${src}" -ldl; then
+      echo "  [WARN] 编译 ${so} 失败；多机 DeepEP V1/NVSHMEM 可能因主机名相同 (${real_host}) 而崩溃" >&2
+      return 0
+    fi
+  fi
+  export VCOMM_HOSTNAME_OVERRIDE="${VCOMM_HOSTNAME_OVERRIDE:-${real_host}-${my_ip//./-}}"
+  case ":${LD_PRELOAD:-}:" in
+    *":${so}:"*) ;;
+    *) export LD_PRELOAD="${so}${LD_PRELOAD:+:${LD_PRELOAD}}" ;;
+  esac
+  echo ">>> [HOSTNAME] 本节点对 Ray/NVSHMEM 呈现唯一主机名: ${VCOMM_HOSTNAME_OVERRIDE} (真实: ${real_host}, 通过 LD_PRELOAD ${so})"
 }
 
 case "${CMD}" in

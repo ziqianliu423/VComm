@@ -371,7 +371,7 @@ def main() -> None:
         "NCCL_TUNER_PLUGIN": "none",
         "NCCL_ENV_PLUGIN": "none",
         "NCCL_MNNVL_ENABLE": "0",
-        "NCCL_NVLS_ENABLE": os.environ.get("NCCL_NVLS_ENABLE", "1"),
+        "NCCL_NVLS_ENABLE": os.environ.get("NCCL_NVLS_ENABLE", "0"),
         "NCCL_BUFFSIZE": "4194304",
         "NCCL_MIN_NCHANNELS": str(args.nccl_channels),
         "NCCL_MAX_NCHANNELS": str(args.nccl_channels),

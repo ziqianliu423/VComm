@@ -44,28 +44,77 @@ if [ "${USE_TX_MIRROR}" = "1" ]; then
 fi
 mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
+ensure_rdma_link_libs() {
+  for lib in libibverbs libmlx5; do
+    if g++ -shared -x c /dev/null -o /tmp/.vcomm_ldtest.so -l"${lib#lib}" >/dev/null 2>&1; then
+      rm -f /tmp/.vcomm_ldtest.so
+      continue
+    fi
+    rm -f /tmp/.vcomm_ldtest.so
+    local found=""
+    found="$(ldconfig -p 2>/dev/null | awk -v l="${lib}.so" '$1 ~ ("^" l "\\.") {print $NF; exit}' || true)"
+    if [ -z "${found}" ] || [ ! -e "${found}" ]; then
+      found="$(find /usr/lib64 /lib64 /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/local/lib /opt -maxdepth 4 -name "${lib}.so.*" 2>/dev/null | head -n 1 || true)"
+    fi
+    if [ -n "${found}" ] && [ -e "${found}" ]; then
+      local dir
+      dir="$(dirname "${found}")"
+      ln -sf "$(basename "${found}")" "${dir}/${lib}.so" 2>/dev/null || ln -sf "${found}" "${dir}/${lib}.so" 2>/dev/null || true
+      if [ -d /usr/lib64 ] && [ ! -e "/usr/lib64/${lib}.so" ]; then
+        ln -sf "${found}" "/usr/lib64/${lib}.so" 2>/dev/null || true
+      elif [ -d /usr/lib/x86_64-linux-gnu ] && [ ! -e "/usr/lib/x86_64-linux-gnu/${lib}.so" ]; then
+        ln -sf "${found}" "/usr/lib/x86_64-linux-gnu/${lib}.so" 2>/dev/null || true
+      fi
+      echo "  [OK] Created linker symlink ${lib}.so -> ${found}"
+    fi
+  done
+  ldconfig 2>/dev/null || true
+}
+
+ensure_rdma_link_libs
+
 NEED_PKGS=()
 command -v git >/dev/null 2>&1   || NEED_PKGS+=("git" "ca-certificates")
 command -v make >/dev/null 2>&1  || NEED_PKGS+=("make")
-command -v g++ >/dev/null 2>&1   || NEED_PKGS+=("g++")
+if ! command -v g++ >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    NEED_PKGS+=("g++")
+  else
+    NEED_PKGS+=("gcc-c++")
+  fi
+fi
 if [ "${WITH_BASELINES}" = "1" ] && ! command -v cmake >/dev/null 2>&1; then
   NEED_PKGS+=("cmake")
 fi
-if [ ! -f /usr/include/infiniband/mlx5dv.h ] || [ ! -f /usr/include/infiniband/verbs.h ]; then
-  NEED_PKGS+=("libibverbs-dev" "rdma-core" "ibverbs-providers")
+if [ ! -f /usr/include/infiniband/mlx5dv.h ] || [ ! -f /usr/include/infiniband/verbs.h ] || \
+   ! g++ -shared -x c /dev/null -o /tmp/.vcomm_ldtest.so -libverbs -lmlx5 >/dev/null 2>&1; then
+  rm -f /tmp/.vcomm_ldtest.so
+  if command -v apt-get >/dev/null 2>&1; then
+    NEED_PKGS+=("libibverbs-dev" "rdma-core" "ibverbs-providers")
+  else
+    NEED_PKGS+=("rdma-core-devel" "libibverbs-devel")
+  fi
 fi
+rm -f /tmp/.vcomm_ldtest.so
 
 if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
   echo "  Installing missing system packages: ${NEED_PKGS[*]} ..."
-  if [ "${USE_TX_MIRROR}" = "1" ]; then
-    for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
-      if [ -f "$f" ]; then
-        sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
-      fi
-    done
+  if command -v apt-get >/dev/null 2>&1; then
+    if [ "${USE_TX_MIRROR}" = "1" ]; then
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do
+        if [ -f "$f" ]; then
+          sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://archive.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|http://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g; s|https://security.ubuntu.com/ubuntu|http://mirrors.tencent.com/ubuntu|g' "$f" || true
+        fi
+      done
+    fi
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends "${NEED_PKGS[@]}" && rm -rf /var/lib/apt/lists/*
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y "${NEED_PKGS[@]}" || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y "${NEED_PKGS[@]}" || true
   fi
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update && apt-get install -y --no-install-recommends "${NEED_PKGS[@]}" && rm -rf /var/lib/apt/lists/*
+  ensure_rdma_link_libs
 fi
 
 echo "=== [2/6] Checking CUDA, 8x H20 GPUs, InfiniBand/RoCE Devices & memlock ==="

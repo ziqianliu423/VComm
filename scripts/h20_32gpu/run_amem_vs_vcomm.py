@@ -463,7 +463,7 @@ def main() -> None:
             run_seq += 1
             port += 1
             clean_cmd = (
-                "pkill -9 -f '[e]val_amem_vs_vcomm\\.py' 2>/dev/null || true; "
+                f"bash '{REPO_ROOT}/scripts/h20_32gpu/clean_gpu.sh' --keep-worker >/dev/null 2>&1 || true; "
                 "rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true"
             )
             ctrl.run_single_per_node(n_list, ["bash", "-lc", clean_cmd], label="clean_shm")

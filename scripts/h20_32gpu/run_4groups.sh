@@ -282,8 +282,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     for SYS_NAME in "${SYSTEMS[@]}"; do
       RUN_SEQ=$(( RUN_SEQ + 1 ))
       PORT=$(( PORT + 1 ))
-      pkill -9 -f '[e]val_amem_vs_vcomm\.py' 2>/dev/null || true
-      rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true
+      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
 
       JSON_OUT="${RUN_JSON_DIR}/${DISP_ID}_${SYS_NAME}.json"
       ST_OUT="${RUN_JSON_DIR}/${DISP_ID}_${SYS_NAME}.status"
@@ -364,8 +363,7 @@ if [ "${1:-}" = "--torchrun" ]; then
         echo "  [WARN] ${DISP_ID} | ${SYS_NAME} exited with rc=${RC}"
       fi
 
-      pkill -9 -f '[e]val_amem_vs_vcomm\.py' 2>/dev/null || true
-      rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true
+      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
       sleep 3
     done
   done
@@ -408,7 +406,7 @@ echo ">>> Targets : 1) P2P  2) RDMA_Buffer  3) DeepEP  4) All_Mix"
 if [ "${NUM_NODES}" -gt 1 ]; then
   echo ">>> 若从节点尚未启动常驻 Worker，请在 Node 1..$((NUM_NODES - 1)) 粘贴执行："
   for ((r = 1; r < NUM_NODES; r++)); do
-    echo "  [Node ${r}]: cd ${REPO_ROOT} && pkill -f zero_ssh_coordinator.py 2>/dev/null || true; nohup env MASTER_IP=${MASTER_IP} NODE_RANK=${r} bash scripts/h20_32gpu/start_worker.sh > /tmp/vcomm_worker.log 2>&1 &"
+    echo "  [Node ${r}]: cd ${REPO_ROOT} && bash scripts/h20_32gpu/clean_gpu.sh && nohup env MASTER_IP=${MASTER_IP} NODE_RANK=${r} bash scripts/h20_32gpu/start_worker.sh </dev/null >/tmp/vcomm_worker.log 2>&1 &"
   done
 fi
 echo "========================================================================"
@@ -428,12 +426,11 @@ ctrl = ClusterController(
 )
 ctrl.start_and_wait_for_workers(start_local_rank0=True)
 sync_cmd = (
-    "pkill -9 -f '[e]val_subeval|[e]val_amem' 2>/dev/null || true; "
-    "rm -rf /dev/shm/gmm* /tmp/gmm* /dev/shm/nccl-* 2>/dev/null || true; "
     "if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then "
     "  git config --global url.'https://mirrors.tencent.com/github.com/'.insteadOf 'https://github.com/' || true; "
     "fi; "
     "git fetch origin main && git reset --hard origin/main && "
+    "bash scripts/h20_32gpu/clean_gpu.sh --keep-worker >/dev/null 2>&1 || true; "
     "cp -f python/vcomm/*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true; "
     "cp -f scripts/h20_32gpu/*.py scripts/h20_32gpu/*.sh /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true; "
     "cp -f benchmarks/h20_32gpu/*.py /opt/vcomm/benchmarks/h20_32gpu/ 2>/dev/null || true"

@@ -803,7 +803,9 @@ if alive_nodes:
     print("  [Preflight] " + ", ".join(ray.get(futs)), flush=True)
 PY
       E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
-      rm -f "${E2E_LOG}"
+      if [ "${RESET_E2E:-0}" = "1" ]; then
+        rm -f "${E2E_LOG}"
+      fi
       PORT_BASE=29610
       for SCHEME in ${E2E_SCHEMES}; do
         PORT_BASE=$(( PORT_BASE + 10 ))
@@ -820,14 +822,39 @@ PY
           --num-prompts="${NUM_PROMPTS}" \
           --group-size="${GROUP_SIZE:-8}" \
           --max-resp-len="${MAX_RESP_LEN}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
-        echo "${OUT_LINE#JSON_E2E_SUMMARY,}" >> "${E2E_LOG}"
+        NEW_JSON="${OUT_LINE#JSON_E2E_SUMMARY,}"
+        if [ -n "${NEW_JSON}" ]; then
+          python3 - "${E2E_LOG}" "${SCHEME}" "${NEW_JSON}" <<'PY'
+import json, sys
+from pathlib import Path
+
+log_p = Path(sys.argv[1])
+sch = sys.argv[2]
+new_row = sys.argv[3].strip()
+kept = []
+if log_p.is_file():
+    for ln in log_p.read_text().splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            if json.loads(ln).get("scheme") != sch:
+                kept.append(ln)
+        except Exception:
+            pass
+kept.append(new_row)
+log_p.write_text("\n".join(kept) + "\n")
+PY
+        fi
       done
 
       python3 - "${E2E_LOG}" "${NUM_NODES}x${GPUS_PER_NODE}" <<'PY'
 import json, sys
 from pathlib import Path
 
+order = ["No-Offload", "AMem", "Upstream_NCCL_232", "Full_Teardown", "VCommPool_InfOnly", "VCommPool_Full"]
 rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+rows.sort(key=lambda r: order.index(r["scheme"]) if r["scheme"] in order else 99)
 cluster_lbl = sys.argv[2]
 base_no = next((r for r in rows if r["scheme"] == "No-Offload"), rows[0])
 

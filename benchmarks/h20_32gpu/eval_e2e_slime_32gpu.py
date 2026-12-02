@@ -1418,6 +1418,7 @@ def main() -> None:
 
         ensure_vcomm_runtime_env(env_vars)
         env_vars["VCOMM_ENABLE_ROLLOUT_OFFLOAD"] = "1" if args.scheme == "VCommPool_Full" else "0"
+        env_vars["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = "1"
     elif args.scheme == "Upstream_NCCL_232":
         up_dir = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl")
         up_so = os.path.join(up_dir, "libnccl.so.2.32.7")
@@ -1480,14 +1481,20 @@ def main() -> None:
                 env_vars["LD_PRELOAD"] = chained
     else:
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
-        env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
+        # In Full_Teardown, NCCL runs on unmodified upstream libnccl.so.2.32.7 (full destroy_process_group + new_group),
+        # while VCOMM_POOL_ENABLE_OFFLOAD=1 allows vcommSymmMrReg to bind an Indirect MKey on DeepEP V1's singleton
+        # NVSHMEM heap so physical unmap/remap across steps never leaves RDMA pointing at stale dmabuf pages!
+        env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "1" if args.scheme == "Full_Teardown" else "0"
+        if args.scheme == "Full_Teardown":
+            env_vars["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = "1"
         env_vars["VCOMM_AUTOLOAD"] = "0"
         # Ensure NCCL >= 2.28 symbols resolve while preserving libvcomm_hostname_shim.so in LD_PRELOAD!
+        up_dir = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl")
         nccl_cand = next(
             (
                 c
                 for c in (
-                    os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7") if all_have_upstream_nccl else "",
+                    os.path.join(up_dir, "libnccl.so.2.32.7") if all_have_upstream_nccl else "",
                     os.environ.get("VCOMM_NCCL_LIB", ""),
                     os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
                 )
@@ -1495,6 +1502,8 @@ def main() -> None:
             ),
             "",
         )
+        if nccl_cand.startswith(up_dir):
+            env_vars["LD_LIBRARY_PATH"] = f"{up_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
         chained = _chain_actor_preload(
             pg_hook_so if args.scheme == "Full_Teardown" else "",
             nccl_cand,

@@ -654,18 +654,21 @@ vhash() {
 S=/opt/vcomm/.build_stamps
 mkdir -p "$S"
 H_NCCL="$(vhash vcomm_nccl/src)"
+H_POOL_HDR="$(vhash vcomm_pool/include)"
 H_POOL="$(vhash vcomm_pool/src vcomm_pool/include)"
 H_HOOK="$(vhash python/vcomm/csrc)"
+[ -f "$S/pool_hdr.sha256" ] || printf '%s\n' "$H_POOL_HDR" > "$S/pool_hdr.sha256"
 NEED_FULL=0
 if [ "{force_rb}" = "1" ]; then NEED_FULL=1; fi
 if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then NEED_FULL=1; fi
 if [ "$(cat "$S/nccl.sha256" 2>/dev/null || echo none)" != "$H_NCCL" ]; then NEED_FULL=1; fi
-if [ "$(cat "$S/pool.sha256" 2>/dev/null || echo none)" != "$H_POOL" ]; then NEED_FULL=1; fi
+if [ "$(cat "$S/pool_hdr.sha256" 2>/dev/null || echo none)" != "$H_POOL_HDR" ]; then NEED_FULL=1; fi
 if [ "$(cat "$S/hook.sha256" 2>/dev/null || echo none)" != "$H_HOOK" ]; then NEED_FULL=1; fi
 if [ "$NEED_FULL" = "1" ]; then
   echo ">>> [PREFLIGHT] C++ content changed or artifacts missing -> full build (obj cache kept)"
   SKIP_BASHRC=1 CLEAN_BUILD_OBJS=0 bash scripts/h20_32gpu/setup_tencent_h20_node.sh --no-slime --prefix=/opt/vcomm
   printf '%s\n' "$H_NCCL" > "$S/nccl.sha256"
+  printf '%s\n' "$H_POOL_HDR" > "$S/pool_hdr.sha256"
   printf '%s\n' "$H_POOL" > "$S/pool.sha256"
   printf '%s\n' "$H_HOOK" > "$S/hook.sha256"
 else
@@ -673,11 +676,13 @@ else
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
    [ "$(cat "$S/pool.sha256" 2>/dev/null || echo none)" != "$H_POOL" ]; then
+  echo ">>> [PREFLIGHT] Fast-rebuilding libvcomm_pool.so (~1.5s, 0 NVCC files) ..."
   make -C vcomm_pool -j 4 build/libvcomm_pool.so CUDA_HOME="$CUDA_H"
   cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
   cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
   PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
   [ -n "$PY_NCCL_DIR" ] && [ -d "$PY_NCCL_DIR" ] && cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so "$PY_NCCL_DIR/libvcomm_pool.so" || true
+  printf '%s\n' "$H_POOL" > "$S/pool.sha256"
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
    [ "$(cat "$S/hook.sha256" 2>/dev/null || echo none)" != "$H_HOOK" ]; then
@@ -790,6 +795,11 @@ FORWARD_ENV_KEYS = (
     "STEPS",
     "E2E_STEPS",
     "E2E_SCHEMES",
+    "AUDIT_CYCLES",
+    "CYCLES",
+    "STEADY_SECONDS",
+    "EP_HEAP_MB",
+    "AUDIT_TIMEOUT",
 )
 fwd_env = {k: os.environ[k] for k in FORWARD_ENV_KEYS if k in os.environ}
 
@@ -1107,10 +1117,13 @@ PY
       local item
       IFS=',' read -r -a _slist <<< "${SUITES_RAW,,}"
       for item in "${_slist[@]}"; do
-        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ]; then
+        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ]; then
           return 0
         fi
         if [ "${item}" = "full" ]; then
+          return 0
+        fi
+        if [ "${target}" = "audit3c" ] && { [ "${item}" = "audit3c" ] || [ "${item}" = "3c" ] || [ "${item}" = "subeval3_3c" ]; }; then
           return 0
         fi
         if [ "${item}" = "${target}" ]; then
@@ -1283,6 +1296,18 @@ PY
       dispatch_ray_kscale "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}"
     fi
 
+    # --------------------------------------------------------------------------
+    # Optional Suite 7: 32-GPU Sub-Eval 3C Overhead Bill & 500-Cycle Zero-Leak Audit (Table 2)
+    # --------------------------------------------------------------------------
+    if want_suite "audit3c"; then
+      echo ""
+      echo "========================================================================"
+      echo ">>> [Suite 7: audit3c] 32卡虚拟化管理开销账单 & ${AUDIT_CYCLES:-500}轮零泄漏审计 (Table 2)"
+      echo "========================================================================"
+      dispatch_ray_torchrun "audit3c" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+        "scripts/h20_32gpu/run_subeval3_3c.sh" "--torchrun"
+    fi
+
     echo ""
     echo "========================================================================"
     echo ">>> [DONE] 32卡 (${NUM_NODES}x${GPUS_PER_NODE} H20) 实验已完成！结果文件目录: ${OUT_DIR}/results"
@@ -1308,6 +1333,7 @@ PY
        - rl        : 32卡 THUDM/slime + Qwen3.5-122B-A10B (32K Long-CoT) + DeepEP + VComm
        - e2e       : 32卡 Qwen3.5-122B-A10B 双向共置 RL 四方案端到端吞吐对比
        - kscale    : 32卡 Resume 5阶段微秒拆解 + K=1,2,4,8 扩展性测试
+       - audit3c   : 32卡 虚拟化层管理开销账单 & 500轮跨层零泄漏审计 (Table 2)
 
   3. 在 3 台从节点 (Node 1..3) 粘贴主节点打印的一行命令 (全程只需执行一次):
        RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/run_32gpu_all.sh worker <MASTER_IP>

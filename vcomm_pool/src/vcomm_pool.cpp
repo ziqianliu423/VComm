@@ -7,11 +7,18 @@
  * SPDX-License-Identifier: Apache-2.0
  *************************************************************************/
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "vcomm_pool.h"
 
 #include <endian.h>
 #include <infiniband/mlx5dv.h>
 #include <infiniband/verbs.h>
+#include <pthread.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -94,52 +101,96 @@ static inline DeviceScrubStream& getScrubStream(int cuda_dev) {
 // Persistent worker pool for Opt 4 (avoids per-cycle std::thread spawn + CUDA TLS init)
 struct PersistentWorkerPool {
   static constexpr int kMaxWorkers = 8;
+  static constexpr size_t kWakeupRingCap = 2048;
   std::mutex mtx;
   std::condition_variable cv_work;
   std::condition_variable cv_done;
+  std::condition_variable cv_ready;
   std::vector<std::thread> threads;
+  int32_t worker_tids[kMaxWorkers] = {};
+  int ready_workers = 0;
   bool started = false;
   bool stop = false;
   uint64_t gen = 0;
   int pending = 0;
   int active_workers = 0;
-  int task_cuda_dev = 0;
+  int task_cuda_dev = -1;
+  Clock::time_point notify_tp = {};
+  double cur_batch_max_wake_us = 0.0;
+  double last_wakeup_us = 0.0;
+  uint64_t wakeup_samples = 0;
+  double wakeup_ring[kWakeupRingCap] = {};
   std::function<void(int worker_id, int n_workers)> fn;
 
   void ensureStartedLocked() {
     if (started) return;
     started = true;
+    ready_workers = 0;
     threads.reserve(kMaxWorkers);
     for (int w = 0; w < kMaxWorkers; w++) {
       threads.emplace_back([this, w]() {
+#ifdef __linux__
+        char tname[16];
+        snprintf(tname, sizeof(tname), "vcomm_wk_%d", w);
+        pthread_setname_np(pthread_self(), tname);
+        int32_t tid = (int32_t)syscall(SYS_gettid);
+#else
+        int32_t tid = w + 1;
+#endif
+        {
+          std::lock_guard<std::mutex> lk(mtx);
+          worker_tids[w] = tid;
+          if (++ready_workers == kMaxWorkers) cv_ready.notify_all();
+        }
         uint64_t local_gen = 0;
         int bound_dev = -1;
         while (true) {
           std::function<void(int, int)> local_fn;
           int nw = 0;
-          int dev = 0;
+          int dev = -1;
           {
             std::unique_lock<std::mutex> lk(mtx);
             cv_work.wait(lk, [&]() { return stop || gen != local_gen; });
             if (stop) return;
+            auto wake_tp = Clock::now();
             local_gen = gen;
             if (w >= active_workers) continue;
+            double wake_us = elapsedUs(notify_tp, wake_tp);
+            if (wake_us > cur_batch_max_wake_us) cur_batch_max_wake_us = wake_us;
             local_fn = fn;
             nw = active_workers;
             dev = task_cuda_dev;
           }
-          if (bound_dev != dev) {
+          if (dev >= 0 && bound_dev != dev) {
             cudaSetDevice(dev);
             bound_dev = dev;
           }
           local_fn(w, nw);
           {
             std::lock_guard<std::mutex> lk(mtx);
-            if (--pending == 0) cv_done.notify_one();
+            if (--pending == 0) {
+              last_wakeup_us = cur_batch_max_wake_us;
+              wakeup_ring[wakeup_samples % kWakeupRingCap] = cur_batch_max_wake_us;
+              wakeup_samples++;
+              cv_done.notify_one();
+            }
           }
         }
       });
     }
+  }
+
+  void ensureStarted() {
+    std::unique_lock<std::mutex> lk(mtx);
+    ensureStartedLocked();
+    cv_ready.wait(lk, [&]() { return ready_workers >= kMaxWorkers; });
+  }
+
+  void resetWakeupStats() {
+    std::lock_guard<std::mutex> lk(mtx);
+    last_wakeup_us = 0.0;
+    wakeup_samples = 0;
+    memset(wakeup_ring, 0, sizeof(wakeup_ring));
   }
 
   void run(int cuda_dev, int n_workers, std::function<void(int, int)> task) {
@@ -150,11 +201,14 @@ struct PersistentWorkerPool {
     if (n_workers > kMaxWorkers) n_workers = kMaxWorkers;
     std::unique_lock<std::mutex> lk(mtx);
     ensureStartedLocked();
+    cv_ready.wait(lk, [&]() { return ready_workers >= kMaxWorkers; });
     fn = std::move(task);
     task_cuda_dev = cuda_dev;
     active_workers = n_workers;
     pending = n_workers;
+    cur_batch_max_wake_us = 0.0;
     gen++;
+    notify_tp = Clock::now();
     cv_work.notify_all();
     cv_done.wait(lk, [&]() { return pending == 0; });
     fn = nullptr;
@@ -173,6 +227,9 @@ struct PersistentWorkerPool {
 };
 
 static PersistentWorkerPool g_worker_pool;
+static std::atomic<uint64_t> g_last_susp_d2h_ops{0};
+static std::atomic<uint64_t> g_last_res_memset_ops{0};
+static std::atomic<uint64_t> g_last_res_h2d_ops{0};
 
 // =========================================================================
 // ConnectX-6/7/8 Per-PD Loopback UMR Engine (Indirect MKey + Local_Inv Fence)
@@ -1342,6 +1399,9 @@ vcommResult_t vcommPoolCreate(const vcommPoolConfig_t* cfg, vcommPool_t* out_poo
     }
   }
 
+  if (p->cfg.enable_opt_parallel_batch != 0) {
+    g_worker_pool.ensureStarted();
+  }
   registerPoolGlobal(p);
   *out_pool = p;
   return VCOMM_SUCCESS;
@@ -2083,14 +2143,21 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
   // Decide per-pool whether the packed STATEFUL slab should be offloaded or kept resident,
   // compute IPC SuperSlab header-only backup offsets, and check if any backup DMA is needed.
   auto t_pack0 = Clock::now();
-  bool has_any_backup = false;
-  for (int k = 0; k < n_pools; k++) {
+  const bool use_parallel = (pools[0]->cfg.enable_opt_parallel_batch != 0) && (n_pools > 1);
+  std::atomic<int> state_err{0};
+  std::atomic<int> any_backup_flag{0};
+  auto prepOnePool = [&](int k) {
     vcommPool* p = pools[k];
     std::lock_guard<std::mutex> lk(p->mtx);
-    if (p->is_suspended) return VCOMM_ERR_STATE;
+    if (p->is_suspended) {
+      state_err.store(1, std::memory_order_relaxed);
+      return;
+    }
     p->stateful_offloaded = shouldOffloadStatefulLocked(p);
     p->stateful_backup_bytes = 0;
-    if (p->stateful_offloaded && p->stateful_high_water > 0) has_any_backup = true;
+    if (p->stateful_offloaded && p->stateful_high_water > 0) {
+      any_backup_flag.store(1, std::memory_order_relaxed);
+    }
 
     size_t ipc_off = 0;
     for (auto& sub : p->ipc_allocs) {
@@ -2103,15 +2170,28 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
       ipc_off += sub.backup_bytes;
     }
     p->ipc_backup_bytes = ipc_off;
-    if (p->ipc_backup_bytes > 0) has_any_backup = true;
+    if (p->ipc_backup_bytes > 0) {
+      any_backup_flag.store(1, std::memory_order_relaxed);
+    }
 
     for (const auto& ent : p->allocs) {
       if (ent->active && (ent->flags & VCOMM_ALLOC_STATEFUL)) {
-        has_any_backup = true;
+        any_backup_flag.store(1, std::memory_order_relaxed);
         break;
       }
     }
+  };
+  if (use_parallel) {
+    int nw = std::min<int>(n_pools, PersistentWorkerPool::kMaxWorkers);
+    g_worker_pool.run(-1, nw, [&](int w, int n_w) {
+      for (int k = w; k < n_pools; k += n_w) prepOnePool(k);
+    });
+  } else {
+    for (int k = 0; k < n_pools; k++) prepOnePool(k);
   }
+  if (state_err.load(std::memory_order_relaxed) != 0) return VCOMM_ERR_STATE;
+  bool has_any_backup = (any_backup_flag.load(std::memory_order_relaxed) != 0);
+  uint64_t susp_d2h_ops = 0;
 
   auto enqueueAsyncBackup = [&](cudaStream_t stream, bool* out_sync) -> vcommResult_t {
     for (int k = 0; k < n_pools; k++) {
@@ -2126,6 +2206,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
           return VCOMM_ERR_CUDA;
         }
         p->stateful_backup_bytes = p->stateful_high_water;
+        susp_d2h_ops++;
         *out_sync = true;
       }
       // 2. Exported IPC SuperSlab header-only backup (merges adjacent 4 KiB ncclSendMem headers into 1 DMA!)
@@ -2160,6 +2241,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
                               cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
             return VCOMM_ERR_CUDA;
           }
+          susp_d2h_ops++;
           *out_sync = true;
           i = j;
         }
@@ -2184,6 +2266,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
         if (cudaMemcpyAsync(ent->cpu_backup, ent->ptr, copy_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
+        susp_d2h_ops++;
         *out_sync = true;
       }
     }
@@ -2273,6 +2356,7 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
   double pack_us = elapsedUs(t_pack_start, t_pack1);
   double vmm_us = elapsedUs(t_vmm0, t_vmm1);
   double tot_us = elapsedUs(t_all0, t_vmm1);
+  g_last_susp_d2h_ops.store(susp_d2h_ops, std::memory_order_relaxed);
   for (int k = 0; k < n_pools; k++) {
     pools[k]->stats.last_susp_fence_dereg_us = fence_dereg_us;
     pools[k]->stats.last_susp_pack_us = pack_us;
@@ -2346,6 +2430,8 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
   const bool use_compact = (pools[0]->cfg.enable_opt_ctrl_compaction != 0);
   const bool use_overlap = (pools[0]->cfg.enable_opt_umbrella_mr != 0);
   bool need_sync = false;
+  uint64_t res_memset_ops = 0;
+  uint64_t res_h2d_ops = 0;
 
   for (int k = 0; k < n_pools; k++) {
     vcommPool* p = pools[k];
@@ -2354,6 +2440,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
     for (const auto& s : p->superslabs) {
       if (s.bytes > 0) {
         if (cudaMemsetAsync((void*)s.va_base, 0, s.bytes, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+        res_memset_ops++;
         need_sync = true;
       }
     }
@@ -2361,6 +2448,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
       for (const auto& ic : p->ipc_chunks) {
         if (ic.bytes > 0) {
           if (cudaMemsetAsync((void*)ic.va_base, 0, ic.bytes, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+          res_memset_ops++;
           need_sync = true;
         }
       }
@@ -2368,6 +2456,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
     for (const auto& ent : p->allocs) {
       if (!ent->covered_by_superslab && (ent->flags & VCOMM_ALLOC_SCRATCH)) {
         if (cudaMemsetAsync(ent->ptr, 0, ent->aligned_size, scrub_stream) != cudaSuccess) return VCOMM_ERR_CUDA;
+        res_memset_ops++;
         need_sync = true;
       }
     }
@@ -2378,6 +2467,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
                           cudaMemcpyHostToDevice, scrub_stream) != cudaSuccess) {
         return VCOMM_ERR_CUDA;
       }
+      res_h2d_ops++;
       need_sync = true;
     }
 
@@ -2412,6 +2502,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
                               cudaMemcpyHostToDevice, scrub_stream) != cudaSuccess) {
             return VCOMM_ERR_CUDA;
           }
+          res_h2d_ops++;
           need_sync = true;
           i = j;
         }
@@ -2426,6 +2517,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
                          sub.backup_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             return VCOMM_ERR_CUDA;
           }
+          res_h2d_ops++;
         }
       }
     }
@@ -2438,6 +2530,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
             cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
+        res_h2d_ops++;
         need_sync = true;
       } else {
         if (need_sync) {
@@ -2447,11 +2540,14 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
         if (cudaMemcpy(ent->ptr, ent->cpu_backup, ent->cpu_backup_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
+        res_h2d_ops++;
         ent->cpu_backup_valid = false;
         ent->cpu_backup_bytes = 0;
       }
     }
   }
+  g_last_res_memset_ops.store(res_memset_ops, std::memory_order_relaxed);
+  g_last_res_h2d_ops.store(res_h2d_ops, std::memory_order_relaxed);
 
   // If Opt 3 (Overlap) is OFF, sync GPU before starting CPU MR registration
   if (!use_overlap && need_sync) {
@@ -2797,6 +2893,165 @@ vcommResult_t vcommSymmMrResumeRange(void* addr, size_t size) {
       if (rc != VCOMM_SUCCESS) return rc;
     }
   }
+  return VCOMM_SUCCESS;
+}
+
+// =========================================================================
+// Process-Wide Overhead & Zero-Leak Audit Query API (§7.5 Table 2)
+// Exported via dlsym / ctypes without altering vcomm_pool.h ABI
+// =========================================================================
+typedef struct vcommProcessAuditInfo {
+  uint64_t num_pools;
+  uint64_t total_alloc_entries;
+  uint64_t total_stateful_packed_entries;
+  uint64_t total_mr_slots;
+  uint64_t total_umbrella_mrs;
+  uint64_t pool_struct_heap_bytes;
+  uint64_t alloc_entry_heap_bytes;
+  uint64_t mr_slot_heap_bytes;
+  uint64_t total_cpu_metadata_bytes;
+
+  uint64_t total_va_reserved_bytes;
+  uint64_t total_host_arena_bytes;
+
+  uint64_t num_umr_qps;
+  uint64_t num_backing_leaf_mrs;
+  uint64_t num_indirect_mkeys;
+
+  int32_t  num_worker_threads;
+  int32_t  reserved_pad;
+  int32_t  worker_tids[8];
+  uint64_t wakeup_sample_count;
+  double   last_wakeup_us;
+  double   p50_wakeup_us;
+  double   p99_wakeup_us;
+  double   max_wakeup_us;
+
+  uint64_t last_susp_d2h_memcpy_ops;
+  uint64_t last_res_memset_ops;
+  uint64_t last_res_h2d_memcpy_ops;
+} vcommProcessAuditInfo_t;
+
+vcommResult_t vcommPoolResetWakeupStats(void) {
+  g_worker_pool.resetWakeupStats();
+  return VCOMM_SUCCESS;
+}
+
+vcommResult_t vcommPoolGetProcessAuditInfo(vcommProcessAuditInfo_t* out_info) {
+  if (!out_info) return VCOMM_ERR_INVALID;
+  vcommProcessAuditInfo_t info = {};
+
+  std::vector<vcommPool*> pools_snapshot;
+  {
+    std::lock_guard<std::mutex> glk(g_registry_mtx);
+    pools_snapshot = g_all_pools;
+    info.pool_struct_heap_bytes += g_all_pools.capacity() * sizeof(vcommPool*);
+  }
+
+  info.num_pools = (uint64_t)pools_snapshot.size();
+  for (vcommPool* p : pools_snapshot) {
+    if (!p) continue;
+    std::lock_guard<std::mutex> lk(p->mtx);
+
+    // 1. vcommPool object + internal slab/chunk/IPC container heap capacities
+    uint64_t p_bytes = sizeof(vcommPool);
+    p_bytes += p->superslabs.capacity() * sizeof(PhysicalSuperSlab);
+    p_bytes += p->stateful_chunks.capacity() * sizeof(PhysicalSuperSlab);
+    p_bytes += p->stateful_free_ranges.capacity() * sizeof(StatefulFreeRange);
+    p_bytes += p->ipc_chunks.capacity() * sizeof(IpcBackingChunk);
+    p_bytes += p->ipc_allocs.capacity() * sizeof(IpcSubAlloc);
+    p_bytes += p->peer_ipc_slabs.capacity() * sizeof(PeerIpcSlab);
+    for (const auto& ps : p->peer_ipc_slabs) {
+      p_bytes += ps.chunks.capacity() * sizeof(MappedPeerChunk);
+      p_bytes += ps.imported_ranges.capacity() * sizeof(PeerImportedRange);
+    }
+    info.pool_struct_heap_bytes += p_bytes;
+
+    // 2. AllocEntry heap bytes + packed stateful hash-table nodes/buckets
+    info.total_alloc_entries += (uint64_t)p->allocs.size();
+    info.total_stateful_packed_entries += (uint64_t)p->stateful_allocs.size();
+    uint64_t a_bytes = p->allocs.capacity() * sizeof(std::unique_ptr<AllocEntry>);
+    a_bytes += p->allocs.size() * sizeof(AllocEntry);
+    a_bytes += p->stateful_allocs.bucket_count() * sizeof(void*);
+    a_bytes += p->stateful_allocs.size() * (sizeof(std::pair<const void*, StatefulAllocMeta>) + 2 * sizeof(void*));
+    info.alloc_entry_heap_bytes += a_bytes;
+
+    // 3. RegisteredMrSlot + UmbrellaBackingMr heap bytes
+    info.total_mr_slots += (uint64_t)p->mr_slots.size();
+    info.total_umbrella_mrs += (uint64_t)p->umbrella_mrs.size();
+    uint64_t m_bytes = p->mr_slots.capacity() * sizeof(std::unique_ptr<RegisteredMrSlot>);
+    m_bytes += p->mr_slots.size() * sizeof(RegisteredMrSlot);
+    m_bytes += p->umbrella_mrs.capacity() * sizeof(UmbrellaBackingMr);
+    info.mr_slot_heap_bytes += m_bytes;
+
+    // 4. GPU VA reservations & pinned host backup arenas
+    uint64_t va_b = p->va_slab_cap + p->stateful_va_cap + p->ipc_va_cap;
+    for (const auto& ps : p->peer_ipc_slabs) va_b += ps.peer_va_cap;
+    for (const auto& ent : p->allocs) {
+      if (!ent->from_va_slab) va_b += ent->aligned_size;
+      info.total_host_arena_bytes += ent->cpu_backup_cap;
+    }
+    info.total_va_reserved_bytes += va_b;
+    info.total_host_arena_bytes += p->stateful_host_cap + p->ipc_host_cap;
+
+    // 5. Backing leaf MRs & Indirect MKeys inside pool
+    for (const auto& u : p->umbrella_mrs) {
+      if (u.leaf_mr) info.num_backing_leaf_mrs++;
+    }
+    for (const auto& slot : p->mr_slots) {
+      if (slot->dedicated_leaf_mr) info.num_backing_leaf_mrs++;
+      if (slot->imkey) info.num_indirect_mkeys++;
+    }
+  }
+
+  // Include standalone Symmetric MRs (`vcommSymmMrReg`) & per-PD UMR contexts (`NicPdUmrCtx`)
+  {
+    std::lock_guard<std::mutex> slk(g_symm_mr_mtx);
+    info.mr_slot_heap_bytes += g_symm_mrs.capacity() * sizeof(std::unique_ptr<StandaloneSymmMr>);
+    info.mr_slot_heap_bytes += g_symm_mrs.size() * sizeof(StandaloneSymmMr);
+    for (const auto& sm : g_symm_mrs) {
+      if (sm->leaf_mr) info.num_backing_leaf_mrs++;
+      if (sm->imkey) info.num_indirect_mkeys++;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> nlk(g_nic_pd_mtx);
+    info.mr_slot_heap_bytes += g_nic_pd_map.bucket_count() * sizeof(void*);
+    info.mr_slot_heap_bytes += g_nic_pd_map.size() * (sizeof(NicPdUmrCtx) + 3 * sizeof(void*));
+    for (const auto& kv : g_nic_pd_map) {
+      if (kv.second && kv.second->umr_qp != nullptr) info.num_umr_qps++;
+    }
+  }
+
+  info.total_cpu_metadata_bytes =
+      info.pool_struct_heap_bytes + info.alloc_entry_heap_bytes + info.mr_slot_heap_bytes;
+
+  // PersistentWorkerPool thread IDs & wakeup latency distribution
+  {
+    std::lock_guard<std::mutex> wlk(g_worker_pool.mtx);
+    info.num_worker_threads = g_worker_pool.started ? PersistentWorkerPool::kMaxWorkers : 0;
+    for (int i = 0; i < 8; i++) info.worker_tids[i] = g_worker_pool.worker_tids[i];
+    info.wakeup_sample_count = g_worker_pool.wakeup_samples;
+    info.last_wakeup_us = g_worker_pool.last_wakeup_us;
+    size_t n_valid = (size_t)std::min<uint64_t>(g_worker_pool.wakeup_samples, PersistentWorkerPool::kWakeupRingCap);
+    if (n_valid > 0) {
+      std::vector<double> samples(g_worker_pool.wakeup_ring, g_worker_pool.wakeup_ring + n_valid);
+      std::sort(samples.begin(), samples.end());
+      size_t idx50 = (size_t)((n_valid - 1) * 0.50 + 0.5);
+      size_t idx99 = (size_t)((n_valid - 1) * 0.99 + 0.5);
+      if (idx50 >= n_valid) idx50 = n_valid - 1;
+      if (idx99 >= n_valid) idx99 = n_valid - 1;
+      info.p50_wakeup_us = samples[idx50];
+      info.p99_wakeup_us = samples[idx99];
+      info.max_wakeup_us = samples.back();
+    }
+  }
+
+  info.last_susp_d2h_memcpy_ops = g_last_susp_d2h_ops.load(std::memory_order_relaxed);
+  info.last_res_memset_ops = g_last_res_memset_ops.load(std::memory_order_relaxed);
+  info.last_res_h2d_memcpy_ops = g_last_res_h2d_ops.load(std::memory_order_relaxed);
+
+  *out_info = info;
   return VCOMM_SUCCESS;
 }
 

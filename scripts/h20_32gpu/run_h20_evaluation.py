@@ -483,7 +483,11 @@ class H20EvaluationRunner:
         rows_audit = [ln.split("CSV_SE3C_AUDIT,", 1)[1].strip() for ln in out_3c.splitlines() if "CSV_SE3C_AUDIT," in ln]
         rows_500 = [ln.split("CSV_SE3C_500,", 1)[1].strip() for ln in out_3c.splitlines() if "CSV_SE3C_500," in ln]
         self.write_csv("subeval3_overhead_audit.csv", "category,metric_name,baseline_value,vcomm_offload0_value,vcomm_skip2mb_value,unit", rows_audit)
-        self.write_csv("subeval3_500cycle_stability.csv", "cycle,suspend_ms,resume_ms,total_ms,gpu_sleep_hbm_mb,host_arena_kb,open_fd_cnt,nic_leaf_mr_active_cnt,nic_leaf_mr_sleep_cnt,graph_max_err", rows_500)
+        self.write_csv(
+            "subeval3_500cycle_stability.csv",
+            "cycle,suspend_ms,resume_ms,total_ms,gpu_sleep_hbm_mb,host_arena_kb,open_fd_cnt,rdma_res_mr_cnt,nic_leaf_mr_active_cnt,nic_leaf_mr_sleep_cnt,rollout_canary_ok,graph_max_err",
+            rows_500,
+        )
 
     # ==========================================================================
     # Exp-SubEval-4 (§7.6 — Fig. 7): 3-Axis Scalability (K / Intra-Node / 1024-GPU)

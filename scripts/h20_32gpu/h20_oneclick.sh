@@ -716,7 +716,8 @@ case "${CMD}" in
 
     echo ">>> [WORKER] 节点 ${MY_IP} (${GPUS_PER_NODE} GPUs, IF=${NCCL_SOCKET_IFNAME}, HCA=${NCCL_IB_HCA:-auto}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}) 正在加入 Ray 主节点 ${MASTER_IP}:${RAY_PORT} ..."
     ray start --address="${MASTER_IP}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
-      --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
+      --num-gpus="${GPUS_PER_NODE}" --object-store-memory="${RAY_OBJECT_STORE_BYTES:-2147483648}" \
+      --temp-dir="${RAY_TMP_DIR}" \
       --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" --disable-usage-stats
     echo "========================================================================"
     echo ">>> [WORKER OK] 从节点 ${MY_IP} 已成功加入 Ray 集群！所有任务将由主节点自动调度。"
@@ -757,7 +758,8 @@ case "${CMD}" in
 
       echo ">>> [MASTER] 启动 Ray Head (${MASTER_IP}:${RAY_PORT}, AgentPort=${AGENT_LISTEN_PORT}, Tmp=${RAY_TMP_DIR}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
       ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
-        --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
+        --num-gpus="${GPUS_PER_NODE}" --object-store-memory="${RAY_OBJECT_STORE_BYTES:-2147483648}" \
+        --temp-dir="${RAY_TMP_DIR}" \
         --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
         --include-dashboard=false --disable-usage-stats
 

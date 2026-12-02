@@ -624,12 +624,14 @@ def _prep_node(repo: str, do_git: str, force_rb: str) -> str:
         )
         subprocess.check_call(["bash", "-lc", git_cmd], cwd=repo, env=env)
 
-    prep_cmd = f"""
+    env["VCOMM_REPO_DIR"] = repo
+    env["VCOMM_FORCE_RB"] = force_rb
+    prep_cmd = r"""
 set -euo pipefail
-cd '{repo}'
+cd "$VCOMM_REPO_DIR"
 bash scripts/h20_32gpu/clean_gpu.sh --keep-ray >/dev/null 2>&1 || true
 rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true
-CUDA_H="${{CUDA_HOME:-/usr/local/cuda}}"
+CUDA_H="${CUDA_HOME:-/usr/local/cuda}"
 [ -d "$CUDA_H/include" ] || for c in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do [ -d "$c/include" ] && CUDA_H="$c" && break; done
 CC_BIN="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
 mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
@@ -659,7 +661,7 @@ H_POOL="$(vhash vcomm_pool/src vcomm_pool/include)"
 H_HOOK="$(vhash python/vcomm/csrc)"
 [ -f "$S/pool_hdr.sha256" ] || printf '%s\n' "$H_POOL_HDR" > "$S/pool_hdr.sha256"
 NEED_FULL=0
-if [ "{force_rb}" = "1" ]; then NEED_FULL=1; fi
+if [ "${VCOMM_FORCE_RB:-0}" = "1" ]; then NEED_FULL=1; fi
 if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then NEED_FULL=1; fi
 if [ "$(cat "$S/nccl.sha256" 2>/dev/null || echo none)" != "$H_NCCL" ]; then NEED_FULL=1; fi
 if [ "$(cat "$S/pool_hdr.sha256" 2>/dev/null || echo none)" != "$H_POOL_HDR" ]; then NEED_FULL=1; fi

@@ -928,7 +928,8 @@ case "${CMD}" in
     mkdir -p "${RAY_TMP_DIR}"
 
     echo ">>> [WORKER] 节点 ${MY_IP} (${GPUS_PER_NODE} GPUs, IF=${NCCL_SOCKET_IFNAME}, HCA=${NCCL_IB_HCA:-auto}) 正在加入 Ray 主节点 ${MASTER_IP}:${RAY_PORT} ..."
-    ray start --address="${MASTER_IP}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
+    env LD_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so" VCOMM_AUTOLOAD=0 RAY_health_check_failure_threshold=60 \
+      ray start --address="${MASTER_IP}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
       --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
       --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" --disable-usage-stats
     echo "========================================================================"
@@ -969,7 +970,8 @@ case "${CMD}" in
       export MASTER_IP="${MY_IP}"
 
       echo ">>> [MASTER] 启动 32卡 Ray Head (${MASTER_IP}:${RAY_PORT}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
-      ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
+      env LD_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so" VCOMM_AUTOLOAD=0 RAY_health_check_failure_threshold=60 \
+        ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
         --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
         --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
         --include-dashboard=false --disable-usage-stats

@@ -1154,8 +1154,24 @@ class H20ColocatedEvalActor:
 
 
 @ray.remote(num_gpus=1, num_cpus=1)
-def _probe_bundle_loc() -> Tuple[str, str]:
-    return ray.util.get_node_ip_address(), os.environ.get("CUDA_VISIBLE_DEVICES", "0")
+def _probe_bundle_loc() -> Tuple[str, str, bool]:
+    up_so = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7")
+    return ray.util.get_node_ip_address(), os.environ.get("CUDA_VISIBLE_DEVICES", "0"), os.path.isfile(up_so)
+
+
+def _chain_actor_preload(hook_so: str = "", nccl_so: str = "") -> str:
+    """Keep system/hostname shims (e.g. libvcomm_hostname_shim.so, fix_fork_unneeded.so) BEFORE pg_hook + libnccl."""
+    shims: List[str] = []
+    for raw in os.environ.get("LD_PRELOAD", "").split(":"):
+        it = raw.strip()
+        if not it:
+            continue
+        if "libvcomm_pg_hook.so" in it or "libnccl.so" in it:
+            continue
+        if it not in shims:
+            shims.append(it)
+    tail = [p for p in (hook_so, nccl_so) if p and os.path.isfile(p)]
+    return ":".join(shims + tail)
 
 
 def main() -> None:
@@ -1201,9 +1217,10 @@ def main() -> None:
                 int(cvd.split(",")[0]) if cvd.split(",")[0].isdigit() else idx,
                 idx,
             )
-            for idx, (ip, cvd) in enumerate(probe_locs)
+            for idx, (ip, cvd, _) in enumerate(probe_locs)
         )
     ]
+    all_have_upstream_nccl = all(has_up for _, _, has_up in probe_locs)
 
     env_vars: Dict[str, str] = {
         "NCCL_CUMEM_ENABLE": "1",
@@ -1244,6 +1261,13 @@ def main() -> None:
         if os.environ.get(k):
             env_vars[k] = os.environ[k]
 
+    hook_cands = (
+        os.environ.get("VCOMM_PG_HOOK_LIB", ""),
+        os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libvcomm_pg_hook.so"),
+        str(REPO_ROOT / "python" / "vcomm" / "lib" / "libvcomm_pg_hook.so"),
+    )
+    pg_hook_so = next((p for p in hook_cands if p and os.path.isfile(p)), "")
+
     if args.scheme in ("VCommPool_InfOnly", "VCommPool_Full"):
         from vcomm.slime_integration import ensure_vcomm_runtime_env
 
@@ -1251,9 +1275,37 @@ def main() -> None:
         env_vars["VCOMM_ENABLE_ROLLOUT_OFFLOAD"] = "1" if args.scheme == "VCommPool_Full" else "0"
     elif args.scheme == "Upstream_NCCL_232":
         up_dir = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl")
-        if os.path.isdir(up_dir):
-            env_vars["LD_LIBRARY_PATH"] = f"{up_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+        up_so = os.path.join(up_dir, "libnccl.so.2.32.7")
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
+        env_vars["VCOMM_AUTOLOAD"] = "0"
+        env_vars["VCOMM_USE_BATCH_SUSPEND"] = "0"
+        if all_have_upstream_nccl and os.path.isfile(up_so):
+            env_vars["LD_LIBRARY_PATH"] = f"{up_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+            chained = _chain_actor_preload(pg_hook_so, up_so)
+        else:
+            print(
+                "  [Upstream_NCCL_232] /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 not on all nodes; "
+                "using single-comm ncclCommSuspend/Resume with VCommPool optimizations disabled.",
+                flush=True,
+            )
+            env_vars["VCOMM_POOL_OPT_SUPERSLAB"] = "0"
+            env_vars["VCOMM_POOL_OPT_UMBRELLA"] = "0"
+            env_vars["VCOMM_POOL_OPT_BATCH"] = "0"
+            env_vars["VCOMM_POOL_OPT_CTRL_COMPACT"] = "0"
+            fallback_so = next(
+                (
+                    c
+                    for c in (
+                        os.environ.get("VCOMM_NCCL_LIB", ""),
+                        os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
+                    )
+                    if c and os.path.isfile(c)
+                ),
+                "",
+            )
+            chained = _chain_actor_preload(pg_hook_so, fallback_so)
+        if chained:
+            env_vars["LD_PRELOAD"] = chained
     elif args.scheme == "AMem":
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
         env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
@@ -1262,29 +1314,45 @@ def main() -> None:
         if os.path.isfile(os.path.join(am_dir, "libamem_nccl.so.1")):
             env_vars["LD_LIBRARY_PATH"] = f"{am_dir}:{os.environ.get('LD_LIBRARY_PATH', '')}"
             env_vars["AMEM_ENABLE"] = "1"
+            chained = _chain_actor_preload("", "")
+            if chained:
+                env_vars["LD_PRELOAD"] = chained
         else:
-            for nccl_cand in (
-                os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7"),
-                os.environ.get("VCOMM_NCCL_LIB", ""),
-                os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
-            ):
-                if nccl_cand and os.path.isfile(nccl_cand):
-                    env_vars["LD_PRELOAD"] = nccl_cand
-                    break
+            nccl_cand = next(
+                (
+                    c
+                    for c in (
+                        os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7") if all_have_upstream_nccl else "",
+                        os.environ.get("VCOMM_NCCL_LIB", ""),
+                        os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
+                    )
+                    if c and os.path.isfile(c)
+                ),
+                "",
+            )
+            chained = _chain_actor_preload("", nccl_cand)
+            if chained:
+                env_vars["LD_PRELOAD"] = chained
     else:
         env_vars["VCOMM_ENABLE_OFFLOAD"] = "0"
         env_vars["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
         env_vars["VCOMM_AUTOLOAD"] = "0"
-        # Ensure NCCL >= 2.28 symbols (e.g. ncclTeamWorld for DeepEP V2) resolve even when
-        # PyTorch wheel's DT_RPATH points to an older bundled libnccl.so.2
-        for nccl_cand in (
-            os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7"),
-            os.environ.get("VCOMM_NCCL_LIB", ""),
-            os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
-        ):
-            if nccl_cand and os.path.isfile(nccl_cand):
-                env_vars["LD_PRELOAD"] = nccl_cand
-                break
+        # Ensure NCCL >= 2.28 symbols resolve while preserving libvcomm_hostname_shim.so in LD_PRELOAD!
+        nccl_cand = next(
+            (
+                c
+                for c in (
+                    os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7") if all_have_upstream_nccl else "",
+                    os.environ.get("VCOMM_NCCL_LIB", ""),
+                    os.path.join(os.environ.get("VCOMM_LIB_DIR", "/opt/vcomm/lib"), "libnccl.so.2.32.7"),
+                )
+                if c and os.path.isfile(c)
+            ),
+            "",
+        )
+        chained = _chain_actor_preload("", nccl_cand)
+        if chained:
+            env_vars["LD_PRELOAD"] = chained
 
     actors = [
         H20ColocatedEvalActor.options(

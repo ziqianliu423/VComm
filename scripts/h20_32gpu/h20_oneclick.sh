@@ -701,9 +701,20 @@ while True:
 print(f"  [OK] 全部 {cur}/{target} 张 H20 GPU 已在线！", flush=True)
 PY
 
+    # Guard against container images pre-setting MODEL_NAME to an internal checkpoint string
+    # (e.g. Tencent container's `MODEL_NAME=HY4P-R3-SFT0820-RL0823-...`)
+    case "${VCOMM_MODEL_NAME:-${MODEL_NAME:-}}" in
+      Qwen3-235B-A22B|Qwen3.5-122B-A10B|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
+        CLEAN_MODEL_NAME="${VCOMM_MODEL_NAME:-${MODEL_NAME}}"
+        ;;
+      *)
+        CLEAN_MODEL_NAME=""
+        ;;
+    esac
+
     if [ "${NUM_NODES}" -ge 4 ]; then
       MODEL_ARCH="${MODEL_ARCH:-qwen3_5_122b_a10b}"
-      MODEL_NAME="${MODEL_NAME:-Qwen3.5-122B-A10B}"
+      MODEL_NAME="${CLEAN_MODEL_NAME:-Qwen3.5-122B-A10B}"
       ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-4}"
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
@@ -711,7 +722,7 @@ PY
       NUM_PROMPTS="${NUM_PROMPTS:-128}"
     else
       MODEL_ARCH="${MODEL_ARCH:-qwen3_30b_a3b}"
-      MODEL_NAME="${MODEL_NAME:-Qwen3-30B-A3B}"
+      MODEL_NAME="${CLEAN_MODEL_NAME:-Qwen3-30B-A3B}"
       ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
@@ -745,14 +756,55 @@ PY
     fi
 
     if [ "${MODE}" = "e2e" ] || [ "${MODE}" = "all" ]; then
+      E2E_SCHEMES="${E2E_SCHEMES:-No-Offload Upstream_NCCL_232 Full_Teardown VCommPool_Full}"
       echo ""
       echo "========================================================================"
-      echo ">>> [2] 运行双向共置 RL 端到端对比 (${MODEL_NAME}: No-Offload vs AMem vs Full_Teardown vs VCommPool_Full)"
+      echo ">>> [2] 运行双向共置 RL 端到端对比 (${MODEL_NAME}: ${E2E_SCHEMES})"
       echo "========================================================================"
+      # Parallel Ray preflight across all nodes: ensure latest libvcomm_pg_hook.so + Upstream NCCL 2.32.7 (zero SSH!)
+      python3 - "${MASTER_IP}:${RAY_PORT}" "${REPO_ROOT}" "${E2E_SCHEMES}" <<'PY'
+import os, subprocess, sys, ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+ray_addr, repo_root, schemes = sys.argv[1], sys.argv[2], sys.argv[3]
+need_upstream = "Upstream_NCCL_232" in schemes.split()
+ray.init(address=ray_addr, ignore_reinit_error=True)
+alive_nodes = [n for n in ray.nodes() if n.get("Alive") and n.get("Resources", {}).get("GPU", 0) > 0]
+
+@ray.remote(num_cpus=1)
+def _prep_node(repo: str, build_up: bool) -> str:
+    ip = ray.util.get_node_ip_address()
+    vcomm_prefix = os.environ.get("VCOMM_HOME", "/opt/vcomm")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    if os.path.isdir(os.path.join(repo, "python", "vcomm")):
+        subprocess.call(
+            ["make", "-C", os.path.join(repo, "python", "vcomm"), "all", f"CUDA_HOME={cuda_home}", f"NCCL_HOME={vcomm_prefix}", f"EXTRA_LDFLAGS=-L{vcomm_prefix}/lib"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        src_so = os.path.join(repo, "python", "vcomm", "lib", "libvcomm_pg_hook.so")
+        if os.path.isfile(src_so):
+            for dst in (os.path.join(vcomm_prefix, "lib", "libvcomm_pg_hook.so"), os.path.join(vcomm_prefix, "python", "vcomm", "lib", "libvcomm_pg_hook.so")):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                subprocess.call(["cp", "-f", src_so, dst])
+    up_so = "/opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7"
+    if build_up and not os.path.isfile(up_so):
+        b_sh = os.path.join(repo, "scripts", "h20_32gpu", "build_optional_baselines.sh")
+        if os.path.isfile(b_sh):
+            subprocess.call(["bash", b_sh, "--upstream-only"])
+    return f"{ip}:upstream_nccl={'ok' if os.path.isfile(up_so) else 'fallback'}"
+
+if alive_nodes:
+    print("  [Preflight] Syncing libvcomm_pg_hook.so" + (" + building Upstream NCCL 2.32.7 in parallel across all nodes ..." if need_upstream else " ..."), flush=True)
+    futs = [
+        _prep_node.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n["NodeID"], soft=False)).remote(repo_root, need_upstream)
+        for n in alive_nodes
+    ]
+    print("  [Preflight] " + ", ".join(ray.get(futs)), flush=True)
+PY
       E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${MODEL_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
       rm -f "${E2E_LOG}"
       PORT_BASE=29610
-      E2E_SCHEMES="${E2E_SCHEMES:-No-Offload AMem Full_Teardown VCommPool_Full}"
       for SCHEME in ${E2E_SCHEMES}; do
         PORT_BASE=$(( PORT_BASE + 10 ))
         echo "  -> Running scheme: ${SCHEME} ..."

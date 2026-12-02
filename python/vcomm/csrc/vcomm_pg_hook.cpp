@@ -233,6 +233,8 @@ using FnCommSuspendBatchWithWorld = ncclResult_t (*)(ncclComm_t*, int, ncclComm_
 using FnCommResumeBatchWithWorld = ncclResult_t (*)(ncclComm_t*, int, ncclComm_t);
 using FnCommSuspendBatch = ncclResult_t (*)(ncclComm_t*, int, int);
 using FnCommResumeBatch = ncclResult_t (*)(ncclComm_t*, int);
+using FnCommSuspendSingle = ncclResult_t (*)(ncclComm_t, int);
+using FnCommResumeSingle = ncclResult_t (*)(ncclComm_t);
 
 static void waitCommReady(ncclComm_t comm) {
   auto fnAsyncErr = resolveNcclSym<FnCommGetAsyncError>("ncclCommGetAsyncError");
@@ -1758,9 +1760,12 @@ int vcomm_pg_list_comms(int deviceId, VCommTrackedCommInfo* outBuf, int maxCount
 int vcomm_pg_suspend_handles(const uint64_t* handles, int nHandles, uint64_t worldHandle, int flags) {
   if (nHandles <= 0 || !handles) return 0;
   TmsDisableGuard tmsGuard;
-  auto fnWithWorld = resolveNcclSym<FnCommSuspendBatchWithWorld>("ncclCommSuspendBatchWithWorld");
-  auto fnBatch = resolveNcclSym<FnCommSuspendBatch>("ncclCommSuspendBatch");
-  if (!fnWithWorld && !fnBatch) return (int)ncclInternalError;
+  const char* batchEnv = getenv("VCOMM_USE_BATCH_SUSPEND");
+  const bool allowBatch = (!batchEnv || !*batchEnv || atoi(batchEnv) != 0);
+  auto fnWithWorld = allowBatch ? resolveNcclSym<FnCommSuspendBatchWithWorld>("ncclCommSuspendBatchWithWorld") : nullptr;
+  auto fnBatch = allowBatch ? resolveNcclSym<FnCommSuspendBatch>("ncclCommSuspendBatch") : nullptr;
+  auto fnSingle = resolveNcclSym<FnCommSuspendSingle>("ncclCommSuspend");
+  if (!fnWithWorld && !fnBatch && !fnSingle) return (int)ncclInternalError;
 
   std::vector<ncclComm_t> batch;
   batch.reserve((size_t)nHandles);
@@ -1779,8 +1784,13 @@ int vcomm_pg_suspend_handles(const uint64_t* handles, int nHandles, uint64_t wor
   ncclResult_t ret = ncclSuccess;
   if (fnWithWorld) {
     ret = fnWithWorld(batch.data(), (int)batch.size(), worldComm, flags);
-  } else {
+  } else if (fnBatch) {
     ret = fnBatch(batch.data(), (int)batch.size(), flags);
+  } else {
+    for (ncclComm_t c : batch) {
+      ret = fnSingle(c, flags);
+      if (ret != ncclSuccess) break;
+    }
   }
 
   if (ret == ncclSuccess) {
@@ -1796,9 +1806,12 @@ int vcomm_pg_suspend_handles(const uint64_t* handles, int nHandles, uint64_t wor
 int vcomm_pg_resume_handles(const uint64_t* handles, int nHandles, uint64_t worldHandle) {
   if (nHandles <= 0 || !handles) return 0;
   TmsDisableGuard tmsGuard;
-  auto fnWithWorld = resolveNcclSym<FnCommResumeBatchWithWorld>("ncclCommResumeBatchWithWorld");
-  auto fnBatch = resolveNcclSym<FnCommResumeBatch>("ncclCommResumeBatch");
-  if (!fnWithWorld && !fnBatch) return (int)ncclInternalError;
+  const char* batchEnv = getenv("VCOMM_USE_BATCH_SUSPEND");
+  const bool allowBatch = (!batchEnv || !*batchEnv || atoi(batchEnv) != 0);
+  auto fnWithWorld = allowBatch ? resolveNcclSym<FnCommResumeBatchWithWorld>("ncclCommResumeBatchWithWorld") : nullptr;
+  auto fnBatch = allowBatch ? resolveNcclSym<FnCommResumeBatch>("ncclCommResumeBatch") : nullptr;
+  auto fnSingle = resolveNcclSym<FnCommResumeSingle>("ncclCommResume");
+  if (!fnWithWorld && !fnBatch && !fnSingle) return (int)ncclInternalError;
 
   std::vector<ncclComm_t> batch;
   batch.reserve((size_t)nHandles);
@@ -1817,8 +1830,13 @@ int vcomm_pg_resume_handles(const uint64_t* handles, int nHandles, uint64_t worl
   ncclResult_t ret = ncclSuccess;
   if (fnWithWorld) {
     ret = fnWithWorld(batch.data(), (int)batch.size(), worldComm);
-  } else {
+  } else if (fnBatch) {
     ret = fnBatch(batch.data(), (int)batch.size());
+  } else {
+    for (ncclComm_t c : batch) {
+      ret = fnSingle(c);
+      if (ret != ncclSuccess) break;
+    }
   }
 
   if (ret == ncclSuccess) {

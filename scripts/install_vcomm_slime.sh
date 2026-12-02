@@ -72,13 +72,13 @@ fi
 # 3. Stage clean self-contained runtime into ${PREFIX_DIR}
 mkdir -p "${PREFIX_DIR}/lib" "${PREFIX_DIR}/include" "${PREFIX_DIR}/bin" "${PREFIX_DIR}/python" "${PREFIX_DIR}/benchmarks"
 
-cp -f "${ROOT_DIR}/vcomm_pool/build/libvcomm_pool.so" "${PREFIX_DIR}/lib/"
-cp -f "${ROOT_DIR}/vcomm_nccl/build/lib/libnccl.so.2.32.7" "${PREFIX_DIR}/lib/"
+cp -f --remove-destination "${ROOT_DIR}/vcomm_pool/build/libvcomm_pool.so" "${PREFIX_DIR}/lib/libvcomm_pool.so"
+cp -f --remove-destination "${ROOT_DIR}/vcomm_nccl/build/lib/libnccl.so.2.32.7" "${PREFIX_DIR}/lib/libnccl.so.2.32.7"
 ln -sf libnccl.so.2.32.7 "${PREFIX_DIR}/lib/libnccl.so.2"
 ln -sf libnccl.so.2 "${PREFIX_DIR}/lib/libnccl.so"
 
-cp -f "${ROOT_DIR}/python/vcomm/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/lib/"
-cp -f "${ROOT_DIR}/python/vcomm/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/lib/"
+cp -f --remove-destination "${ROOT_DIR}/python/vcomm/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/lib/libvcomm_pg_hook.so"
+cp -f --remove-destination "${ROOT_DIR}/python/vcomm/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/lib/libvcomm_symm_ep.so"
 
 cp -f "${ROOT_DIR}/vcomm_pool/include/vcomm_pool.h" "${PREFIX_DIR}/include/"
 cp -af "${ROOT_DIR}/vcomm_nccl/build/include/"* "${PREFIX_DIR}/include/" 2>/dev/null || \
@@ -86,9 +86,9 @@ cp -af "${ROOT_DIR}/vcomm_nccl/build/include/"* "${PREFIX_DIR}/include/" 2>/dev/
 
 cp -rf "${ROOT_DIR}/python/vcomm" "${PREFIX_DIR}/python/"
 mkdir -p "${PREFIX_DIR}/python/vcomm/lib"
-cp -f "${PREFIX_DIR}/lib/libvcomm_pool.so" "${PREFIX_DIR}/python/vcomm/lib/"
-cp -f "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/python/vcomm/lib/"
-cp -f "${PREFIX_DIR}/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/python/vcomm/lib/"
+cp -f --remove-destination "${PREFIX_DIR}/lib/libvcomm_pool.so" "${PREFIX_DIR}/python/vcomm/lib/libvcomm_pool.so"
+cp -f --remove-destination "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" "${PREFIX_DIR}/python/vcomm/lib/libvcomm_pg_hook.so"
+cp -f --remove-destination "${PREFIX_DIR}/lib/libvcomm_symm_ep.so" "${PREFIX_DIR}/python/vcomm/lib/libvcomm_symm_ep.so"
 
 cp -f "${ROOT_DIR}/benchmarks/"*.py "${PREFIX_DIR}/benchmarks/" 2>/dev/null || true
 if [ -d "${ROOT_DIR}/benchmarks/h20_32gpu" ]; then
@@ -189,7 +189,7 @@ if [ "${REPLACE_SYSTEM_NCCL}" = "1" ]; then
     if [ -f "${nd}/libnccl.so.2" ] && [ ! -L "${nd}/libnccl.so.2" ] && [ ! -f "${nd}/libnccl.so.2.orig_stock" ]; then
       mv "${nd}/libnccl.so.2" "${nd}/libnccl.so.2.orig_stock"
     fi
-    cp -f "${PREFIX_DIR}/lib/libvcomm_pool.so" "${nd}/libvcomm_pool.so"
+    cp -f --remove-destination "${PREFIX_DIR}/lib/libvcomm_pool.so" "${nd}/libvcomm_pool.so"
     ln -sf "${PREFIX_DIR}/lib/libnccl.so.2.32.7" "${nd}/libnccl.so.2"
     ln -sf libnccl.so.2 "${nd}/libnccl.so"
     echo "  [OK] Redirected ${nd}/libnccl.so.2 -> ${PREFIX_DIR}/lib/libnccl.so.2.32.7 (+ libvcomm_pool.so)"

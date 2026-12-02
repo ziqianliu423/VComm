@@ -220,6 +220,8 @@ vcommResult_t vcommPoolGetPeerIpcImportReqs(vcommPool_t pool, vcommPeerIpcImport
 vcommResult_t vcommPoolRemapPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
                                          size_t chunk_offset, size_t chunk_bytes,
                                          CUmemGenericAllocationHandle imported_handle);
+int vcommPoolDoesPeerSlabUseChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                  size_t chunk_offset, size_t chunk_bytes);
 
 // Register / deregister RDMA MR on a pool-managed buffer (explicit pool)
 vcommResult_t vcommPoolRegMr(vcommPool_t pool, struct ibv_pd* pd, void* ptr, size_t size,
@@ -251,6 +253,7 @@ vcommResult_t vcommPoolSuspend(vcommPool_t pool);
 vcommResult_t vcommPoolResume(vcommPool_t pool);
 vcommResult_t vcommPoolSuspendBatch(vcommPool_t* pools, int n_pools);
 vcommResult_t vcommPoolResumeBatch(vcommPool_t* pools, int n_pools);
+vcommResult_t vcommPoolTrimAllHostArenas(void);
 
 // Query pool statistics & last-cycle latency breakdown
 vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats);

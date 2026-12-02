@@ -1130,6 +1130,23 @@ def main() -> None:
     dist.barrier()
     torch.cuda.synchronize(device)
 
+    # Synchronously release CUDA Graph + pinned host backup arenas BEFORE os._exit(0)
+    # so container cgroups immediately reclaim 100% of cudaHostAlloc RAM prior to the next run.
+    try:
+        cap_graph.reset()
+        del cap_graph, graph_in, graph_out, graph_ep_bak, _keep_graph_refs, verify_buf
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device)
+    except Exception:
+        pass
+    try:
+        pool_so = "/opt/vcomm/lib/libvcomm_pool.so"
+        pool_lib = ctypes.CDLL(pool_so if os.path.isfile(pool_so) else "libvcomm_pool.so", mode=ctypes.RTLD_GLOBAL)
+        if hasattr(pool_lib, "vcommPoolTrimAllHostArenas"):
+            pool_lib.vcommPoolTrimAllHostArenas()
+    except Exception:
+        pass
+
     # Avoid NVSHMEM IBGDA destructor hang on multi-node DeepEP teardown, while ensuring
     # all worker ranks finish cleanly before Rank 0 closes the default TCPStore.
     if ep_wrap.ep_buf is not None and num_nodes > 1 and os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") != "1":

@@ -1688,6 +1688,9 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
       auto it = slabMap.find({pPid, pDev, req.owner_slab_base});
       if (it == slabMap.end()) return ncclInternalError;
       for (const auto& ch : it->second.chunks) {
+        if (!vcommPoolDoesPeerSlabUseChunk(pool, req.peer_rank, req.owner_slab_base, ch.offset_bytes, ch.size_bytes)) {
+          continue;
+        }
         remaps.push_back(
             {c, pool, req.peer_rank, pPid, samePid, it->second.handleType, req.owner_slab_base, ch, NCCL_INVALID_IPC_FD});
       }
@@ -1714,15 +1717,24 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
 
   const char* batchEnv = getenv("VCOMM_POOL_OPT_BATCH");
   const bool parallelUds = (!batchEnv || !*batchEnv || atoi(batchEnv) != 0);
-  if (parallelUds && udsByPeerPid.size() > 1) {
-    std::vector<std::vector<size_t>> peerLists;
-    peerLists.reserve(udsByPeerPid.size());
-    for (auto& kv : udsByPeerPid) peerLists.push_back(std::move(kv.second));
-    std::vector<ncclResult_t> errs(peerLists.size(), ncclSuccess);
+  std::vector<std::pair<uint64_t, std::vector<size_t>>> orderedPeers;
+  orderedPeers.reserve(udsByPeerPid.size());
+  for (auto& kv : udsByPeerPid) {
+    orderedPeers.emplace_back(kv.first, std::move(kv.second));
+  }
+  std::sort(orderedPeers.begin(), orderedPeers.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (orderedPeers.size() > 1 && nComms > 0 && comms[0] != nullptr) {
+    size_t rot = (size_t)std::max(0, comms[0]->localRank) % orderedPeers.size();
+    std::rotate(orderedPeers.begin(), orderedPeers.begin() + rot, orderedPeers.end());
+  }
+
+  if (parallelUds && orderedPeers.size() > 1) {
+    std::vector<ncclResult_t> errs(orderedPeers.size(), ncclSuccess);
     std::vector<std::thread> ths;
-    for (size_t p = 0; p < peerLists.size(); p++) {
+    for (size_t p = 0; p < orderedPeers.size(); p++) {
       ths.emplace_back([&, p]() {
-        for (size_t idx : peerLists[p]) {
+        for (size_t idx : orderedPeers[p].second) {
           PendingRemap& r = remaps[idx];
           uint64_t rawH = r.chunk.raw_handle;
           auto tOp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
@@ -1735,7 +1747,7 @@ static ncclResult_t ncclVCommResumeIpcBatch(ncclComm_t* comms, int nComms, ncclC
     for (auto& t : ths) t.join();
     for (ncclResult_t e : errs) if (e != ncclSuccess) return e;
   } else {
-    for (auto& kv : udsByPeerPid) {
+    for (const auto& kv : orderedPeers) {
       for (size_t idx : kv.second) {
         PendingRemap& r = remaps[idx];
         uint64_t rawH = r.chunk.raw_handle;

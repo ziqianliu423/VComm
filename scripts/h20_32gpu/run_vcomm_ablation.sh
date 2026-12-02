@@ -83,13 +83,15 @@ rebuild_vcomm_libs_if_needed() {
   if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || \
      [ "${SCRIPT_DIR}/vcomm_hostname_shim.c" -nt /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
     echo ">>> [REBUILD] Updating libvcomm_hostname_shim.so ..."
-    "${cc_bin}" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
+    "${cc_bin}" -x c -shared -fPIC -O2 -o "/opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$" "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
+    mv -f "/opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$" /opt/vcomm/lib/libvcomm_hostname_shim.so
   fi
 
   if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
+     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
      find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
     echo ">>> [REBUILD] Detected missing or updated vcomm_nccl C++/CUDA sources; rebuilding VComm stack ..."
-    bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
+    SKIP_BASHRC=1 bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
   fi
 
   if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
@@ -105,12 +107,12 @@ rebuild_vcomm_libs_if_needed() {
        ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
       echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${cuda_home_cur}"
-      cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/lib/libvcomm_pool.so
-      cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+      cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/lib/libvcomm_pool.so
+      cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
       local py_nccl_dir
       py_nccl_dir="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
       if [ -n "${py_nccl_dir}" ] && [ -d "${py_nccl_dir}" ]; then
-        cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${py_nccl_dir}/libvcomm_pool.so"
+        cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${py_nccl_dir}/libvcomm_pool.so"
       fi
     fi
 
@@ -123,10 +125,10 @@ rebuild_vcomm_libs_if_needed() {
       mkdir -p "${REPO_ROOT}/python/vcomm/lib"
       make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${cuda_home_cur}" || true
       make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${cuda_home_cur}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
     fi
     cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   fi
@@ -248,10 +250,12 @@ if [ "${1:-}" = "--torchrun" ]; then
   echo "  Setting : 10 Orthogonal NCCL Groups (P2P + RDMA + Hybrid, ${NCCL_CHANNELS}ch) + 1x Real DeepEP V1 Hybrid (NVL=${DEEPEP_NVL_MB}MB, RDMA=${DEEPEP_RDMA_MB}MB)"
   echo "================================================================================"
 
-  PORT="${BASE_PORT}"
-  ABLATION_TIMEOUT="${ABLATION_TIMEOUT:-${BENCH_TIMEOUT:-300}}"
+  ABLATION_TIMEOUT="${ABLATION_TIMEOUT:-${BENCH_TIMEOUT:-600}}"
   ABLATION_CONFIGS_FILTER="${ABLATION_CONFIGS:-all}"
+  CFG_IDX=0
   for spec in "${CONFIG_SPECS[@]}"; do
+    PORT=$(( BASE_PORT + CFG_IDX ))
+    CFG_IDX=$(( CFG_IDX + 1 ))
     IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 N_IT <<< "${spec}"
     if [ "${ABLATION_CONFIGS_FILTER}" != "all" ] && [[ ",${ABLATION_CONFIGS_FILTER}," != *",${CFG},"* ]]; then
       continue
@@ -310,8 +314,8 @@ if [ "${1:-}" = "--torchrun" ]; then
         --out-dir "${VCOMM_OUT_DIR}" \
         --summarize-json-dir "${RUN_DIR}" >/dev/null 2>&1 || true
     fi
-    PORT=$(( PORT + 1 ))
-    sleep 2
+    sync 2>/dev/null || true
+    sleep 4
   done
 
   if [ "${NODE_RANK}" = "0" ]; then

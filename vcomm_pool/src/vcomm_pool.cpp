@@ -503,6 +503,8 @@ struct AllocEntry {
   // CPU backup during suspend (only for rare >256 KB / shareable STATEFUL fallback, or when Opt 1 is OFF)
   void* cpu_backup = nullptr;
   size_t cpu_backup_bytes = 0;
+  size_t cpu_backup_cap = 0;
+  bool cpu_backup_valid = false;
 };
 
 struct PhysicalSuperSlab {
@@ -569,6 +571,11 @@ struct MappedPeerChunk {
   CUmemGenericAllocationHandle imp_handle = 0;
 };
 
+struct PeerImportedRange {
+  size_t offset_bytes = 0;
+  size_t size_bytes = 0;
+};
+
 struct PeerIpcSlab {
   int peer_rank = -1;
   uint64_t owner_slab_base = 0;
@@ -576,6 +583,7 @@ struct PeerIpcSlab {
   size_t peer_va_cap = 0;
   int active_sub_refs = 0;
   std::vector<MappedPeerChunk> chunks;
+  std::vector<PeerImportedRange> imported_ranges;
 };
 
 } // namespace
@@ -971,6 +979,7 @@ static bool freeFromPeerIpcLocked(vcommPool* p, void* ptr) {
           if (mc.imp_handle != 0) cuMemRelease(mc.imp_handle);
         }
         it->chunks.clear();
+        it->imported_ranges.clear();
         cuMemAddressFree(it->peer_va_base, it->peer_va_cap);
         p->peer_ipc_slabs.erase(it);
       }
@@ -1149,21 +1158,39 @@ static vcommResult_t mapSinglePoolVmm(vcommPool* p) {
   }
 
   // Exported IPC SuperSlab remap: coalesces ALL local P2P/PXN chunks into O(1) physical
-  // SuperSlab handle(s) when Opt 2 is ON (eliminating hundreds of VMM & UDS FD ioctls!)
+  // SuperSlab handle(s) when Opt 2 is ON; when Opt 2 is OFF (Layer-1 baseline), recreates
+  // 1 physical VMM handle per active sub-allocation (matching cold-init per-buffer VMM).
   if (p->ipc_high_water > 0 && p->ipc_va_base != 0) {
     p->ipc_chunks.clear();
-    size_t target = alignUp(p->ipc_high_water, p->granularity);
-    size_t step = p->cfg.enable_opt_superslab_vmm ? p->cfg.max_superslab_bytes : p->granularity;
-    size_t cur = 0;
-    while (cur < target) {
-      size_t want = std::min(step, target - cur);
-      IpcBackingChunk ic = {};
-      vcommResult_t rc = createIpcPhysicalChunkLocked(p, cur, want, &ic);
-      if (rc != VCOMM_SUCCESS) return rc;
-      p->ipc_chunks.push_back(ic);
-      cur += ic.bytes;
+    if (!p->cfg.enable_opt_superslab_vmm && !p->ipc_allocs.empty()) {
+      size_t max_end = 0;
+      for (const auto& sub : p->ipc_allocs) {
+        if (!sub.active) continue;
+        size_t c_off = (sub.slab_offset / p->granularity) * p->granularity;
+        size_t c_end = alignUp(sub.slab_offset + sub.aligned_bytes, p->granularity);
+        if (c_off < max_end) c_off = max_end;
+        if (c_end <= c_off) continue;
+        IpcBackingChunk ic = {};
+        vcommResult_t rc = createIpcPhysicalChunkLocked(p, c_off, c_end - c_off, &ic);
+        if (rc != VCOMM_SUCCESS) return rc;
+        p->ipc_chunks.push_back(ic);
+        max_end = c_end;
+      }
+      p->ipc_mapped_bytes = max_end;
+    } else {
+      size_t target = alignUp(p->ipc_high_water, p->granularity);
+      size_t step = p->cfg.enable_opt_superslab_vmm ? p->cfg.max_superslab_bytes : p->granularity;
+      size_t cur = 0;
+      while (cur < target) {
+        size_t want = std::min(step, target - cur);
+        IpcBackingChunk ic = {};
+        vcommResult_t rc = createIpcPhysicalChunkLocked(p, cur, want, &ic);
+        if (rc != VCOMM_SUCCESS) return rc;
+        p->ipc_chunks.push_back(ic);
+        cur += ic.bytes;
+      }
+      p->ipc_mapped_bytes = cur;
     }
-    p->ipc_mapped_bytes = cur;
   }
 
   // Opt 2: Coalesce contiguous VA slab runs into O(1) physical SuperSlabs
@@ -1357,6 +1384,8 @@ vcommResult_t vcommPoolDestroy(vcommPool_t pool) {
         cudaFreeHost(ent->cpu_backup);
         ent->cpu_backup = nullptr;
         ent->cpu_backup_bytes = 0;
+        ent->cpu_backup_cap = 0;
+        ent->cpu_backup_valid = false;
       }
       if (ent->active && !ent->covered_by_superslab && ent->handle != 0) {
         cuMemUnmap((CUdeviceptr)ent->ptr, ent->aligned_size);
@@ -1395,6 +1424,7 @@ vcommResult_t vcommPoolDestroy(vcommPool_t pool) {
         if (mc.imp_handle != 0) cuMemRelease(mc.imp_handle);
       }
       ps.chunks.clear();
+      ps.imported_ranges.clear();
       if (ps.peer_va_base != 0) cuMemAddressFree(ps.peer_va_base, ps.peer_va_cap);
     }
     pool->peer_ipc_slabs.clear();
@@ -1526,6 +1556,8 @@ vcommResult_t vcommPoolFree(vcommPool_t pool, void* ptr) {
         cudaFreeHost(ent->cpu_backup);
         ent->cpu_backup = nullptr;
         ent->cpu_backup_bytes = 0;
+        ent->cpu_backup_cap = 0;
+        ent->cpu_backup_valid = false;
       }
       if (ent->active && !ent->covered_by_superslab && ent->handle != 0) {
         cuMemUnmap((CUdeviceptr)ent->ptr, ent->aligned_size);
@@ -1712,6 +1744,17 @@ vcommResult_t vcommPoolPreparePeerIpcImport(vcommPool_t pool, int peer_rank, con
   if (out_chunk_offset) *out_chunk_offset = chunk_offset;
   if (out_chunk_bytes) *out_chunk_bytes = chunk_bytes;
 
+  bool range_recorded = false;
+  for (const auto& ir : ps->imported_ranges) {
+    if (ir.offset_bytes == chunk_offset && ir.size_bytes == chunk_bytes) {
+      range_recorded = true;
+      break;
+    }
+  }
+  if (!range_recorded) {
+    ps->imported_ranges.push_back({chunk_offset, chunk_bytes});
+  }
+
   for (const auto& mc : ps->chunks) {
     if (sub_offset >= mc.offset_bytes && sub_offset < mc.offset_bytes + mc.size_bytes) {
       ps->active_sub_refs++;
@@ -1831,6 +1874,26 @@ vcommResult_t vcommPoolRemapPeerIpcChunk(vcommPool_t pool, int peer_rank, uint64
     }
   }
   return VCOMM_NOT_MANAGED;
+}
+
+int vcommPoolDoesPeerSlabUseChunk(vcommPool_t pool, int peer_rank, uint64_t owner_slab_base,
+                                  size_t chunk_offset, size_t chunk_bytes) {
+  if (!pool || chunk_bytes == 0) return 0;
+  std::lock_guard<std::mutex> lk(pool->mtx);
+  for (const auto& ps : pool->peer_ipc_slabs) {
+    if (ps.peer_rank == peer_rank && ps.owner_slab_base == owner_slab_base) {
+      if (ps.imported_ranges.empty()) return 1;
+      size_t c_end = chunk_offset + chunk_bytes;
+      for (const auto& ir : ps.imported_ranges) {
+        size_t r_end = ir.offset_bytes + ir.size_bytes;
+        if (chunk_offset < r_end && c_end > ir.offset_bytes) {
+          return 1;
+        }
+      }
+      return 0;
+    }
+  }
+  return 0;
 }
 
 vcommResult_t vcommPoolRegMr(vcommPool_t pool, struct ibv_pd* pd, void* ptr, size_t size,
@@ -2105,10 +2168,19 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
         size_t copy_bytes = ent->payload_size;
-        if (cudaHostAlloc(&ent->cpu_backup, copy_bytes, cudaHostAllocDefault) != cudaSuccess) {
-          return VCOMM_ERR_NOMEM;
+        if (!ent->cpu_backup || ent->cpu_backup_cap < copy_bytes) {
+          if (ent->cpu_backup) {
+            cudaFreeHost(ent->cpu_backup);
+            ent->cpu_backup = nullptr;
+            ent->cpu_backup_cap = 0;
+          }
+          if (cudaHostAlloc(&ent->cpu_backup, copy_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            return VCOMM_ERR_NOMEM;
+          }
+          ent->cpu_backup_cap = copy_bytes;
         }
         ent->cpu_backup_bytes = copy_bytes;
+        ent->cpu_backup_valid = true;
         if (cudaMemcpyAsync(ent->cpu_backup, ent->ptr, copy_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
@@ -2169,10 +2241,19 @@ vcommResult_t vcommPoolSuspendBatch(vcommPool_t* in_pools, int in_n_pools) {
       }
       for (auto& ent : p->allocs) {
         if (!ent->active || !(ent->flags & VCOMM_ALLOC_STATEFUL)) continue;
-        if (cudaHostAlloc(&ent->cpu_backup, ent->aligned_size, cudaHostAllocDefault) != cudaSuccess) {
-          return VCOMM_ERR_NOMEM;
+        if (!ent->cpu_backup || ent->cpu_backup_cap < ent->aligned_size) {
+          if (ent->cpu_backup) {
+            cudaFreeHost(ent->cpu_backup);
+            ent->cpu_backup = nullptr;
+            ent->cpu_backup_cap = 0;
+          }
+          if (cudaHostAlloc(&ent->cpu_backup, ent->aligned_size, cudaHostAllocDefault) != cudaSuccess) {
+            return VCOMM_ERR_NOMEM;
+          }
+          ent->cpu_backup_cap = ent->aligned_size;
         }
         ent->cpu_backup_bytes = ent->aligned_size;
+        ent->cpu_backup_valid = true;
         if (cudaMemcpy(ent->cpu_backup, ent->ptr, ent->aligned_size, cudaMemcpyDeviceToHost) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
@@ -2351,7 +2432,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
 
     // 2d. Restore any standalone (non-packed) STATEFUL buffers
     for (auto& ent : p->allocs) {
-      if (!(ent->flags & VCOMM_ALLOC_STATEFUL) || !ent->cpu_backup) continue;
+      if (!(ent->flags & VCOMM_ALLOC_STATEFUL) || !ent->cpu_backup || !ent->cpu_backup_valid) continue;
       if (use_compact) {
         if (cudaMemcpyAsync(ent->ptr, ent->cpu_backup, ent->cpu_backup_bytes, cudaMemcpyHostToDevice, scrub_stream) !=
             cudaSuccess) {
@@ -2366,8 +2447,7 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
         if (cudaMemcpy(ent->ptr, ent->cpu_backup, ent->cpu_backup_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
           return VCOMM_ERR_CUDA;
         }
-        cudaFreeHost(ent->cpu_backup);
-        ent->cpu_backup = nullptr;
+        ent->cpu_backup_valid = false;
         ent->cpu_backup_bytes = 0;
       }
     }
@@ -2401,9 +2481,8 @@ vcommResult_t vcommPoolResumeBatch(vcommPool_t* in_pools, int in_n_pools) {
     p->stateful_backup_bytes = 0;
     p->ipc_backup_bytes = 0;
     for (auto& ent : p->allocs) {
-      if (ent->cpu_backup) {
-        cudaFreeHost(ent->cpu_backup);
-        ent->cpu_backup = nullptr;
+      if (ent->cpu_backup_valid) {
+        ent->cpu_backup_valid = false;
         ent->cpu_backup_bytes = 0;
       }
     }
@@ -2433,6 +2512,38 @@ vcommResult_t vcommPoolResume(vcommPool_t pool) {
   return vcommPoolResumeBatch(&pool, 1);
 }
 
+vcommResult_t vcommPoolTrimAllHostArenas(void) {
+  std::vector<vcommPool*> pools_copy;
+  {
+    std::lock_guard<std::mutex> glk(g_registry_mtx);
+    pools_copy = g_all_pools;
+  }
+  for (vcommPool* p : pools_copy) {
+    if (!p) continue;
+    std::lock_guard<std::mutex> lk(p->mtx);
+    if (p->is_suspended) continue;
+    if (p->stateful_host_buf) {
+      cudaFreeHost(p->stateful_host_buf);
+      p->stateful_host_buf = nullptr;
+      p->stateful_host_cap = 0;
+    }
+    if (p->ipc_host_buf) {
+      cudaFreeHost(p->ipc_host_buf);
+      p->ipc_host_buf = nullptr;
+      p->ipc_host_cap = 0;
+    }
+    for (auto& ent : p->allocs) {
+      if (ent->cpu_backup && !ent->cpu_backup_valid) {
+        cudaFreeHost(ent->cpu_backup);
+        ent->cpu_backup = nullptr;
+        ent->cpu_backup_bytes = 0;
+        ent->cpu_backup_cap = 0;
+      }
+    }
+  }
+  return VCOMM_SUCCESS;
+}
+
 vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   if (!pool || !out_stats) return VCOMM_ERR_INVALID;
   std::lock_guard<std::mutex> lk(pool->mtx);
@@ -2444,7 +2555,7 @@ vcommResult_t vcommPoolGetStats(vcommPool_t pool, vcommPoolStats_t* out_stats) {
   s.host_arena_bytes = pool->stateful_host_cap + pool->ipc_host_cap;
   for (const auto& ent : pool->allocs) {
     s.total_aligned_bytes += ent->aligned_size;
-    s.host_arena_bytes += ent->cpu_backup_bytes;
+    s.host_arena_bytes += ent->cpu_backup_cap;
     if (ent->flags & VCOMM_ALLOC_STATEFUL) {
       s.total_stateful_bytes += ent->aligned_size;
       s.total_live_payload += ent->payload_size;

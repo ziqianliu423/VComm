@@ -341,7 +341,7 @@ ensure_unique_hostname() {
   mkdir -p "${vcomm_prefix}/lib"
   cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
   if [ ! -f "${so}" ] || [ "${src}" -nt "${so}" ]; then
-    "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}" "${src}" -ldl || true
+    "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}.tmp.$$" "${src}" -ldl && mv -f "${so}.tmp.$$" "${so}" || true
   fi
   export VCOMM_HOSTNAME_OVERRIDE="${VCOMM_HOSTNAME_OVERRIDE:-${real_host}-${my_ip//./-}}"
   case ":${LD_PRELOAD:-}:" in
@@ -367,6 +367,7 @@ ensure_node_built_and_loaded() {
   if [ "${force_rebuild}" = "1" ] || \
      [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
      [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
+     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
      { [ -n "${old_stamp}" ] && [ "${cur_stamp}" != "${old_stamp}" ]; } || \
      find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer "${vcomm_prefix}/lib/libnccl.so.2.32.7" -print -quit 2>/dev/null | grep -q .; then
     need_full_nccl=1
@@ -389,12 +390,12 @@ ensure_node_built_and_loaded() {
       echo ">>> [FAST-BUILD] 检测到 vcomm_pool 源码更新，重编 libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" clean CUDA_HOME="${cur_cuda}" >/dev/null 2>&1 || true
       make -C "${REPO_ROOT}/vcomm_pool" -j 4 build/libvcomm_pool.so CUDA_HOME="${cur_cuda}"
-      cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/lib/libvcomm_pool.so"
-      cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pool.so"
+      cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/lib/libvcomm_pool.so"
+      cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pool.so"
       local py_nccl_dir
       py_nccl_dir="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
       if [ -n "${py_nccl_dir}" ] && [ -d "${py_nccl_dir}" ]; then
-        cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${py_nccl_dir}/libvcomm_pool.so"
+        cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${py_nccl_dir}/libvcomm_pool.so"
       fi
     fi
 
@@ -405,10 +406,10 @@ ensure_node_built_and_loaded() {
       mkdir -p "${REPO_ROOT}/python/vcomm/lib"
       make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${cur_cuda}" >/dev/null 2>&1 || true
       make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${cur_cuda}" NCCL_HOME="${vcomm_prefix}" VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool" EXTRA_LDFLAGS="-L${vcomm_prefix}/lib"
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/lib/libvcomm_pg_hook.so"
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pg_hook.so"
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/lib/libvcomm_symm_ep.so" 2>/dev/null || true
-      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_symm_ep.so" 2>/dev/null || true
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/lib/libvcomm_pg_hook.so"
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pg_hook.so"
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/lib/libvcomm_symm_ep.so" 2>/dev/null || true
+      cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_symm_ep.so" 2>/dev/null || true
     fi
 
     echo "${cur_stamp}" > "${stamp_file}"
@@ -419,7 +420,8 @@ ensure_node_built_and_loaded() {
   cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
   if [ ! -f "${vcomm_prefix}/lib/libvcomm_hostname_shim.so" ] || \
      [ "${SCRIPT_DIR}/vcomm_hostname_shim.c" -nt "${vcomm_prefix}/lib/libvcomm_hostname_shim.so" ]; then
-    "${cc_bin}" -x c -shared -fPIC -O2 -o "${vcomm_prefix}/lib/libvcomm_hostname_shim.so" "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
+    "${cc_bin}" -x c -shared -fPIC -O2 -o "${vcomm_prefix}/lib/libvcomm_hostname_shim.so.tmp.$$" "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
+    mv -f "${vcomm_prefix}/lib/libvcomm_hostname_shim.so.tmp.$$" "${vcomm_prefix}/lib/libvcomm_hostname_shim.so"
   fi
   mkdir -p "${vcomm_prefix}/benchmarks/h20_32gpu" "${vcomm_prefix}/scripts/h20_32gpu"
   cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true
@@ -600,19 +602,21 @@ CUDA_H="${{CUDA_HOME:-/usr/local/cuda}}"
 CC_BIN="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
 mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
 if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || [ scripts/h20_32gpu/vcomm_hostname_shim.c -nt /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
-  "$CC_BIN" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so scripts/h20_32gpu/vcomm_hostname_shim.c -ldl
+  "$CC_BIN" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$ scripts/h20_32gpu/vcomm_hostname_shim.c -ldl
+  mv -f /opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$ /opt/vcomm/lib/libvcomm_hostname_shim.so
 fi
 if [ "{force_rb}" = "1" ] || [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
+   [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
    find vcomm_nccl/src -type f \\( -name '*.cc' -o -name '*.cu' -o -name '*.h' \\) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
   SKIP_BASHRC=1 bash scripts/h20_32gpu/setup_tencent_h20_node.sh --no-slime --prefix=/opt/vcomm
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
    find vcomm_pool -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q .; then
   make -C vcomm_pool -j 4 build/libvcomm_pool.so CUDA_HOME="$CUDA_H"
-  cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
-  cp -f vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+  cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
+  cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
   PY_NCCL_DIR="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
-  [ -n "$PY_NCCL_DIR" ] && [ -d "$PY_NCCL_DIR" ] && cp -f vcomm_pool/build/libvcomm_pool.so "$PY_NCCL_DIR/libvcomm_pool.so" || true
+  [ -n "$PY_NCCL_DIR" ] && [ -d "$PY_NCCL_DIR" ] && cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so "$PY_NCCL_DIR/libvcomm_pool.so" || true
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
    find python/vcomm/csrc -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
@@ -620,10 +624,10 @@ if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
   mkdir -p python/vcomm/lib
   make -C python/vcomm clean CUDA_HOME="$CUDA_H" >/dev/null 2>&1 || true
   make -C python/vcomm -j 2 all CUDA_HOME="$CUDA_H" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="$PWD/vcomm_pool" EXTRA_LDFLAGS="-L/opt/vcomm/lib"
-  cp -f python/vcomm/lib/libvcomm_pg_hook.so /opt/vcomm/lib/libvcomm_pg_hook.so
-  cp -f python/vcomm/lib/libvcomm_pg_hook.so /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
-  cp -f python/vcomm/lib/libvcomm_symm_ep.so /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
-  cp -f python/vcomm/lib/libvcomm_symm_ep.so /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+  cp -f --remove-destination python/vcomm/lib/libvcomm_pg_hook.so /opt/vcomm/lib/libvcomm_pg_hook.so
+  cp -f --remove-destination python/vcomm/lib/libvcomm_pg_hook.so /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+  cp -f --remove-destination python/vcomm/lib/libvcomm_symm_ep.so /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+  cp -f --remove-destination python/vcomm/lib/libvcomm_symm_ep.so /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
 fi
 cp -f python/vcomm/*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
 if [ ! -f /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 ]; then
@@ -702,12 +706,40 @@ def _build_cmd(node_rank: int):
     cmd += extra_args
     return cmd
 
+FORWARD_ENV_KEYS = (
+    "ABLATION_CONFIGS",
+    "ABLATION_TIMEOUT",
+    "BENCH_TIMEOUT",
+    "AMEM_TIMEOUT",
+    "VCOMM_TIMEOUT",
+    "ITERS",
+    "BASE_ITERS",
+    "BASE_PORT",
+    "DEEPEP_NVL_MB",
+    "DEEPEP_RDMA_MB",
+    "DEEPEP_BACKEND",
+    "NCCL_CHANNELS",
+    "NVLS_ENABLE",
+    "NCCL_NVLS_ENABLE",
+    "NCCL_PXN_DISABLE",
+    "RDMA_GROUPS",
+    "SYSTEMS",
+    "INCLUDE_AMEM",
+    "VCOMM_GROUPS",
+    "K_LIST",
+    "STEPS",
+    "E2E_STEPS",
+    "E2E_SCHEMES",
+)
+fwd_env = {k: os.environ[k] for k in FORWARD_ENV_KEYS if k in os.environ}
+
 @ray.remote(num_cpus=1)
-def _run_remote_rank(node_rank: int, cmd: list, log_path: str, gpus_n: int, vcomm_out: str) -> dict:
+def _run_remote_rank(node_rank: int, cmd: list, log_path: str, gpus_n: int, vcomm_out: str, extra_env: dict) -> dict:
     import signal
     ip = ray.util.get_node_ip_address()
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     env = dict(os.environ)
+    env.update(extra_env)
     # Critical: num_cpus=1 Ray tasks default to CUDA_VISIBLE_DEVICES=""; restore all local GPUs!
     env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(gpus_n))
     env["GPUS_PER_NODE"] = str(gpus_n)
@@ -745,7 +777,7 @@ for idx, wn in enumerate(worker_nodes, start=1):
     worker_futs.append(
         _run_remote_rank.options(
             scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=wn["NodeID"], soft=False)
-        ).remote(idx, w_cmd, w_log, gpus_per_node, out_dir)
+        ).remote(idx, w_cmd, w_log, gpus_per_node, out_dir, fwd_env)
     )
 
 m_cmd = _build_cmd(0)
@@ -930,8 +962,8 @@ case "${CMD}" in
     echo ">>> [WORKER] 节点 ${MY_IP} (${GPUS_PER_NODE} GPUs, IF=${NCCL_SOCKET_IFNAME}, HCA=${NCCL_IB_HCA:-auto}) 正在加入 Ray 主节点 ${MASTER_IP}:${RAY_PORT} ..."
     env LD_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so" VCOMM_AUTOLOAD=0 RAY_health_check_failure_threshold=60 \
       ray start --address="${MASTER_IP}:${RAY_PORT}" --node-ip-address="${MY_IP}" \
-      --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
-      --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" --disable-usage-stats
+      --num-gpus="${GPUS_PER_NODE}" --object-store-memory="${RAY_OBJECT_STORE_BYTES:-2147483648}" \
+      --temp-dir="${RAY_TMP_DIR}" --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" --disable-usage-stats
     echo "========================================================================"
     echo ">>> [WORKER OK] 从节点 ${MY_IP} 已常驻加入 32卡 Ray 集群！后续主节点跑所有实验均无需再次操作从节点。"
     echo "========================================================================"
@@ -972,8 +1004,8 @@ case "${CMD}" in
       echo ">>> [MASTER] 启动 32卡 Ray Head (${MASTER_IP}:${RAY_PORT}, 本机 ${GPUS_PER_NODE} GPUs, 目标总卡数 ${EXPECTED_GPUS}) ..."
       env LD_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so" VCOMM_AUTOLOAD=0 RAY_health_check_failure_threshold=60 \
         ray start --head --node-ip-address="${MASTER_IP}" --port="${RAY_PORT}" \
-        --num-gpus="${GPUS_PER_NODE}" --temp-dir="${RAY_TMP_DIR}" \
-        --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
+        --num-gpus="${GPUS_PER_NODE}" --object-store-memory="${RAY_OBJECT_STORE_BYTES:-2147483648}" \
+        --temp-dir="${RAY_TMP_DIR}" --dashboard-agent-listen-port="${AGENT_LISTEN_PORT}" \
         --include-dashboard=false --disable-usage-stats
 
       if [ "${NUM_NODES}" -gt 1 ]; then

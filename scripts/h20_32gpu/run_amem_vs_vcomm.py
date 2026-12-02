@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 4x8 H20 (32 GPUs) 4-Memory-Type Master Orchestrator & Report Summarizer:
-Compares Ant_AMem vs VComm (plus optional Upstream_NCCL_232) across:
+Compares Upstream_NCCL_232 vs VComm (plus optional Ant_AMem via --include-amem) across:
   1. G1_P2P         : Pure Intra-Node NVLink P2P Memory (32 GPUs)
   2. G2_RDMA_Buffer : Pure Cross-Node RoCEv2 GPUDirect RDMA Buffer (32 GPUs)
   3. G3_DeepEP      : Real DeepEP (`deep_ep.Buffer` NVLink IPC + NVSHMEM RDMA, 32 GPUs)
@@ -129,8 +129,9 @@ def print_and_save_summary(
     p_compat2.write_text(csv_text, encoding="utf-8")
     p_json.write_text(json.dumps({"cluster": f"{num_nodes}x{gpus_per_node}", "results": records}, indent=2) + "\n", encoding="utf-8")
 
+    sys_names = sorted({r["system"] for r in records})
     print("\n" + "=" * 144)
-    print(f"=== [4-MEMORY-TYPE RECLAMATION SUMMARY] Cluster: {num_nodes}x{gpus_per_node} = {tot_g} H20 GPUs (Ant_AMem vs VComm) ===")
+    print(f"=== [4-MEMORY-TYPE RECLAMATION SUMMARY] Cluster: {num_nodes}x{gpus_per_node} = {tot_g} H20 GPUs ({' vs '.join(sys_names)}) ===")
     print("-" * 144)
     print(
         f"{'MemoryType':<13} | {'System':<17} | {'GPUs':>4} | {'Active(MB)':>10} | "
@@ -154,33 +155,35 @@ def print_and_save_summary(
             )
     print("=" * 144)
 
-    # Head-to-head gain summary (VComm vs Ant_AMem) per memory type
     by_type: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for r in records:
         by_type.setdefault(r["memory_type"], {})[r["system"]] = r
 
-    print("\n--- [VComm vs Ant_AMem Head-to-Head Takeaways] ---")
+    print("\n--- [VComm vs Baseline Head-to-Head Takeaways] ---")
     for mtype in ("P2P", "RDMA_Buffer", "DeepEP", "All_Mix"):
         if mtype not in by_type:
             continue
         vc = by_type[mtype].get("VComm")
+        up = by_type[mtype].get("Upstream_NCCL_232")
         am = by_type[mtype].get("Ant_AMem")
         if not vc or vc["active_hbm_mb"] < 0:
             continue
-        if not am or am["status"] != "PASS" or am["active_hbm_mb"] < 0:
-            am_st = am["status"] if am else "N/A"
+        if up and up["status"] == "PASS" and up["active_hbm_mb"] >= 0:
+            upfront_saved = max(0.0, up["active_hbm_mb"] - vc["active_hbm_mb"])
+            tot_freed = vc["reclaimed_mb"] + upfront_saved
+            sp = up["total_ms"] / max(1e-3, vc["total_ms"]) if up["total_ms"] > 0.1 else 0.0
+            sp_str = f"{sp:.2f}x faster" if up["reclaimed_mb"] > 10.0 else "Upstream 0% reclaim"
             print(
-                f"  * {mtype:<12}: Ant_AMem -> {am_st} (0 GiB reclaimed) | "
-                f"VComm -> Reclaimed {vc['reclaimed_mb']:.1f} MB/GPU ({vc['cluster_reclaimed_gib']:.2f} GiB cluster, {vc['reclaim_pct']:.2f}%), "
-                f"Suspend={vc['suspend_ms']:.2f} ms, Resume={vc['resume_ms']:.2f} ms, Total={vc['total_ms']:.2f} ms"
+                f"  * {mtype:<12}: Sleep Leaked {up['leaked_mb']:.1f} -> {vc['leaked_mb']:.1f} MB/GPU | "
+                f"Total Freed vs Baseline {up['reclaimed_mb']:.1f} -> {tot_freed:.1f} MB/GPU "
+                f"(+{upfront_saved:.1f} MB Opt1 upfront) | Switch {up['total_ms']:.2f} -> {vc['total_ms']:.2f} ms ({sp_str})"
             )
-        else:
-            delta_gib = vc["cluster_reclaimed_gib"] - am["cluster_reclaimed_gib"]
-            sp_str = f"{am['total_ms'] / max(1e-3, vc['total_ms']):.2f}x faster" if am["reclaimed_mb"] > 10.0 else "AMem no-op (0% reclaim)"
+        elif am:
+            am_st = am["status"]
             print(
-                f"  * {mtype:<12}: Reclaimed {am['reclaimed_mb']:.1f} -> {vc['reclaimed_mb']:.1f} MB/GPU "
-                f"({am['reclaim_pct']:.1f}% -> {vc['reclaim_pct']:.1f}%, +{delta_gib:.2f} GiB cluster) | "
-                f"Switch {am['total_ms']:.2f} -> {vc['total_ms']:.2f} ms ({sp_str})"
+                f"  * {mtype:<12}: Ant_AMem -> {am_st} | "
+                f"VComm -> Reclaimed {vc['reclaimed_mb']:.1f} MB/GPU ({vc['cluster_reclaimed_gib']:.2f} GiB cluster, {vc['reclaim_pct']:.2f}%), "
+                f"Total={vc['total_ms']:.2f} ms"
             )
 
     print(f"\n=== [SAVED] CSV  -> {p_main} ===")
@@ -244,14 +247,14 @@ def summarize_from_json_dir(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="4x8 H20 4-Memory-Type Orchestrator (Ant_AMem vs VComm)")
+    ap = argparse.ArgumentParser(description="4x8 H20 4-Memory-Type Orchestrator (Upstream_NCCL_232 vs VComm)")
     ap.add_argument("--master-ip", default=_default_master_ip())
     ap.add_argument("--ctrl-port", type=int, default=int(os.environ.get("MASTER_CTRL_PORT", "29600")))
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29520")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "4")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
     ap.add_argument("--groups", type=str, default="all", help="Comma-separated subset: p2p,rdma,deepep,mix or all")
-    ap.add_argument("--systems", type=str, default="", help="Optional explicit comma-separated systems: Ant_AMem,VComm[,Upstream_NCCL_232]")
+    ap.add_argument("--systems", type=str, default="", help="Optional explicit comma-separated systems: Upstream_NCCL_232,VComm[,Ant_AMem]")
     ap.add_argument("--iters", type=int, default=5, help="1 warmup + (iters-1) steady cycles")
     ap.add_argument("--nccl-channels", type=int, default=int(os.environ.get("NCCL_CHANNELS", "8")))
     ap.add_argument("--nvl-mb", type=int, default=int(os.environ.get("DEEPEP_NVL_MB", "1024")))
@@ -261,8 +264,9 @@ def main() -> None:
     ap.add_argument("--deepep-backend", choices=["auto", "v1_hybrid", "symmep"], default="auto")
     ap.add_argument("--amem-free-tag", type=str, default=os.environ.get("AMEM_NCCL_OFFLOAD_FREE_TAG", "7"))
     ap.add_argument("--amem-timeout", type=float, default=90.0)
-    ap.add_argument("--include-upstream", action="store_true", help="Also evaluate Upstream_NCCL_232")
-    ap.add_argument("--skip-auto-build", action="store_true", help="Skip auto-building missing AMem baseline on nodes")
+    ap.add_argument("--include-upstream", action="store_true", help="Compatibility flag (Upstream_NCCL_232 is included by default)")
+    ap.add_argument("--include-amem", action="store_true", help="Also evaluate Ant_AMem (disabled by default on 8-GPU/node H20)")
+    ap.add_argument("--skip-auto-build", action="store_true", help="Skip auto-building missing baselines on nodes")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
     ap.add_argument("--summarize-json-dir", type=str, default="", help="Summarize existing torchrun JSON outputs")
     args = ap.parse_args()
@@ -280,9 +284,9 @@ def main() -> None:
     if args.systems.strip():
         systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     else:
-        systems = ["Ant_AMem", "VComm"]
-        if args.include_upstream:
-            systems = ["Ant_AMem", "Upstream_NCCL_232", "VComm"]
+        systems = ["Upstream_NCCL_232", "VComm"]
+        if args.include_amem or os.environ.get("INCLUDE_AMEM", "0") == "1":
+            systems = ["Ant_AMem"] + systems
 
     if args.summarize_json_dir:
         summarize_from_json_dir(
@@ -301,30 +305,44 @@ def main() -> None:
     ctrl.start_and_wait_for_workers(start_local_rank0=True)
 
     bundle = os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines")
+    shim_so = "/opt/vcomm/lib/libvcomm_hostname_shim.so"
     hook_so = "/opt/vcomm/lib/libvcomm_pg_hook.so"
     vcomm_nccl = "/opt/vcomm/lib/libnccl.so.2.32.7"
 
-    # Auto-check & build VComm hooks + missing AMem (+ PyTorch 2.11 compat shim) across all nodes in parallel!
+    # Auto-check & build VComm hooks + hostname shim + Upstream_NCCL_232 across all nodes in parallel!
     if not args.skip_auto_build:
-        build_flag = "" if "Upstream_NCCL_232" in systems else "--amem-only"
         need_amem_flag = "1" if "Ant_AMem" in systems else "0"
         need_up_flag = "1" if "Upstream_NCCL_232" in systems else "0"
+        if need_amem_flag == "1" and need_up_flag == "1":
+            build_flag = ""
+        elif need_amem_flag == "1":
+            build_flag = "--amem-only"
+        else:
+            build_flag = "--upstream-only"
+
         check_and_build_cmd = (
             f"CUDA_H=\"${{CUDA_HOME:-/usr/local/cuda}}\"; "
             f"[ -d \"$CUDA_H/include\" ] || for c in /usr/local/cuda-12.9 /usr/local/cuda-12* /usr/local/cuda*; do [ -d \"$c/include\" ] && CUDA_H=\"$c\" && break; done; "
-            f"if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then "
-            f"  if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || [ '{REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp' -nt /opt/vcomm/lib/libvcomm_pool.so ]; then "
+            f"mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm; "
+            f"CC_BIN=\"$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)\"; "
+            f"if [ ! -f '{shim_so}' ] || [ '{REPO_ROOT}/scripts/h20_32gpu/vcomm_hostname_shim.c' -nt '{shim_so}' ]; then "
+            f"  \"$CC_BIN\" -x c -shared -fPIC -O2 -o '{shim_so}' '{REPO_ROOT}/scripts/h20_32gpu/vcomm_hostname_shim.c' -ldl; "
+            f"fi; "
+            f"if [ ! -f '{vcomm_nccl}' ] || find '{REPO_ROOT}/vcomm_nccl/src' -type f \\( -name '*.cc' -o -name '*.cu' -o -name '*.h' \\) -newer '{vcomm_nccl}' -print -quit 2>/dev/null | grep -q .; then "
+            f"  bash '{REPO_ROOT}/scripts/h20_32gpu/setup_tencent_h20_node.sh' --no-slime --prefix=/opt/vcomm; "
+            f"fi; "
+            f"if [ -f '{vcomm_nccl}' ]; then "
+            f"  if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || find '{REPO_ROOT}/vcomm_pool' -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q .; then "
             f"    make -C '{REPO_ROOT}/vcomm_pool' build/libvcomm_pool.so CUDA_HOME=\"$CUDA_H\" && "
-            f"    cp -f '{REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so' /opt/vcomm/lib/libvcomm_pool.so; "
+            f"    cp -f '{REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so' /opt/vcomm/lib/libvcomm_pool.so && "
+            f"    cp -f '{REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so' /opt/vcomm/python/vcomm/lib/libvcomm_pool.so; "
             f"  fi; "
-            f"  if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || [ '{REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp' -nt /opt/vcomm/lib/libvcomm_pg_hook.so ]; then "
+            f"  if [ ! -f '{hook_so}' ] || find '{REPO_ROOT}/python/vcomm/csrc' -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer '{hook_so}' -print -quit 2>/dev/null | grep -q . || [ '{REPO_ROOT}/vcomm_pool/include/vcomm_pool.h' -nt '{hook_so}' ]; then "
             f"    mkdir -p '{REPO_ROOT}/python/vcomm/lib' /opt/vcomm/lib /opt/vcomm/python/vcomm/lib && "
-            f"    g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function '{REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp' "
-            f"      -I'{REPO_ROOT}/vcomm_pool/include' -I/opt/vcomm/include -I\"$CUDA_H/include\" "
-            f"      -L/opt/vcomm/lib -L\"$CUDA_H/lib64\" -L\"$CUDA_H/lib64/stubs\" "
-            f"      -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread "
-            f"      -o '{REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so' && "
-            f"    cp -f '{REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so' /opt/vcomm/lib/libvcomm_pg_hook.so; "
+            f"    make -C '{REPO_ROOT}/python/vcomm' clean CUDA_HOME=\"$CUDA_H\" || true; "
+            f"    make -C '{REPO_ROOT}/python/vcomm' -j 2 all CUDA_HOME=\"$CUDA_H\" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR='{REPO_ROOT}/vcomm_pool' && "
+            f"    cp -f '{REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so' '{hook_so}' && "
+            f"    cp -f '{REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so' /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so; "
             f"  fi; "
             f"  cp -f '{REPO_ROOT}'/python/vcomm/*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true; "
             f"fi; "
@@ -339,7 +357,7 @@ def main() -> None:
             f"  echo '[Auto-Build] VComm & Baselines ready on '$(hostname); "
             f"fi"
         )
-        print("=== [Prep] Checking / auto-building VComm hooks & AMem baseline across all nodes ===", flush=True)
+        print("=== [Prep] Checking / auto-building VComm stack & Upstream NCCL 2.32.7 across all nodes ===", flush=True)
         prep_res = ctrl.run_single_per_node(
             range(args.num_nodes),
             ["bash", "-lc", check_and_build_cmd],
@@ -363,6 +381,8 @@ def main() -> None:
         "PYTHONUNBUFFERED": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "AUTO_NODE_FABRIC": "1",
+        "VCOMM_UNIQUE_HOSTNAME": "1",
+        "VCOMM_HOSTNAME_OVERRIDE": "",
         "EP_SUPPRESS_NCCL_CHECK": "1",
         "NCCL_CUMEM_ENABLE": "1",
         "NCCL_NET_GDR_LEVEL": "SYS",
@@ -383,9 +403,8 @@ def main() -> None:
         "NVSHMEM_IB_GID_INDEX": str(gid_idx),
         "NVSHMEM_IB_ENABLE_IBGDA": "1",
         "NVSHMEM_IB_TRAFFIC_CLASS": os.environ.get("NVSHMEM_IB_TRAFFIC_CLASS", "160"),
-        "NVSHMEM_ENABLE_NIC_PE_MAPPING": "1",
+        "NVSHMEM_ENABLE_NIC_PE_MAPPING": os.environ.get("VCOMM_NVSHMEM_NIC_PE_MAPPING", "0"),
         "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME": sock_if,
-        # Ensure identical CUDA memory measurement without PyTorch expandable_segments caching noise
         "PYTORCH_CUDA_ALLOC_CONF": "",
         "SLIME_ENABLE_EXPANDABLE_SEGMENTS": "0",
     }
@@ -405,6 +424,7 @@ def main() -> None:
         and "libamem" not in p
         and "torch_memory_saver" not in p
     ]
+    base_preloads = list(sys_preloads) + [shim_so]
 
     def make_env(sys_name: str, run_seq: int) -> Dict[str, str]:
         e = dict(common_env)
@@ -412,7 +432,7 @@ def main() -> None:
             amem_plug = f"{bundle}/amem/libamem_nccl.so.1"
             amem_nccl = f"{bundle}/amem/libnccl.so.2"
             amem_compat = f"{bundle}/amem/libamem_torch_compat.so"
-            preloads = list(sys_preloads) + [amem_plug, amem_nccl]
+            preloads = list(base_preloads) + [amem_plug, amem_nccl]
             if os.path.isfile(amem_compat):
                 preloads.append(amem_compat)
             e["LD_PRELOAD"] = ":".join(preloads)
@@ -428,14 +448,14 @@ def main() -> None:
             e["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
         elif sys_name == "Upstream_NCCL_232":
             up_nccl = f"{bundle}/upstream_nccl/libnccl.so.2.32.7"
-            e["LD_PRELOAD"] = ":".join(list(sys_preloads) + [hook_so, up_nccl])
+            e["LD_PRELOAD"] = ":".join(list(base_preloads) + [hook_so, up_nccl])
             e["LD_LIBRARY_PATH"] = ":".join(p for p in [f"{bundle}/upstream_nccl", cuda_lib, clean_ld] if p)
             e["VLLM_NCCL_SO_PATH"] = up_nccl
             e["VCOMM_AUTOLOAD"] = "0"
             e["VCOMM_ENABLE_OFFLOAD"] = "0"
             e["VCOMM_POOL_ENABLE_OFFLOAD"] = "0"
         else:
-            e["LD_PRELOAD"] = ":".join(list(sys_preloads) + [hook_so, vcomm_nccl])
+            e["LD_PRELOAD"] = ":".join(list(base_preloads) + [hook_so, vcomm_nccl])
             e["LD_LIBRARY_PATH"] = ":".join(p for p in ["/opt/vcomm/lib", cuda_lib, clean_ld] if p)
             e["VLLM_NCCL_SO_PATH"] = vcomm_nccl
             e["VCOMM_AUTOLOAD"] = "1"

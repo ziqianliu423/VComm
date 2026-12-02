@@ -86,6 +86,12 @@ rebuild_vcomm_libs_if_needed() {
     "${cc_bin}" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
   fi
 
+  if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
+     find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
+    echo ">>> [REBUILD] Detected missing or updated vcomm_nccl C++/CUDA sources; rebuilding VComm stack ..."
+    bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
+  fi
+
   if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     local cuda_home_cur="${CUDA_HOME:-/usr/local/cuda}"
     if [ ! -d "${cuda_home_cur}/include" ]; then
@@ -95,8 +101,7 @@ rebuild_vcomm_libs_if_needed() {
     fi
 
     if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-       [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
-       [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+       find "${REPO_ROOT}/vcomm_pool" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q . || \
        ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
       echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${cuda_home_cur}"
@@ -110,21 +115,18 @@ rebuild_vcomm_libs_if_needed() {
     fi
 
     if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-       [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+       find "${REPO_ROOT}/python/vcomm/csrc" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
        [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
        ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks || \
        ! strings /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q "VCOMM_POOL_OPT_UMBRELLA"; then
       echo ">>> [REBUILD] Updating libvcomm_pg_hook.so ..."
       mkdir -p "${REPO_ROOT}/python/vcomm/lib"
-      g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
-        "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
-        -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${cuda_home_cur}/include" \
-        -L/opt/vcomm/lib -L"${cuda_home_cur}/lib64" -L"${cuda_home_cur}/lib64/stubs" \
-        -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
-        -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
-        -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+      make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${cuda_home_cur}" || true
+      make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${cuda_home_cur}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
     fi
     cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   fi
@@ -174,7 +176,7 @@ if [ "${1:-}" = "--torchrun" ]; then
   DEEPEP_BACKEND="${DEEPEP_BACKEND:-v1_hybrid}"
   BASE_PORT="${BASE_PORT:-29641}"
 
-  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
+  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
   rebuild_vcomm_libs_if_needed
 
   RUN_DIR="${VCOMM_OUT_DIR}/logs/vcomm_ablation/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
@@ -248,7 +250,7 @@ if [ "${1:-}" = "--torchrun" ]; then
   PORT="${BASE_PORT}"
   for spec in "${CONFIG_SPECS[@]}"; do
     IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 N_IT <<< "${spec}"
-    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
+    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
     rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true
     echo ""
     echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) ep_bar2=${EP_BAR2} iters=${N_IT} port=${PORT} ..."

@@ -5,17 +5,17 @@
 #   2) VComm + NCCL AllReduce + VComm + DeepEP (Steady-State + Post-Offload/Onload)
 #   3) Side-by-Side Comparison Table + CSV
 #
-# Supports BOTH 1-node (8 GPUs) and 2+ nodes (16+ GPUs) on Tencent H20!
+# Supports BOTH 1-node (8 GPUs) and 2+ nodes (16/32 GPUs) on Tencent H20!
 #
 # Usage:
 #   - Single-node (8 GPUs):
 #       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh
 #
 #   - 2-node (16 GPUs):
-#       # Node 0 (Master, e.g. 28.49.193.42):
-#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 0 28.49.193.42
+#       # Node 0 (Master):
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 0 <MASTER_IP>
 #       # Node 1 (Worker):
-#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 1 28.49.193.42
+#       bash scripts/h20_32gpu/run_bench_nccl_deepep.sh 2 1 <MASTER_IP>
 #
 #   - 4-node (32 GPUs, 4x8 H20):
 #       # Node 0 (Master):
@@ -41,7 +41,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
+GPUS_PER_NODE="${GPUS_PER_NODE:-$(ls -1 /dev/nvidia[0-9]* 2>/dev/null | grep -E '^/dev/nvidia[0-9]+$' | wc -l | tr -d ' ' || true)}"
 [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
 WORLD_SIZE=$(( NUM_NODES * GPUS_PER_NODE ))
 
@@ -89,33 +89,16 @@ if [ -n "${BOND_LIST}" ]; then
   NVSHMEM_HCAS="$(echo "${BOND_LIST}" | awk '{printf "%s%s:1", (NR>1?",":""), $1}')"
 fi
 
-# Optional cleanup of leftover processes (disabled by default to avoid hanging on ray/nvidia-smi;
-# pass SKIP_CLEAN=0 to enable a bounded non-blocking cleanup)
-SKIP_CLEAN="${SKIP_CLEAN:-1}"
+# D-state-safe cleanup of leftover GPU/RDMA processes (preserves Ray daemons when VCOMM_KEEP_RAY=1)
+SKIP_CLEAN="${SKIP_CLEAN:-0}"
 if [ "${SKIP_CLEAN}" = "0" ]; then
-  echo ">>> [CLEAN] 清理残留 GPU / Ray / Torch 进程 ..."
-  timeout 5 env VCOMM_AUTOLOAD=0 ray stop --force >/dev/null 2>&1 || true
-  for kp in $(pgrep -f "RealSlimeDeepEP2NodeActor|eval_slime_deepep|bench_nccl_deepep_vcomm\.py|test_real_deepep|torchrun|gcs_server|raylet|plasma_store" 2>/dev/null || true); do
-    [ "${kp}" = "$$" ] && continue
-    [ "${kp}" = "${PPID:-0}" ] && continue
-    kill -9 "${kp}" 2>/dev/null || true
-  done
-  GPU_PIDS="$(timeout 5 nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | tr -d ' ' | grep -E '^[0-9]+$' | sort -u || true)"
-  if [ -n "${GPU_PIDS}" ]; then
-    echo "  [CLEAN] 释放残留 GPU 进程: $(echo "${GPU_PIDS}" | tr '\n' ' ')"
-    for gp in ${GPU_PIDS}; do
-      [ "${gp}" = "$$" ] && continue
-      [ "${gp}" = "${PPID:-0}" ] && continue
-      kill -9 "${gp}" 2>/dev/null || true
-    done
-    sleep 2
-  fi
+  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
 fi
 
 ulimit -l unlimited 2>/dev/null || true
 ulimit -n 65536 2>/dev/null || true
 
-# Ensure libvcomm_hostname_shim.so, libvcomm_pool.so & libvcomm_pg_hook.so are up-to-date
+# Ensure libvcomm_hostname_shim.so, libnccl.so.2.32.7, libvcomm_pool.so & libvcomm_pg_hook.so are up-to-date
 mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
 if [ -f "${SCRIPT_DIR}/vcomm_hostname_shim.c" ]; then
   CC_BIN="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
@@ -126,6 +109,12 @@ if [ -f "${SCRIPT_DIR}/vcomm_hostname_shim.c" ]; then
   fi
 fi
 
+if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
+   find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
+  echo ">>> [REBUILD] Detected missing or updated vcomm_nccl C++/CUDA sources; rebuilding VComm stack ..."
+  bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
+fi
+
 if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
   if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
@@ -134,8 +123,7 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     done
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
-     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+     find "${REPO_ROOT}/vcomm_pool" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q . || \
      ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
     echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
     make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${CUDA_HOME_CUR}"
@@ -148,7 +136,7 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     fi
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+     find "${REPO_ROOT}/python/vcomm/csrc" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
      [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable || \
      ! strings /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q "VCOMM_USE_BATCH_SUSPEND"; then
@@ -158,8 +146,8 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${CUDA_HOME_CUR}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
-    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so
-    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+    cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
   fi
   cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
 fi
@@ -173,8 +161,6 @@ if [ "${AUTO_BUILD_UPSTREAM:-1}" = "1" ] && \
 fi
 
 # Locate stock/upstream libnccl.so.2 for a 100% clean Native baseline
-# Prefer same-version Upstream NCCL 2.32.7 (apples-to-apples vs VComm-NCCL 2.32.7) if built,
-# otherwise fall back to backed-up stock PyTorch NCCL (`stock_nccl` / `libnccl.so.2.orig_stock`).
 ORIG_NCCL_SO="${VCOMM_NATIVE_NCCL_SO:-}"
 if [ -z "${ORIG_NCCL_SO}" ] || [ ! -f "${ORIG_NCCL_SO}" ]; then
   ORIG_NCCL_SO=""
@@ -224,6 +210,14 @@ TRIALS="${TRIALS:-7}"
 PORT_NATIVE="${PORT_NATIVE:-29611}"
 PORT_VCOMM="${PORT_VCOMM:-29612}"
 
+REAL_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
+NODE_HOST_OVR="${VCOMM_HOSTNAME_OVERRIDE:-${REAL_HOST}-node${NODE_RANK}}"
+SYS_PRELOAD="$(echo "${LD_PRELOAD:-}" | tr ',:' '\n' | grep -vE '(^$|libvcomm|libnccl|libamem|torch_memory_saver)' | paste -sd: - || true)"
+SHIM_PRELOAD=""
+if [ -f /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
+  SHIM_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so"
+fi
+
 COMMON_NET_ENV=(
   "OMP_NUM_THREADS=1"
   "PYTHONUNBUFFERED=1"
@@ -245,7 +239,8 @@ COMMON_NET_ENV=(
   "NVSHMEM_IB_ENABLE_IBGDA=1"
   "NVSHMEM_IB_TRAFFIC_CLASS=160"
   "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}"
-  "NVSHMEM_ENABLE_NIC_PE_MAPPING=1"
+  "NVSHMEM_ENABLE_NIC_PE_MAPPING=${VCOMM_NVSHMEM_NIC_PE_MAPPING:-0}"
+  "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
   "TORCH_NCCL_ASYNC_ERROR_HANDLING=1"
 )
 if [ -n "${ROCE_HCAS}" ]; then
@@ -268,7 +263,7 @@ fi
 
 echo "================================================================================"
 echo "  VComm vs Native Benchmark | ${NUM_NODES} node(s) x ${GPUS_PER_NODE} GPUs = ${WORLD_SIZE} GPUs"
-echo "  NodeRank=${NODE_RANK} | LocalIP=${MY_IP} (${SOCK_IF}) | Master=${MASTER_ADDR}"
+echo "  NodeRank=${NODE_RANK} (${NODE_HOST_OVR}) | LocalIP=${MY_IP} (${SOCK_IF}) | Master=${MASTER_ADDR}"
 echo "  NCCL Sizes (MB): ${SIZES_MB} | DeepEP Tokens: ${EP_TOKENS} (H=${HIDDEN}, E=${EXPERTS}, Top-${TOPK})"
 if [ -n "${ORIG_NCCL_SO}" ]; then
   echo "  Native NCCL Lib: ${ORIG_NCCL_SO}"
@@ -277,16 +272,8 @@ else
 fi
 echo "================================================================================"
 
-REAL_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
-NODE_HOST_OVR="${VCOMM_HOSTNAME_OVERRIDE:-${REAL_HOST}-node${NODE_RANK}}"
-SYS_PRELOAD="$(echo "${LD_PRELOAD:-}" | tr ',:' '\n' | grep -vE '(^$|libvcomm|libnccl|libamem|torch_memory_saver)' | paste -sd: - || true)"
-SHIM_PRELOAD=""
-if [ -f /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
-  SHIM_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so"
-fi
-
 # ==============================================================================
-# Phase 1: Native NCCL + Native DeepEP (ZERO VComm hooks, stock NCCL if present)
+# Phase 1: Native NCCL + Native DeepEP (ZERO VComm hooks, stock/upstream NCCL)
 # ==============================================================================
 echo ""
 echo ">>> [Phase 1/2] Running NATIVE NCCL + NATIVE DeepEP ..."
@@ -302,7 +289,6 @@ for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "${ORIG_NCCL_SO}"; do
 done
 NATIVE_ENV=(
   "${COMMON_NET_ENV[@]}"
-  "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
   "VCOMM_AUTOLOAD=0"
   "VCOMM_ENABLE_OFFLOAD=0"
   "VCOMM_POOL_ENABLE_OFFLOAD=0"
@@ -322,6 +308,7 @@ env "${NATIVE_ENV[@]}" torchrun \
   --out-json "${NAT_JSON}" \
   "${BENCH_COMMON_ARGS[@]}"
 
+bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
 sleep 3
 
 # ==============================================================================
@@ -335,7 +322,6 @@ for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "/opt/vcomm/lib/libvcomm_pg_hook.so
 done
 VCOMM_ENV=(
   "${COMMON_NET_ENV[@]}"
-  "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
   "VCOMM_AUTOLOAD=1"
   "VCOMM_ENABLE_OFFLOAD=1"
   "VCOMM_POOL_ENABLE_OFFLOAD=1"

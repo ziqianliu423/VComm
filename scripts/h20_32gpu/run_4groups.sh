@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 4x8 H20 (32 GPUs) Multi-Memory-Type Reclamation Comparison: Ant_AMem vs VComm
+# 4x8 H20 (32 GPUs) Multi-Memory-Type Reclamation Comparison:
+#   Upstream_NCCL_232 vs VComm (plus optional --include-amem)
 #
 # Reclaims 4 distinct GPU communication memory categories on 4x8=32 H20 GPUs:
 #   1. P2P         (`G1_P2P`)         : Pure Intra-Node NVLink P2P Memory
@@ -13,9 +14,9 @@
 #
 # Usage Mode 1 — Zero-SSH Master (1 command on Node 0 when Nodes 1..3 run `start_worker.sh`):
 #   bash scripts/h20_32gpu/run_4groups.sh
-#   # Optional flags: --num-nodes 4 --include-upstream --nvl-mb 1024 --rdma-mb 2048
+#   # Optional flags: --num-nodes 4 --include-amem --nvl-mb 1024 --rdma-mb 2040
 #
-# Usage Mode 2 — Direct `torchrun` (run in 4 terminals, NO background worker needed!):
+# Usage Mode 2 — Direct `torchrun` (run in 4 terminals or via Ray):
 #   # Node 0 (Master):
 #   bash scripts/h20_32gpu/run_4groups.sh --torchrun 4 0 <MASTER_IP>
 #   # Node 1 / 2 / 3 (Workers):
@@ -103,8 +104,9 @@ detect_rdma_fabric() {
   echo "${gid}|${nccl_spec}|${nvshmem_hcas}"
 }
 
-ensure_local_vcomm_and_amem() {
-  local need_upstream="${1:-0}"
+ensure_local_vcomm_and_baselines() {
+  local need_upstream="${1:-1}"
+  local need_amem="${2:-0}"
   local bundle="${BASELINE_BUNDLE_DIR:-/opt/vcomm_baselines}"
   local cuda_home_cur="${CUDA_HOME:-/usr/local/cuda}"
   if [ ! -d "${cuda_home_cur}/include" ]; then
@@ -113,44 +115,72 @@ ensure_local_vcomm_and_amem() {
     done
   fi
 
+  mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
+  if [ -f "${SCRIPT_DIR}/vcomm_hostname_shim.c" ]; then
+    local cc_bin
+    cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
+    if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || \
+       [ "${SCRIPT_DIR}/vcomm_hostname_shim.c" -nt /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
+      echo ">>> [REBUILD] Updating libvcomm_hostname_shim.so ..."
+      "${cc_bin}" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl
+    fi
+  fi
+
+  if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
+     find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
+    echo ">>> [REBUILD] Detected missing or updated vcomm_nccl C++/CUDA sources; rebuilding VComm stack ..."
+    bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
+  fi
+
   # 1. Ensure VComm core & hooks are up-to-date
   if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-       [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ]; then
+       find "${REPO_ROOT}/vcomm_pool" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q .; then
       echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${cuda_home_cur}"
       mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
       cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/lib/libvcomm_pool.so
       cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+      local py_nccl_dir
+      py_nccl_dir="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
+      if [ -n "${py_nccl_dir}" ] && [ -d "${py_nccl_dir}" ]; then
+        cp -f "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${py_nccl_dir}/libvcomm_pool.so"
+      fi
     fi
     if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-       [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+       find "${REPO_ROOT}/python/vcomm/csrc" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
+       [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
        ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks; then
       echo ">>> [REBUILD] Updating libvcomm_pg_hook.so ..."
       mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
-      g++ -O3 -std=c++17 -fPIC -shared -Wall -Wno-unused-function \
-        "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" \
-        -I"${REPO_ROOT}/vcomm_pool/include" -I/opt/vcomm/include -I"${cuda_home_cur}/include" \
-        -L/opt/vcomm/lib -L"${cuda_home_cur}/lib64" -L"${cuda_home_cur}/lib64/stubs" \
-        -Wl,-rpath,'$ORIGIN' -Wl,-rpath,/opt/vcomm/lib \
-        -lvcomm_pool -lcuda -lcudart -libverbs -ldl -lpthread \
-        -o "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so"
+      make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${cuda_home_cur}" || true
+      make -C "${REPO_ROOT}/python/vcomm" -j 2 all CUDA_HOME="${cuda_home_cur}" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="${REPO_ROOT}/vcomm_pool"
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/lib/libvcomm_pg_hook.so
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+      cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
     fi
     cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
     cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${REPO_ROOT}/scripts/h20_32gpu/"*.sh /opt/vcomm/scripts/h20_32gpu/ 2>/dev/null || true
     cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py /opt/vcomm/benchmarks/h20_32gpu/ 2>/dev/null || true
   fi
 
-  # 2. Ensure Ant_AMem (+ PyTorch 2.10/2.11 symbol shim) is built locally
-  if [ ! -f "${bundle}/amem/libamem_nccl.so.1" ] || \
-     [ ! -f "${bundle}/amem/libnccl.so.2" ] || \
-     [ ! -f "${bundle}/amem/libamem_torch_compat.so" ] || \
-     { [ "${need_upstream}" = "1" ] && [ ! -f "${bundle}/upstream_nccl/libnccl.so.2.32.7" ]; }; then
-    echo ">>> [BUILD] Ensuring Ant_AMem baseline is compiled into ${bundle}/amem ..."
-    local bflag="--amem-only"
-    [ "${need_upstream}" = "1" ] && bflag=""
+  # 2. Ensure Upstream_NCCL_232 (and optional Ant_AMem if explicitly requested) is built locally
+  local missing_up=0 missing_amem=0
+  if [ "${need_upstream}" = "1" ] && [ ! -f "${bundle}/upstream_nccl/libnccl.so.2.32.7" ]; then
+    missing_up=1
+  fi
+  if [ "${need_amem}" = "1" ] && { [ ! -f "${bundle}/amem/libamem_nccl.so.1" ] || [ ! -f "${bundle}/amem/libnccl.so.2" ] || [ ! -f "${bundle}/amem/libamem_torch_compat.so" ]; }; then
+    missing_amem=1
+  fi
+  if [ "${missing_up}" = "1" ] || [ "${missing_amem}" = "1" ]; then
+    local bflag="--upstream-only"
+    if [ "${missing_amem}" = "1" ] && [ "${missing_up}" = "1" ]; then
+      bflag=""
+    elif [ "${missing_amem}" = "1" ]; then
+      bflag="--amem-only"
+    fi
+    echo ">>> [BUILD] Ensuring baseline (${bflag:-all}) is compiled into ${bundle} ..."
     CUDA_HOME="${cuda_home_cur}" GPU_ARCH=sm_90 BASELINE_BUNDLE_DIR="${bundle}" \
       bash "${SCRIPT_DIR}/build_optional_baselines.sh" ${bflag}
   fi
@@ -185,16 +215,20 @@ if [ "${1:-}" = "--torchrun" ]; then
   MASTER_ADDR="${3:-${MY_IP}}"
   shift $(( $# >= 3 ? 3 : $# )) || true
 
-  INCLUDE_UPSTREAM="${INCLUDE_UPSTREAM:-0}"
+  INCLUDE_UPSTREAM="${INCLUDE_UPSTREAM:-1}"
+  INCLUDE_AMEM="${INCLUDE_AMEM:-0}"
   GROUPS_FILTER="${GROUPS:-all}"
+  EXPLICIT_SYSTEMS="${SYSTEMS:-}"
   for arg in "$@"; do
     case "${arg}" in
       --include-upstream) INCLUDE_UPSTREAM=1 ;;
+      --include-amem)     INCLUDE_AMEM=1 ;;
+      --systems=*)        EXPLICIT_SYSTEMS="${arg#*=}" ;;
       --groups=*)         GROUPS_FILTER="${arg#*=}" ;;
     esac
   done
 
-  GPUS_PER_NODE="${GPUS_PER_NODE:-$(nvidia-smi -L 2>/dev/null | wc -l | tr -d ' ')}"
+  GPUS_PER_NODE="${GPUS_PER_NODE:-$(ls -1 /dev/nvidia[0-9]* 2>/dev/null | grep -E '^/dev/nvidia[0-9]+$' | wc -l | tr -d ' ' || true)}"
   [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
   WORLD_SIZE=$(( NUM_NODES * GPUS_PER_NODE ))
 
@@ -209,13 +243,36 @@ if [ "${1:-}" = "--torchrun" ]; then
   BASE_PORT="${BASE_PORT:-29540}"
   BUNDLE="${BASELINE_BUNDLE_DIR:-/opt/vcomm_baselines}"
 
-  ensure_local_vcomm_and_amem "${INCLUDE_UPSTREAM}"
+  if [ -n "${EXPLICIT_SYSTEMS}" ]; then
+    IFS=',' read -r -a SYSTEMS_ARR <<< "${EXPLICIT_SYSTEMS}"
+    INCLUDE_UPSTREAM=0
+    INCLUDE_AMEM=0
+    for s in "${SYSTEMS_ARR[@]}"; do
+      [ "${s}" = "Upstream_NCCL_232" ] && INCLUDE_UPSTREAM=1
+      [ "${s}" = "Ant_AMem" ] && INCLUDE_AMEM=1
+    done
+  else
+    SYSTEMS_ARR=()
+    [ "${INCLUDE_AMEM}" = "1" ] && SYSTEMS_ARR+=("Ant_AMem")
+    [ "${INCLUDE_UPSTREAM}" = "1" ] && SYSTEMS_ARR+=("Upstream_NCCL_232")
+    SYSTEMS_ARR+=("VComm")
+  fi
+
+  ensure_local_vcomm_and_baselines "${INCLUDE_UPSTREAM}" "${INCLUDE_AMEM}"
 
   RUN_JSON_DIR="${VCOMM_OUT_DIR}/logs/amem_vs_vcomm/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
   mkdir -p "${RUN_JSON_DIR}"
 
+  REAL_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
+  NODE_HOST_OVR="${VCOMM_HOSTNAME_OVERRIDE:-${REAL_HOST}-node${NODE_RANK}}"
   CLEAN_LD="$(echo "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | grep -vE '(/opt/vcomm|vcomm_nccl|vcomm_pool)' | paste -sd: - || true)"
   SYS_PRELOAD="$(echo "${LD_PRELOAD:-}" | tr ',:' '\n' | grep -vE '(^$|libvcomm|libnccl|libamem|torch_memory_saver)' | paste -sd: - || true)"
+  SHIM_SO=""
+  [ -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] && SHIM_SO="/opt/vcomm/lib/libvcomm_hostname_shim.so"
+  BASE_PRELOAD=""
+  for _p in "${SYS_PRELOAD}" "${SHIM_SO}"; do
+    [ -n "${_p}" ] && BASE_PRELOAD="${BASE_PRELOAD:+${BASE_PRELOAD}:}${_p}"
+  done
   CUDA_LIB="${CUDA_HOME:-/usr/local/cuda}/lib64"
 
   COMMON_NET_ENV=(
@@ -223,6 +280,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     "PYTHONUNBUFFERED=1"
     "PYTHONDONTWRITEBYTECODE=1"
     "EP_SUPPRESS_NCCL_CHECK=1"
+    "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
     "NCCL_CUMEM_ENABLE=1"
     "NCCL_NET_GDR_LEVEL=SYS"
     "NCCL_NET_PLUGIN=none"
@@ -242,7 +300,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     "NVSHMEM_IB_GID_INDEX=${DET_GID}"
     "NVSHMEM_IB_ENABLE_IBGDA=1"
     "NVSHMEM_IB_TRAFFIC_CLASS=${NVSHMEM_IB_TRAFFIC_CLASS:-160}"
-    "NVSHMEM_ENABLE_NIC_PE_MAPPING=1"
+    "NVSHMEM_ENABLE_NIC_PE_MAPPING=${VCOMM_NVSHMEM_NIC_PE_MAPPING:-0}"
     "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=${SOCK_IF}"
     "PYTORCH_CUDA_ALLOC_CONF="
     "SLIME_ENABLE_EXPANDABLE_SEGMENTS=0"
@@ -261,14 +319,10 @@ if [ "${1:-}" = "--torchrun" ]; then
     "deepep:G3_DeepEP:G3_${TAG}_DeepEP"
     "mix:G4_All_Mix:G4_${TAG}_All_Mix"
   )
-  SYSTEMS=("Ant_AMem" "VComm")
-  if [ "${INCLUDE_UPSTREAM}" = "1" ]; then
-    SYSTEMS=("Ant_AMem" "Upstream_NCCL_232" "VComm")
-  fi
 
   echo "================================================================================"
-  echo "  4-Memory-Type Reclamation Benchmark (torchrun): Ant_AMem vs VComm"
-  echo "  Cluster : ${NUM_NODES}x${GPUS_PER_NODE} = ${WORLD_SIZE} H20 GPUs | NodeRank=${NODE_RANK} | Master=${MASTER_ADDR}"
+  echo "  4-Memory-Type Reclamation Benchmark (torchrun): ${SYSTEMS_ARR[*]}"
+  echo "  Cluster : ${NUM_NODES}x${GPUS_PER_NODE} = ${WORLD_SIZE} H20 GPUs | NodeRank=${NODE_RANK} (${NODE_HOST_OVR}) | Master=${MASTER_ADDR}"
   echo "  Config  : NCCL=${NCCL_CHANNELS}ch | DeepEP NVL=${DEEPEP_NVL_MB}MB + RDMA=${DEEPEP_RDMA_MB}MB | Iters=${ITERS}"
   echo "================================================================================"
 
@@ -279,10 +333,11 @@ if [ "${1:-}" = "--torchrun" ]; then
     if [ "${GROUPS_FILTER}" != "all" ] && [[ ",${GROUPS_FILTER,,}," != *",${SHORT_K},"* ]] && [[ ",${GROUPS_FILTER,,}," != *",${GID,,},"* ]]; then
       continue
     fi
-    for SYS_NAME in "${SYSTEMS[@]}"; do
+    for SYS_NAME in "${SYSTEMS_ARR[@]}"; do
       RUN_SEQ=$(( RUN_SEQ + 1 ))
       PORT=$(( PORT + 1 ))
-      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
+      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+      rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true
 
       JSON_OUT="${RUN_JSON_DIR}/${DISP_ID}_${SYS_NAME}.json"
       ST_OUT="${RUN_JSON_DIR}/${DISP_ID}_${SYS_NAME}.status"
@@ -292,7 +347,7 @@ if [ "${1:-}" = "--torchrun" ]; then
       TLIM=900
       if [ "${SYS_NAME}" = "Ant_AMem" ]; then
         TLIM="${AMEM_TIMEOUT}"
-        AMEM_PRE="${SYS_PRELOAD:+${SYS_PRELOAD}:}${BUNDLE}/amem/libamem_nccl.so.1:${BUNDLE}/amem/libnccl.so.2"
+        AMEM_PRE="${BASE_PRELOAD:+${BASE_PRELOAD}:}${BUNDLE}/amem/libamem_nccl.so.1:${BUNDLE}/amem/libnccl.so.2"
         if [ -f "${BUNDLE}/amem/libamem_torch_compat.so" ]; then
           AMEM_PRE="${AMEM_PRE}:${BUNDLE}/amem/libamem_torch_compat.so"
         fi
@@ -310,7 +365,7 @@ if [ "${1:-}" = "--torchrun" ]; then
         )
       elif [ "${SYS_NAME}" = "Upstream_NCCL_232" ]; then
         SYS_ENV+=(
-          "LD_PRELOAD=${SYS_PRELOAD:+${SYS_PRELOAD}:}/opt/vcomm/lib/libvcomm_pg_hook.so:${BUNDLE}/upstream_nccl/libnccl.so.2.32.7"
+          "LD_PRELOAD=${BASE_PRELOAD:+${BASE_PRELOAD}:}/opt/vcomm/lib/libvcomm_pg_hook.so:${BUNDLE}/upstream_nccl/libnccl.so.2.32.7"
           "LD_LIBRARY_PATH=${BUNDLE}/upstream_nccl:${CUDA_LIB}${CLEAN_LD:+:${CLEAN_LD}}"
           "VLLM_NCCL_SO_PATH=${BUNDLE}/upstream_nccl/libnccl.so.2.32.7"
           "VCOMM_AUTOLOAD=0"
@@ -319,7 +374,7 @@ if [ "${1:-}" = "--torchrun" ]; then
         )
       else
         SYS_ENV+=(
-          "LD_PRELOAD=${SYS_PRELOAD:+${SYS_PRELOAD}:}/opt/vcomm/lib/libvcomm_pg_hook.so:/opt/vcomm/lib/libnccl.so.2.32.7"
+          "LD_PRELOAD=${BASE_PRELOAD:+${BASE_PRELOAD}:}/opt/vcomm/lib/libvcomm_pg_hook.so:/opt/vcomm/lib/libnccl.so.2.32.7"
           "LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_LIB}${CLEAN_LD:+:${CLEAN_LD}}"
           "VLLM_NCCL_SO_PATH=/opt/vcomm/lib/libnccl.so.2.32.7"
           "VCOMM_AUTOLOAD=1"
@@ -363,13 +418,13 @@ if [ "${1:-}" = "--torchrun" ]; then
         echo "  [WARN] ${DISP_ID} | ${SYS_NAME} exited with rc=${RC}"
       fi
 
-      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker >/dev/null 2>&1 || true
+      bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
       sleep 3
     done
   done
 
   if [ "${NODE_RANK}" = "0" ]; then
-    SYS_CSV="$(IFS=,; echo "${SYSTEMS[*]}")"
+    SYS_CSV="$(IFS=,; echo "${SYSTEMS_ARR[*]}")"
     VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_amem_vs_vcomm.py" \
       --num-nodes "${NUM_NODES}" \
       --gpus-per-node "${GPUS_PER_NODE}" \
@@ -386,21 +441,23 @@ fi
 # ==============================================================================
 export MASTER_IP="${MASTER_IP:-${MY_IP}}"
 NUM_NODES_CUR="${NUM_NODES:-4}"
-NEED_UP=0
+NEED_UP=1
+NEED_AMEM="${INCLUDE_AMEM:-0}"
 for ((i = 1; i <= $#; i++)); do
   arg="${!i}"
   case "${arg}" in
     --num-nodes=*)      NUM_NODES_CUR="${arg#*=}" ;;
     --num-nodes)        j=$(( i + 1 )); [ "${j}" -le "$#" ] && NUM_NODES_CUR="${!j}" ;;
     --include-upstream) NEED_UP=1 ;;
+    --include-amem)     NEED_AMEM=1 ;;
   esac
 done
 export NUM_NODES="${NUM_NODES_CUR}"
 
-ensure_local_vcomm_and_amem "${NEED_UP}"
+ensure_local_vcomm_and_baselines "${NEED_UP}" "${NEED_AMEM}"
 
 echo "========================================================================"
-echo ">>> 4x8 H20 (32 GPUs) 4-Memory-Type Reclamation: Ant_AMem vs VComm"
+echo ">>> 4x8 H20 (32 GPUs) 4-Memory-Type Reclamation: Upstream_NCCL_232 vs VComm"
 echo ">>> Cluster : NUM_NODES=${NUM_NODES}, MASTER_IP=${MASTER_IP}"
 echo ">>> Targets : 1) P2P  2) RDMA_Buffer  3) DeepEP  4) All_Mix"
 if [ "${NUM_NODES}" -gt 1 ]; then
@@ -443,5 +500,5 @@ PY
   sleep 2
 fi
 
-echo "=== [2/2] Running 4-Memory-Type Ant_AMem vs VComm Evaluation ==="
+echo "=== [2/2] Running 4-Memory-Type Reclamation Evaluation ==="
 exec python3 "${SCRIPT_DIR}/run_amem_vs_vcomm.py" "$@"

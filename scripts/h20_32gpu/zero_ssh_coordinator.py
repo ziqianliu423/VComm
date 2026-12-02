@@ -345,6 +345,9 @@ def execute_worker_task(task: Dict[str, Any], hw_profile: Dict[str, Any], node_r
         return {"ok": True, "node_rank": node_rank, "profile": hw_profile}
 
     if kind == "single":
+        if base_env.get("VCOMM_UNIQUE_HOSTNAME", "1") != "0" and not base_env.get("VCOMM_HOSTNAME_OVERRIDE"):
+            h_base = (hw_profile.get("hostname", "node") or "node").split(".")[0]
+            base_env["VCOMM_HOSTNAME_OVERRIDE"] = f"{h_base}-node{node_rank}"
         argv = list(task["argv"])
         res = _execute_single_proc(argv, base_env, cwd, timeout_sec)
         res["node_rank"] = node_rank
@@ -374,6 +377,9 @@ def execute_worker_task(task: Dict[str, Any], hw_profile: Dict[str, Any], node_r
             env_r["NODE_RANK"] = str(node_rank)
             env_r["MASTER_ADDR"] = master_addr
             env_r["MASTER_PORT"] = str(master_port)
+            if env_r.get("VCOMM_UNIQUE_HOSTNAME", "1") != "0" and not env_r.get("VCOMM_HOSTNAME_OVERRIDE"):
+                h_base = (hw_profile.get("hostname", "node") or "node").split(".")[0]
+                env_r["VCOMM_HOSTNAME_OVERRIDE"] = f"{h_base}-node{node_rank}"
             if env_r.get("AMEM_ENABLE") == "1":
                 try:
                     base_gid = int(env_r.get("AMEM_GROUPID", "200") or "200")

@@ -21,9 +21,11 @@
 set -uo pipefail
 
 KEEP_WORKER=0
+KEEP_RAY="${VCOMM_KEEP_RAY:-0}"
 for arg in "$@"; do
   case "${arg}" in
     --keep-worker) KEEP_WORKER=1 ;;
+    --keep-ray)    KEEP_RAY=1 ;;
   esac
 done
 
@@ -81,7 +83,10 @@ for proc_dir in /proc/[0-9]*; do
   # 2) 按无锁 comm 名称匹配已知残留守护/计算进程
   match_comm=0
   case "${comm}" in
-    raylet|gcs_server|plasma_store|torchrun|pt_main_thread|nccl*|vllm*|sglang*)
+    raylet|gcs_server|plasma_store|redis-server|dashboard*|runtime_env*|log_monitor)
+      [ "${KEEP_RAY}" = "1" ] || match_comm=1
+      ;;
+    torchrun|pt_main_thread|nccl*|vllm*|sglang*)
       match_comm=1
       ;;
     python|python3|python3.*)
@@ -92,6 +97,12 @@ for proc_dir in /proc/[0-9]*; do
         cmdline="$(timeout -k 1 1 tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
         if [ "${KEEP_WORKER}" = "1" ] && [[ "${cmdline}" == *"zero_ssh_coordinator.py worker"* ]]; then
           match_comm=0
+        elif [ "${KEEP_RAY}" = "1" ] && [[ "${cmdline}" =~ (ray/core/src/ray|dashboard_agent|runtime_env_agent|log_monitor|ray_32gpu_dispatch|run_32gpu_all|h20_oneclick) ]]; then
+          match_comm=0
+        elif [ "${KEEP_RAY}" = "1" ]; then
+          if [[ "${cmdline}" =~ (zero_ssh_coordinator|eval_|bench_|run_amem|run_vcomm|gpu_guard_holder|vllm|sglang|torchrun) ]]; then
+            match_comm=1
+          fi
         elif [[ "${cmdline}" =~ (zero_ssh_coordinator|eval_|bench_|run_amem|run_vcomm|gpu_guard_holder|ray|vllm|sglang|slime|torchrun|multiprocessing) ]]; then
           match_comm=1
         fi

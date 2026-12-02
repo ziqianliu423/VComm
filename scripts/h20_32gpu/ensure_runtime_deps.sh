@@ -199,8 +199,12 @@ detect_cuda_home() {
 }
 
 detect_gpu_arch_dot() {
-  if [ -n "${TORCH_CUDA_ARCH_LIST:-}" ]; then
-    echo "${TORCH_CUDA_ARCH_LIST}"
+  # Explicit VComm override wins; NEVER blindly inherit NGC container's multi-arch
+  # `TORCH_CUDA_ARCH_LIST="7.5 8.0 8.6 9.0 10.0 12.0+PTX"` because DeepEP's Hopper
+  # PTX kernels (`intranode.cu`/`internode.cu`/`internode_ll.cu`) fail under nvcc
+  # when compiled for sm_75 / sm_86 / sm_120!
+  if [ -n "${VCOMM_CUDA_ARCH_LIST:-}" ]; then
+    echo "${VCOMM_CUDA_ARCH_LIST}"
     return 0
   fi
   local cc=""
@@ -209,9 +213,23 @@ detect_gpu_arch_dot() {
   fi
   if [[ "${cc}" =~ ^[0-9]+\.[0-9]+$ ]]; then
     echo "${cc}"
-  else
-    echo "9.0"
+    return 0
   fi
+  cc="$("${PY_BIN}" -c 'import torch; print("%d.%d" % torch.cuda.get_device_capability(0)) if torch.cuda.is_available() else None' 2>/dev/null || true)"
+  if [[ "${cc}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "${cc}"
+    return 0
+  fi
+  if [[ "${GPU_ARCH:-}" =~ ^sm_([0-9]{2,3})a?$ ]]; then
+    local sm_num="${BASH_REMATCH[1]}"
+    echo "${sm_num%?}.${sm_num: -1}"
+    return 0
+  fi
+  if [[ "${TORCH_CUDA_ARCH_LIST:-}" =~ ^[0-9]+\.[0-9]+a?$ ]]; then
+    echo "${TORCH_CUDA_ARCH_LIST%a}"
+    return 0
+  fi
+  echo "9.0"
 }
 
 ensure_cpp_ext_headers() {
@@ -770,8 +788,8 @@ build_deepep_tree() {
       || "${PY_BIN}" -m pip install --no-build-isolation --no-deps -e .
   ) > "${BUILD_LOG}" 2>&1 || {
     echo "[DEPS-WARN] DeepEP build failed for ${src_dir}; compiler error summary:" >&2
-    grep -E 'error:|error [A-Z]+[0-9]+|fatal error|No such file or directory|undefined reference|FAILED:|nvcc fatal|Killed' \
-      "${BUILD_LOG}" | grep -v 'Error compiling objects' | head -n 30 >&2 || tail -n 35 "${BUILD_LOG}" >&2 || true
+    grep -E 'error[[:space:]]*:|error [A-Z]+[0-9]+|fatal([[:space:]]+error)?[[:space:]]*:|No such file or directory|undefined reference|nvcc fatal|ptxas .*error|Killed' \
+      "${BUILD_LOG}" | grep -Ev 'Error compiling objects|subprocess-exited-with-error' | head -n 30 >&2 || tail -n 35 "${BUILD_LOG}" >&2 || true
     return 1
   }
 

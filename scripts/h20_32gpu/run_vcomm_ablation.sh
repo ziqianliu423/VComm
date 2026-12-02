@@ -207,6 +207,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     "NCCL_TUNER_PLUGIN=none"
     "NCCL_ENV_PLUGIN=none"
     "NCCL_MNNVL_ENABLE=0"
+    "NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-1}"
     "NCCL_NVLS_ENABLE=${NVLS_ENABLE}"
     "NCCL_BUFFSIZE=4194304"
     "NCCL_MIN_NCHANNELS=${NCCL_CHANNELS}"
@@ -248,12 +249,17 @@ if [ "${1:-}" = "--torchrun" ]; then
   echo "================================================================================"
 
   PORT="${BASE_PORT}"
+  ABLATION_TIMEOUT="${ABLATION_TIMEOUT:-${BENCH_TIMEOUT:-60}}"
+  ABLATION_CONFIGS_FILTER="${ABLATION_CONFIGS:-all}"
   for spec in "${CONFIG_SPECS[@]}"; do
     IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 N_IT <<< "${spec}"
+    if [ "${ABLATION_CONFIGS_FILTER}" != "all" ] && [[ ",${ABLATION_CONFIGS_FILTER}," != *",${CFG},"* ]]; then
+      continue
+    fi
     bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
-    rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* 2>/dev/null || true
+    rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* "${RUN_DIR}/${CFG}.json" "${RUN_DIR}/${CFG}.status" 2>/dev/null || true
     echo ""
-    echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) ep_bar2=${EP_BAR2} iters=${N_IT} port=${PORT} ..."
+    echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) ep_bar2=${EP_BAR2} iters=${N_IT} port=${PORT} timeout=${ABLATION_TIMEOUT}s ..."
     CFG_ENV=(
       "${COMMON_ENV[@]}"
       "VCOMM_POOL_OPT_CTRL_COMPACT=${OPT1}"
@@ -271,7 +277,8 @@ if [ "${1:-}" = "--torchrun" ]; then
       "--out-json=${RUN_DIR}/${CFG}.json"
     )
     W_ARGS+=(${EXTRA_WORKER_ARGS[@]+"${EXTRA_WORKER_ARGS[@]}"})
-    env "${CFG_ENV[@]}" torchrun \
+    set +e
+    timeout -k 5 "${ABLATION_TIMEOUT}" env "${CFG_ENV[@]}" torchrun \
       --nnodes="${NUM_NODES}" \
       --nproc_per_node="${GPUS_PER_NODE}" \
       --node_rank="${NODE_RANK}" \
@@ -279,6 +286,30 @@ if [ "${1:-}" = "--torchrun" ]; then
       --master_port="${PORT}" \
       "${REPO_ROOT}/benchmarks/h20_32gpu/eval_vcomm_ablation.py" \
       "${W_ARGS[@]}" 2>&1 | tee "${RUN_DIR}/${CFG}.log"
+    RC="${PIPESTATUS[0]}"
+    set -e
+    if [ "${RC}" = "124" ] || [ "${RC}" = "137" ]; then
+      echo "DEADLOCK_TIMEOUT" > "${RUN_DIR}/${CFG}.status"
+      echo "  [WARN] ${CFG} timed out after ${ABLATION_TIMEOUT}s -> DEADLOCK_TIMEOUT"
+    elif [ "${RC}" != "0" ] && [ ! -f "${RUN_DIR}/${CFG}.json" ]; then
+      echo "ERROR" > "${RUN_DIR}/${CFG}.status"
+      echo "  [WARN] ${CFG} exited with rc=${RC} -> ERROR"
+    fi
+    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+    if [ "${NODE_RANK}" = "0" ]; then
+      VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_vcomm_ablation.py" \
+        --num-nodes "${NUM_NODES}" \
+        --gpus-per-node "${GPUS_PER_NODE}" \
+        --iters "${ITERS}" \
+        --base-iters "${BASE_ITERS}" \
+        --nccl-channels "${NCCL_CHANNELS}" \
+        --nvls-enable "${NVLS_ENABLE}" \
+        --nvl-mb "${DEEPEP_NVL_MB}" \
+        --rdma-mb "${DEEPEP_RDMA_MB}" \
+        --deepep-backend "${DEEPEP_BACKEND}" \
+        --out-dir "${VCOMM_OUT_DIR}" \
+        --summarize-json-dir "${RUN_DIR}" >/dev/null 2>&1 || true
+    fi
     PORT=$(( PORT + 1 ))
     sleep 2
   done

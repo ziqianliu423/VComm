@@ -444,21 +444,67 @@ def main() -> None:
         ws_seen = args.num_nodes * args.gpus_per_node
         nn_seen = args.num_nodes
         backend_seen = args.deepep_backend
-        for cfg_id, _, _, opt2, _, opt4, _ in selected:
+        for cfg_id, lbl, opt1, opt2, opt3, opt4, _ in selected:
             jp = jdir / f"{cfg_id}.json"
-            if not jp.is_file():
-                continue
-            rec = json.loads(jp.read_text(encoding="utf-8"))
-            ws_seen = int(rec.get("world_size", ws_seen))
-            nn_seen = int(rec.get("num_nodes", nn_seen))
-            backend_seen = str(rec.get("deepep_backend", backend_seen))
-            log_p = jdir / f"{cfg_id}.log"
-            if log_p.is_file():
-                samps = parse_prof_lines(log_p.read_text(encoding="utf-8", errors="ignore"))
-                n_it = args.base_iters if opt2 == 0 else args.iters
-                prof = aggregate_prof_steady(samps, n_it, int(rec.get("tracked_comms", 10)), opt4)
-                rec.update(prof)
-            records.append(rec)
+            stp = jdir / f"{cfg_id}.status"
+            if jp.is_file():
+                rec = json.loads(jp.read_text(encoding="utf-8"))
+                ws_seen = int(rec.get("world_size", ws_seen))
+                nn_seen = int(rec.get("num_nodes", nn_seen))
+                backend_seen = str(rec.get("deepep_backend", backend_seen))
+                log_p = jdir / f"{cfg_id}.log"
+                if log_p.is_file():
+                    samps = parse_prof_lines(log_p.read_text(encoding="utf-8", errors="ignore"))
+                    n_it = args.base_iters if opt2 == 0 else args.iters
+                    prof = aggregate_prof_steady(samps, n_it, int(rec.get("tracked_comms", 10)), opt4)
+                    rec.update(prof)
+                records.append(rec)
+            elif stp.is_file():
+                st_str = stp.read_text(encoding="utf-8").strip() or "ERROR"
+                records.append(
+                    {
+                        "config": cfg_id,
+                        "label": lbl,
+                        "opt1_compact": opt1,
+                        "opt2_superslab": opt2,
+                        "opt3_umbrella": opt3,
+                        "opt4_batch": opt4,
+                        "world_size": ws_seen,
+                        "num_nodes": nn_seen,
+                        "nccl_groups": 0,
+                        "deepep_backend": backend_seen,
+                        "nvl_mb": min(args.nvl_mb, 2040),
+                        "rdma_mb": min(args.rdma_mb, 2040),
+                        "active_hbm_mb": -1.0,
+                        "nccl_hbm_mb": -1.0,
+                        "deepep_hbm_mb": -1.0,
+                        "reclaimed_mb": -1.0,
+                        "reclaim_pct": 0.0,
+                        "residual_mb": -1.0,
+                        "host_backup_kb": -1.0,
+                        "nccl_susp_ms": -1.0,
+                        "nccl_res_ms": -1.0,
+                        "deepep_susp_ms": -1.0,
+                        "deepep_res_ms": -1.0,
+                        "ep_local_ms": -1.0,
+                        "ep_barrier1_ms": -1.0,
+                        "ep_peers_ms": -1.0,
+                        "ep_barrier2_ms": -1.0,
+                        "suspend_ms": -1.0,
+                        "resume_ms": -1.0,
+                        "total_ms": -1.0,
+                        "p99_total_ms": -1.0,
+                        "eff_bw_gibs": 0.0,
+                        "graph_pass": 0,
+                        "nccl_ok": 0,
+                        "deepep_ok": 0,
+                        "va_invariant": 0,
+                        "rkey_invariant": 0,
+                        "status": st_str,
+                    }
+                )
+        if not records:
+            return
         finalize_and_report(
             records,
             out_dir=out_root,

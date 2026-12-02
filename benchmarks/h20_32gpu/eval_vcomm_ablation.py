@@ -260,9 +260,22 @@ def build_complex_mixed_setting_groups(
         specs.append(("dp_attn_rdma", "hybrid_rdma_p2p", "fsdp_rs_ag_ar", _partition_ranks(world_size, dp_size, stride=tp4)))
 
         # 9. Cross-Node MoE Expert Parallel Full-Mesh AlltoAll (Hybrid RDMA + P2P AlltoAll!)
-        ep_size = min(16, world_size) if world_size >= 32 else min(8, world_size)
-        ep_stride = max(1, world_size // ep_size)
-        specs.append(("ep_moe_hybrid", "hybrid_rdma_p2p", "moe_alltoall_ar", _partition_ranks(world_size, ep_size, stride=ep_stride)))
+        if num_nodes >= 4 and local_world_size >= 8 and (local_world_size % 2 == 0):
+            ep_parts: List[List[int]] = []
+            half_l = local_world_size // 2
+            for n_base in range(0, num_nodes, 4):
+                n_chunk = list(range(n_base, min(num_nodes, n_base + 4)))
+                for b in (0, half_l):
+                    for off in range(0, half_l, 2):
+                        pair = (b + off, b + off + 1)
+                        if half_l == 4:
+                            pair = (b + (0 if off == 0 else 1), b + (2 if off == 0 else 3))
+                        ep_parts.append([nd * local_world_size + g for nd in n_chunk for g in pair])
+        else:
+            ep_size = min(8, world_size)
+            ep_stride = max(1, world_size // ep_size)
+            ep_parts = _partition_ranks(world_size, ep_size, stride=ep_stride)
+        specs.append(("ep_moe_hybrid", "hybrid_rdma_p2p", "moe_alltoall_ar", ep_parts))
 
         # 10. Colocated RL Weight-Sync Communicator (Full-Cluster Broadcast + AllReduce + Ring P2P)
         specs.append(("rl_wsync_bcast", "hybrid_rdma_p2p", "wsync_bcast_ar", [list(range(world_size))]))
@@ -377,6 +390,17 @@ def warmup_complex_nccl_groups(
             del ag_in, ag_out
 
         if g.pattern in ("p2p_tp_a2a", "moe_alltoall_ar"):
+            for step in range(1, gsz):
+                d_r = grp_ranks[(pos + step) % gsz]
+                s_r = grp_ranks[(pos - step) % gsz]
+                reqs_s = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, p2p_send, d_r, group=pg),
+                        dist.P2POp(dist.irecv, p2p_recv, s_r, group=pg),
+                    ]
+                )
+                for rq in reqs_s:
+                    rq.wait()
             a2a_in = torch.ones((gsz * 16384,), dtype=torch.float32, device=device)
             a2a_out = torch.empty_like(a2a_in)
             dist.all_to_all_single(a2a_out, a2a_in, group=pg)
@@ -796,6 +820,7 @@ def main() -> None:
     os.environ["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = str(ep_final_bar)
     os.environ.setdefault("VCOMM_POOL_STATEFUL_RESIDENT_MB", "0")
     os.environ.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
+    os.environ.setdefault("NCCL_PXN_DISABLE", "1")
 
     # Install DeepEP hook BEFORE importing deep_ep
     from vcomm.deepep_hook import enable_deepep_hook

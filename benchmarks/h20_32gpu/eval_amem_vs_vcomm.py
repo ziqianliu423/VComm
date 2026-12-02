@@ -199,9 +199,24 @@ def build_nccl_groups_for_category(
                 specs.append(("edp_rdma_xrail", "pure_rdma", "rdma_pp_a2a", _staggered_cross_node_partitions(num_nodes, local_world_size, shift_step=1)))
             dp_size = max(2, world_size // max(1, tp4))
             specs.append(("dp_attn_rdma", "hybrid_rdma_p2p", "fsdp_rs_ag_ar", _partition_ranks(world_size, dp_size, stride=tp4)))
-            ep_size = min(16, world_size) if world_size >= 32 else min(8, world_size)
-            ep_stride = max(1, world_size // ep_size)
-            specs.append(("ep_moe_hybrid", "hybrid_rdma_p2p", "moe_alltoall_ar", _partition_ranks(world_size, ep_size, stride=ep_stride)))
+            if num_nodes >= 4 and local_world_size >= 8 and (local_world_size % 2 == 0):
+                # 8-GPU Hybrid (2 intra-node NVLink peers x 4 nodes) across all 4 nodes:
+                # orthogonal to dp_attn_rdma & tp_intra4, avoids >128 concurrent TCP SYN backlog overflow
+                ep_parts: List[List[int]] = []
+                half_l = local_world_size // 2
+                for n_base in range(0, num_nodes, 4):
+                    n_chunk = list(range(n_base, min(num_nodes, n_base + 4)))
+                    for b in (0, half_l):
+                        for off in range(0, half_l, 2):
+                            pair = (b + off, b + off + 1) if (b + off + 2 > half_l) else (b + off, b + off + 2)
+                            if half_l == 4:
+                                pair = (b + (0 if off == 0 else 1), b + (2 if off == 0 else 3))
+                            ep_parts.append([nd * local_world_size + g for nd in n_chunk for g in pair])
+            else:
+                ep_size = min(8, world_size)
+                ep_stride = max(1, world_size // ep_size)
+                ep_parts = _partition_ranks(world_size, ep_size, stride=ep_stride)
+            specs.append(("ep_moe_hybrid", "hybrid_rdma_p2p", "moe_alltoall_ar", ep_parts))
             specs.append(("rl_wsync_bcast", "hybrid_rdma_p2p", "wsync_bcast_ar", [list(range(world_size))]))
         else:
             if world_size >= 4:
@@ -227,6 +242,8 @@ def build_nccl_groups_for_category(
 
 def warmup_nccl_groups(my_groups: List[CommGroupSpec], rank: int, device: Any) -> None:
     """Materialize every NCCL protocol (LL/LL128/SIMPLE) and transport channel (NVLink P2P / RoCEv2 RDMA)."""
+    os.environ.setdefault("NCCL_PXN_DISABLE", "1")
+
     import torch
     import torch.distributed as dist
 
@@ -303,6 +320,17 @@ def warmup_nccl_groups(my_groups: List[CommGroupSpec], rank: int, device: Any) -
             del ag_in, ag_out
 
         if g.pattern in ("p2p_tp_a2a", "moe_alltoall_ar"):
+            for step in range(1, gsz):
+                d_r = grp_ranks[(pos + step) % gsz]
+                s_r = grp_ranks[(pos - step) % gsz]
+                reqs_s = dist.batch_isend_irecv(
+                    [
+                        dist.P2POp(dist.isend, p2p_send, d_r, group=pg),
+                        dist.P2POp(dist.irecv, p2p_recv, s_r, group=pg),
+                    ]
+                )
+                for rq in reqs_s:
+                    rq.wait()
             a2a_in = torch.ones((gsz * 32768,), dtype=torch.float32, device=device)
             a2a_out = torch.empty_like(a2a_in)
             dist.all_to_all_single(a2a_out, a2a_in, group=pg)
@@ -602,6 +630,8 @@ def capture_nccl_graph(
     nccl_groups: List[CommGroupSpec],
     device: Any,
 ) -> Tuple[Optional[Any], Optional[Any], Optional[Any], float]:
+    os.environ.setdefault("NCCL_PXN_DISABLE", "1")
+
     import torch
     import torch.distributed as dist
 
@@ -682,6 +712,8 @@ def main() -> None:
             # Prevent PyTorch expandable_segments from calling cuMemCreate and colliding with AMem!
             os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
             os.environ.pop("PYTORCH_HIP_ALLOC_CONF", None)
+
+    os.environ.setdefault("NCCL_PXN_DISABLE", "1")
 
     import torch
     import torch.distributed as dist

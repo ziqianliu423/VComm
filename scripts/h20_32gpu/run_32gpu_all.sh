@@ -517,7 +517,7 @@ run_ray_preflight_all_nodes() {
   local sync_git="${SYNC_GIT:-0}"
   local force_rebuild="${FORCE_REBUILD:-0}"
   echo ">>> [PREFLIGHT] 并行校验全部 ${num_nodes} 台节点的最新编译产物与 Upstream NCCL 2.32.7 ..."
-  python3 - "${ray_addr}" "${REPO_ROOT}" "${sync_git}" "${force_rebuild}" <<'PY'
+  env -u LD_PRELOAD VCOMM_AUTOLOAD=0 python3 - "${ray_addr}" "${REPO_ROOT}" "${sync_git}" "${force_rebuild}" <<'PY'
 import os, subprocess, sys, ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -663,7 +663,7 @@ dispatch_ray_torchrun() {
   local mode_prefix="$8"
   shift 8 || true
 
-  python3 - "${suite_lbl}" "${master_ip}" "${ray_port}" "${num_nodes}" "${gpus_per_node}" "${out_dir}" "${REPO_ROOT}" "${script_rel}" "${mode_prefix}" "$@" <<'PY'
+  env -u LD_PRELOAD VCOMM_AUTOLOAD=0 python3 - "${suite_lbl}" "${master_ip}" "${ray_port}" "${num_nodes}" "${gpus_per_node}" "${out_dir}" "${REPO_ROOT}" "${script_rel}" "${mode_prefix}" "$@" <<'PY'
 import os, socket, subprocess, sys, ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -771,8 +771,12 @@ for r in w_res:
         print(f"\n  [ERROR] Worker NodeRank={r['node_rank']} ({r['ip']}) tail ({r['log']}):\n{r['tail']}", flush=True)
 
 if failed:
-    sys.exit(f"[{suite_lbl}] FAILED on: {', '.join(failed)}")
+    print(f"  [FAIL] [{suite_lbl}] FAILED on: {', '.join(failed)}", flush=True)
+    ray.shutdown()
+    os._exit(1)
 print(f"  [OK] Suite '{suite_lbl}' completed cleanly across all {num_nodes} nodes!", flush=True)
+ray.shutdown()
+os._exit(0)
 PY
 }
 

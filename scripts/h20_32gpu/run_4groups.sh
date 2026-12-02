@@ -237,7 +237,9 @@ if [ "${1:-}" = "--torchrun" ]; then
   DEEPEP_RDMA_MB="${DEEPEP_RDMA_MB:-2040}"
   RDMA_GROUPS="${RDMA_GROUPS:-6}"
   ITERS="${ITERS:-5}"
-  AMEM_TIMEOUT="${AMEM_TIMEOUT:-90}"
+  AMEM_TIMEOUT="${AMEM_TIMEOUT:-60}"
+  BASELINE_TIMEOUT="${BENCH_TIMEOUT:-60}"
+  VCOMM_TIMEOUT="${VCOMM_TIMEOUT:-${BENCH_TIMEOUT:-60}}"
   AMEM_FREE_TAG="${AMEM_NCCL_OFFLOAD_FREE_TAG:-7}"
   DEEPEP_BACKEND="${DEEPEP_BACKEND:-auto}"
   BASE_PORT="${BASE_PORT:-29540}"
@@ -344,7 +346,7 @@ if [ "${1:-}" = "--torchrun" ]; then
       rm -f "${JSON_OUT}" "${ST_OUT}"
 
       SYS_ENV=("${COMMON_NET_ENV[@]}")
-      TLIM=900
+      TLIM="${VCOMM_TIMEOUT}"
       if [ "${SYS_NAME}" = "Ant_AMem" ]; then
         TLIM="${AMEM_TIMEOUT}"
         AMEM_PRE="${BASE_PRELOAD:+${BASE_PRELOAD}:}${BUNDLE}/amem/libamem_nccl.so.1:${BUNDLE}/amem/libnccl.so.2"
@@ -364,6 +366,7 @@ if [ "${1:-}" = "--torchrun" ]; then
           "VCOMM_POOL_ENABLE_OFFLOAD=0"
         )
       elif [ "${SYS_NAME}" = "Upstream_NCCL_232" ]; then
+        TLIM="${BASELINE_TIMEOUT}"
         SYS_ENV+=(
           "LD_PRELOAD=${BASE_PRELOAD:+${BASE_PRELOAD}:}/opt/vcomm/lib/libvcomm_pg_hook.so:${BUNDLE}/upstream_nccl/libnccl.so.2.32.7"
           "LD_LIBRARY_PATH=${BUNDLE}/upstream_nccl:${CUDA_LIB}${CLEAN_LD:+:${CLEAN_LD}}"
@@ -419,6 +422,16 @@ if [ "${1:-}" = "--torchrun" ]; then
       fi
 
       bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+      if [ "${NODE_RANK}" = "0" ]; then
+        SYS_CSV="$(IFS=,; echo "${SYSTEMS_ARR[*]}")"
+        VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_amem_vs_vcomm.py" \
+          --num-nodes "${NUM_NODES}" \
+          --gpus-per-node "${GPUS_PER_NODE}" \
+          --systems "${SYS_CSV}" \
+          --groups "all" \
+          --out-dir "${VCOMM_OUT_DIR}" \
+          --summarize-json-dir "${RUN_JSON_DIR}" >/dev/null 2>&1 || true
+      fi
       sleep 3
     done
   done
@@ -429,7 +442,7 @@ if [ "${1:-}" = "--torchrun" ]; then
       --num-nodes "${NUM_NODES}" \
       --gpus-per-node "${GPUS_PER_NODE}" \
       --systems "${SYS_CSV}" \
-      --groups "${GROUPS_FILTER}" \
+      --groups "all" \
       --out-dir "${VCOMM_OUT_DIR}" \
       --summarize-json-dir "${RUN_JSON_DIR}"
   fi

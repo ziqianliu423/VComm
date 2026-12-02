@@ -234,8 +234,8 @@ def summarize_from_json_dir(
             if jf.is_file():
                 data = json.loads(jf.read_text(encoding="utf-8"))
                 records.append(data)
-            else:
-                st = status_file.read_text(encoding="utf-8").strip() if status_file.is_file() else "ERROR"
+            elif status_file.is_file():
+                st = status_file.read_text(encoding="utf-8").strip() or "ERROR"
                 row = (
                     f"{disp_id},{mem_type},{tr_desc},{ws},{sys_name},"
                     f"-1,-1,-1,-1,0.00,0.00,-1,-1,-1,-1,-1,-1,-1,-1,-1,0.000,0,0,{st}"
@@ -488,7 +488,11 @@ def main() -> None:
             )
             ctrl.run_single_per_node(n_list, ["bash", "-lc", clean_cmd], label="clean_shm")
 
-            t_lim = args.amem_timeout if sys_name == "Ant_AMem" else 900.0
+            t_lim = (
+                args.amem_timeout
+                if sys_name == "Ant_AMem"
+                else float(os.environ.get("BENCH_TIMEOUT", "60"))
+            )
             out_jf = json_run_dir / f"{disp_id}_{sys_name}.json"
             out_jf.unlink(missing_ok=True)
 

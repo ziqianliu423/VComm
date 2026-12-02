@@ -530,10 +530,59 @@ alive_nodes = sorted(
 
 @ray.remote(num_cpus=1)
 def _prep_node(repo: str, do_git: str, force_rb: str) -> str:
+    import signal
     ip = ray.util.get_node_ip_address()
     env = dict(os.environ)
     env["VCOMM_KEEP_RAY"] = "1"
     env["VCOMM_AUTOLOAD"] = "0"
+
+    # Lockless cleanup of any interrupted suite wrapper (`bash -> timeout -> torchrun`)
+    pgid_file = "/tmp/vcomm_active_suite.pgid"
+    if os.path.isfile(pgid_file):
+        try:
+            old_pgid = int(open(pgid_file, "r").read().strip())
+            if old_pgid > 1:
+                os.killpg(old_pgid, signal.SIGKILL)
+        except Exception:
+            pass
+        try:
+            os.remove(pgid_file)
+        except Exception:
+            pass
+    proc_info = {}
+    for ent in os.listdir("/proc"):
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        try:
+            comm = open(f"/proc/{pid}/comm", "rb").read().decode("utf-8", "ignore").strip()
+            st = open(f"/proc/{pid}/stat", "rb").read().decode("utf-8", "ignore")
+            ppid = int(st.rsplit(")", 1)[1].strip().split()[1])
+            proc_info[pid] = (comm, ppid)
+        except Exception:
+            pass
+    my_anc = {1, os.getpid()}
+    cur_p = os.getpid()
+    for _ in range(32):
+        my_anc.add(cur_p)
+        if cur_p not in proc_info:
+            break
+        cur_p = proc_info[cur_p][1]
+    for pid, (comm, ppid) in list(proc_info.items()):
+        if pid in my_anc:
+            continue
+        if comm in ("timeout", "torchrun"):
+            p_comm, p_ppid = proc_info.get(ppid, ("", 0))
+            if p_comm == "bash" and ppid not in my_anc and ppid > 1:
+                try:
+                    os.kill(ppid, signal.SIGKILL)
+                except Exception:
+                    pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+
     if do_git == "1":
         git_cmd = (
             "(git fetch origin main || git fetch https://github.com/ziqianliu423/VComm.git main:refs/remotes/origin/main) "
@@ -655,6 +704,7 @@ def _build_cmd(node_rank: int):
 
 @ray.remote(num_cpus=1)
 def _run_remote_rank(node_rank: int, cmd: list, log_path: str, gpus_n: int, vcomm_out: str) -> dict:
+    import signal
     ip = ray.util.get_node_ip_address()
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     env = dict(os.environ)
@@ -666,8 +716,21 @@ def _run_remote_rank(node_rank: int, cmd: list, log_path: str, gpus_n: int, vcom
     real_h = socket.gethostname().split(".")[0] or "node"
     env["VCOMM_HOSTNAME_OVERRIDE"] = f"{real_h}-node{node_rank}"
     with open(log_path, "w", encoding="utf-8") as lf:
-        p = subprocess.Popen(cmd, cwd=repo_root, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True)
-        rc = p.wait()
+        p = subprocess.Popen(
+            cmd, cwd=repo_root, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True, start_new_session=True
+        )
+        try:
+            with open("/tmp/vcomm_active_suite.pgid", "w", encoding="utf-8") as pf:
+                pf.write(str(p.pid))
+        except Exception:
+            pass
+        try:
+            rc = p.wait()
+        finally:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except Exception:
+                pass
     tail = ""
     if rc != 0 and os.path.isfile(log_path):
         with open(log_path, "r", encoding="utf-8", errors="ignore") as rf:
@@ -807,6 +870,33 @@ case "${CMD}" in
     echo ">>>   1) 主节点 (Node 0) 运行: bash scripts/h20_32gpu/run_32gpu_all.sh master all"
     echo ">>>   2) 从节点 (Node 1..3) 粘贴主节点输出的 worker 命令即可！"
     echo "========================================================================"
+    ;;
+
+  export)
+    NUM_NODES="${NUM_NODES:-4}"
+    GPUS_PER_NODE="${GPUS_PER_NODE:-$(detect_gpu_count)}"
+    WORLD_SIZE=$(( NUM_NODES * GPUS_PER_NODE ))
+    OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
+    FG_JSON_DIR="${OUT_DIR}/logs/amem_vs_vcomm/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
+    if [ -d "${FG_JSON_DIR}" ]; then
+      echo ">>> [EXPORT] 导出已完成的 4groups JSON 结果 (${FG_JSON_DIR}) ..."
+      VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_amem_vs_vcomm.py" \
+        --num-nodes "${NUM_NODES}" \
+        --gpus-per-node "${GPUS_PER_NODE}" \
+        --systems "${SYSTEMS:-Upstream_NCCL_232,VComm}" \
+        --groups "all" \
+        --out-dir "${OUT_DIR}" \
+        --summarize-json-dir "${FG_JSON_DIR}"
+    fi
+    AB_JSON_DIR="${OUT_DIR}/logs/vcomm_ablation/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
+    if [ -d "${AB_JSON_DIR}" ]; then
+      echo ">>> [EXPORT] 导出已完成的 ablation JSON 结果 (${AB_JSON_DIR}) ..."
+      VCOMM_AUTOLOAD=0 python3 "${SCRIPT_DIR}/run_vcomm_ablation.py" \
+        --num-nodes "${NUM_NODES}" \
+        --gpus-per-node "${GPUS_PER_NODE}" \
+        --out-dir "${OUT_DIR}" \
+        --summarize-json-dir "${AB_JSON_DIR}" || true
+    fi
     ;;
 
   stop)

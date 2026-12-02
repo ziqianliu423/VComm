@@ -599,6 +599,9 @@ export_cluster_env() {
   export NCCL_NET_PLUGIN=none
   export NCCL_MNNVL_ENABLE=0
   export NCCL_NVLS_ENABLE="${NCCL_NVLS_ENABLE:-0}"
+  # 32 卡多正交子组 all_to_all_single 下必须关闭跨进程 PXN 代理：TKE 容器
+  # somaxconn=128 会在并发握手时丢包，进而代理死锁（Upstream_NCCL_232 尤其容易触发）。
+  export NCCL_PXN_DISABLE="${NCCL_PXN_DISABLE:-1}"
   export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-${sock_if}}"
   export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-${sock_if}}"
   export NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-${det_gid}}"
@@ -802,11 +805,11 @@ PY
       local n_nodes="$2"
       case "${m}" in
         Qwen3-235B-A22B)
-          echo "qwen3_235b_a22b|8|16384|64"
+          echo "qwen3_235b_a22b|8|32768|128"
           ;;
         Qwen3.5-397B-A17B)
           # 60L hybrid / 512E-Top10: Train TP16-PP2, Rollout TP16 x 2 replicas (738 GiB BF16 weights)
-          echo "qwen3_5_397b_a17b|16|32768|64"
+          echo "qwen3_5_397b_a17b|16|32768|128"
           ;;
         gpt-oss-120b)
           # 36L alt-sliding / 128E-Top4: Train TP2 within one NVLink node, Rollout TP4 x 8 replicas.
@@ -820,17 +823,14 @@ PY
           echo "glm_4_5_air|4|32768|128"
           ;;
         Qwen3-30B-A3B)
-          if [ "${n_nodes}" -ge 4 ]; then
-            echo "qwen3_30b_a3b|1|16384|128"
-          else
-            echo "qwen3_30b_a3b|1|32768|64"
-          fi
+          # Unified workload across all registered models: 32K MaxResp x 128 prompts (G=8).
+          echo "qwen3_30b_a3b|1|32768|128"
           ;;
         Mixtral-8x22B)
-          echo "mixtral_8x22b|4|16384|64"
+          echo "mixtral_8x22b|4|32768|128"
           ;;
         Qwen2.5-72B)
-          echo "qwen2_5_72b|2|16384|64"
+          echo "qwen2_5_72b|2|32768|128"
           ;;
         *)
           # NEVER silently fall back to a different architecture: doing so launched 397B/gpt-oss runs
@@ -1295,7 +1295,7 @@ PY
         --sglang-mem-fraction-static "${SGLANG_MEM_FRAC:-0.90}" \
         --rollout-batch-size "${ROLLOUT_BATCH_SIZE:-32}" \
         --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT:-8}" \
-        --rollout-max-response-len "${MAX_RESP_LEN:-16384}"
+        --rollout-max-response-len "${MAX_RESP_LEN:-32768}"
     fi
     ;;
 

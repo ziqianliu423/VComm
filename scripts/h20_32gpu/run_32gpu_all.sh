@@ -321,6 +321,15 @@ clean_gpu_procs() {
   echo "  [WARN] 清理后最大显存占用仍为 ${used} MiB (阈值 ${thr} MiB)"
 }
 
+# CONTENT hash, not `git status` + mtime. Rationale:
+#   * `git status --porcelain` reports a checkout dirty for reasons that do not change a single byte of
+#     compilable source (line-ending normalisation on a CRLF checkout, docs/patch churn), which used to
+#     trigger a 40-90 min full NVCC rebuild after a trivial `git pull`.
+#   * `git rev-parse HEAD:vcomm_nccl` misses uncommitted-but-real source edits.
+# Hashing the actual .cc/.h/.cu bytes captures exactly what the compiler consumes.
+# NOTE: keep this at top level. It used to be nested inside compute_nccl_tree_stamp(), so
+# ensure_node_built_and_loaded() could call it before that outer function ever ran
+# (`_vcomm_content_hash: command not found`).
 _vcomm_content_hash() {
   for p in "$@"; do
     if [ -d "${p}" ]; then
@@ -337,12 +346,7 @@ _vcomm_content_hash() {
 }
 
 compute_nccl_tree_stamp() {
-  # CONTENT hash, not `git status` + mtime. Rationale:
-  #   * `git status --porcelain` reports a checkout dirty for reasons that do not change a single byte of
-  #     compilable source (line-ending normalisation on a CRLF checkout, docs/patch churn), which used to
-  #     trigger a 40-90 min full NVCC rebuild after a trivial `git pull`.
-  #   * `git rev-parse HEAD:vcomm_nccl` misses uncommitted-but-real source edits.
-  # Hashing the actual .cc/.h/.cu bytes captures exactly what the compiler consumes.
+  # Hash actual source bytes; see the note above for why git status/mtime are avoided.
   echo "nccl=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_nccl/src")_pool=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")_hook=$(_vcomm_content_hash "${REPO_ROOT}/python/vcomm/csrc")"
 }
 
@@ -1166,7 +1170,7 @@ PY
       ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
       TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
       MAX_RESP_LEN="${MAX_RESP_LEN:-32768}"
-      NUM_PROMPTS="${NUM_PROMPTS:-64}"
+      NUM_PROMPTS="${NUM_PROMPTS:-128}"
     fi
 
     # --------------------------------------------------------------------------

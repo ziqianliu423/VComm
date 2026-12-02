@@ -70,12 +70,20 @@ for _p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), str(Path(__file__).re
         sys.path.insert(0, _p)
 
 
-# Exact 3-group ablation matrix:
+# Ablation matrix:
 #   config_id -> (display_label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
+#
+# Rows 0-5 are the progressive serial ladder (Fig. 5a cumulative staircase).
+# Rows 6-9 are leave-one-out (LOO) peers: every LOO row keeps `ep_final_barrier=1` so the
+# only varying axis vs `opt123_umbrella` is WHICH single Opt is missing (Opt4's barrier
+# skip is isolated separately by `full_epbar2`), giving orthogonal per-Opt attribution.
 ABLATION_MATRIX: Dict[str, Tuple[str, int, int, int, int, int]] = {
-    "vcomm-base":   ("VComm-Base (Layer-1 Only)",          0, 0, 0, 0, 1),
-    "vcomm-opt123": ("+Opt1+2+3 (Intra-Pool Coalesce)",    1, 1, 1, 0, 1),
-    "vcomm-fast":   ("+Opt1+2+3+4 (VComm-Fast Batch)",     1, 1, 1, 1, 0),
+    # The three reported configurations on ONE fixed mixed setting. Opt1+2+3 always flip
+    # together (merged Intra-Pool Coalescing factor); Opt4 + the DeepEP barrier skip form
+    # the Cross-Pool Batching step.
+    "vcomm-base":     ("VComm-Base (Layer-1 Only)",          0, 0, 0, 0, 1),
+    "vcomm-opt123":   ("+Opt1+2+3 (Intra-Pool Coalesce)",    1, 1, 1, 0, 1),
+    "vcomm-fast":     ("+Opt1+2+3+4 (VComm-Fast Batch)",     1, 1, 1, 1, 0),
 }
 
 CONFIG_ALIASES: Dict[str, str] = {
@@ -96,7 +104,9 @@ CSV_HEADER = (
     "host_backup_kb,nccl_susp_ms,nccl_res_ms,deepep_susp_ms,deepep_res_ms,"
     "ep_local_ms,ep_barrier1_ms,ep_peers_ms,ep_barrier2_ms,"
     "suspend_ms,resume_ms,total_ms,p99_total_ms,eff_bw_gibs,"
-    "graph_pass,nccl_ok,deepep_ok,va_invariant,rkey_invariant,status"
+    "graph_pass,nccl_ok,deepep_ok,va_invariant,rkey_invariant,status,"
+    # --- Mechanism counters (appended; old 37-column logs still parse) ---
+    "ep_final_barrier"
 )
 
 
@@ -793,7 +803,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="VComm 3-Group Ablation Worker: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4 (10 NCCL + 1 Real DeepEP V1 Hybrid)"
     )
-    ap.add_argument("--config", required=True, choices=list(CONFIG_ALIASES.keys()))
+    ap.add_argument("--config", default="", help="Config id (see ABLATION_MATRIX); omit when using --opt-spec")
+    ap.add_argument(
+        "--opt-spec",
+        default="",
+        help="Arbitrary config as 'label:opt1:opt2:opt3:opt4:ep_final_barrier' (for extra LOO rows without editing code)",
+    )
     ap.add_argument("--iters", type=int, default=5, help="Total cycles (iter 0 = cold warmup, iters 1..N-1 = steady)")
     ap.add_argument("--nvl-mb", type=int, default=512, help="DeepEP V1 intra-node NVLink IPC buffer size (MB, <=2040)")
     ap.add_argument("--rdma-mb", type=int, default=1024, help="DeepEP V1 cross-node RDMA symmetric heap size (MB, <=2040)")
@@ -807,8 +822,18 @@ def main() -> None:
     ap.add_argument("--out-json", type=str, default="")
     args = ap.parse_args()
 
-    canon_cfg = CONFIG_ALIASES[args.config]
-    label, opt1, opt2, opt3, opt4, ep_final_bar = ABLATION_MATRIX[canon_cfg]
+    if args.opt_spec:
+        parts = args.opt_spec.split(":")
+        if len(parts) != 6:
+            raise SystemExit(f"--opt-spec expects label:o1:o2:o3:o4:ep_bar2, got {args.opt_spec!r}")
+        canon_cfg = parts[0].strip()
+        label = canon_cfg
+        opt1, opt2, opt3, opt4, ep_final_bar = (int(p) for p in parts[1:])
+    else:
+        if not args.config:
+            raise SystemExit("one of --config / --opt-spec is required")
+        canon_cfg = CONFIG_ALIASES[args.config]
+        label, opt1, opt2, opt3, opt4, ep_final_bar = ABLATION_MATRIX[canon_cfg]
 
     # Enforce the exact Layer-2 env switches BEFORE initializing CUDA/NCCL/DeepEP!
     os.environ["VCOMM_ENABLE_OFFLOAD"] = "1"
@@ -1065,7 +1090,8 @@ def main() -> None:
         f"{host_backup_kb:.1f},{med_nccl_s:.2f},{med_nccl_r:.2f},{med_ep_s:.2f},{med_ep_r:.2f},"
         f"{med_ep_loc:.2f},{med_ep_b1:.2f},{med_ep_peers:.2f},{med_ep_b2:.2f},"
         f"{med_s:.2f},{med_r:.2f},{med_tot:.2f},{p99_tot:.2f},{eff_bw:.2f},"
-        f"{graph_pass},{nccl_ok},{deepep_ok},{va_inv_ok},{rkey_inv_ok},{status}"
+        f"{graph_pass},{nccl_ok},{deepep_ok},{va_inv_ok},{rkey_inv_ok},{status},"
+        f"{ep_final_bar}"
     )
 
     if rank == 0:

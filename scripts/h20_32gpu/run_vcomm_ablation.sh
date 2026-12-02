@@ -238,6 +238,7 @@ if [ "${1:-}" = "--torchrun" ]; then
   fi
 
   # 3-Group Ablation: config:opt1:opt2:opt3:opt4:ep_final_barrier:iters
+  # Opt1+2+3 are flipped together (merged Intra-Pool factor); Opt4 = cross-pool batch.
   CONFIG_SPECS=(
     "vcomm-base:0:0:0:0:1:${BASE_ITERS}"
     "vcomm-opt123:1:1:1:0:1:${ITERS}"

@@ -43,6 +43,11 @@ from zero_ssh_coordinator import ClusterController, collect_node_hardware_profil
 
 
 # (config_id, label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
+#
+# THREE configurations on ONE fixed mixed setting (10 orthogonal NCCL PG + 1x DeepEP V1 Hybrid):
+#   vcomm-base   -> pure Layer-1 offload mechanism
+#   vcomm-opt123 -> + merged Intra-Pool optimization (Opt1+2+3 always flip together)
+#   vcomm-fast   -> + Opt4 cross-pool unified batch, and skip the redundant DeepEP final barrier
 ABLATION_ORDER: List[Tuple[str, str, int, int, int, int, int]] = [
     ("vcomm-base",   "VComm-Base (Layer-1 Only)",       0, 0, 0, 0, 1),
     ("vcomm-opt123", "+Opt1+2+3 (Intra-Pool Coalesce)", 1, 1, 1, 0, 1),
@@ -121,9 +126,16 @@ def aggregate_prof_steady(
     n_comms: int,
     opt4_batch: int,
 ) -> Dict[str, float]:
-    """Aggregate [VCOMM_RESUME_PROF] Rank-0 samples across steady iterations (dropping iter 0 cold)."""
+    """Aggregate [VCOMM_RESUME_PROF] Rank-0 samples across steady iterations (dropping iter 0 cold).
+
+    `n_comms` = number of tracked NCCL communicators (hook.list_comms()), NOT the NCCL
+    group count: with Opt4 OFF one prof line is emitted per communicator per iteration.
+    """
     if not samples:
         return {}
+    # Prefer the tracked-communicator count stamped on the prof line itself: with Opt4 OFF the
+    # hook resumes handles one-by-one, so calls/iter == tracked comms (not group count).
+    n_comms = max(1, int(samples[0].get("nComms", n_comms) or n_comms))
     calls_per_iter = 1 if opt4_batch else max(1, n_comms)
     if len(samples) < calls_per_iter:
         return {}
@@ -145,6 +157,9 @@ def aggregate_prof_steady(
             "superslabs": 0.0,
             "leaf_mrs": 0.0,
             "ipc_exp_chunks": 0.0,
+            "ipc_imp_slabs": 0.0,
+            "pool_sync_ms": 0.0,
+            "ctrl_payload_kb": 0.0,
         }
         for s in chunk:
             nc = max(1.0, s.get("nComms", 1.0))
@@ -161,6 +176,15 @@ def aggregate_prof_steady(
             agg["superslabs"] += s.get("superslabs", 0.0)
             agg["leaf_mrs"] += s.get("leaf_mrs", 0.0)
             agg["ipc_exp_chunks"] += s.get("ipc_exp_chunks", 0.0)
+            agg["ipc_imp_slabs"] += s.get("ipc_imp_slabs", 0.0)
+            agg["pool_sync_ms"] += s.get("pool_sync_ms", 0.0)
+            agg["ctrl_payload_kb"] += s.get("ctrl_payload_kb", 0.0)
+        # Mechanism counters are per-call pool snapshots; average them over the chunk so that
+        # Opt4 OFF (one prof line per communicator) does not multiply the count by nComms.
+        n_chunk = float(max(1, len(chunk)))
+        for key in ("superslabs", "leaf_mrs", "ipc_exp_chunks", "ipc_imp_slabs",
+                    "pool_sync_ms", "ctrl_payload_kb"):
+            agg[key] = round(max(agg[key] / n_chunk, 0.0), 3)
         iter_aggs.append(agg)
 
     steady = iter_aggs[1:] if len(iter_aggs) >= 2 else iter_aggs
@@ -180,26 +204,35 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
         "suspend_ms", "resume_ms", "total_ms", "p99_total_ms", "eff_bw_gibs",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant", "status",
     ]
+    # Optional trailing fields appended after `status` by newer workers; older lines lack them.
+    tail_cols = ["ep_final_barrier"]
     int_cols = {
         "opt1_compact", "opt2_superslab", "opt3_umbrella", "opt4_batch",
         "world_size", "num_nodes", "nccl_groups", "nvl_mb", "rdma_mb",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant",
+        "ep_final_barrier",
     }
     str_cols = {"config", "label", "deepep_backend", "status"}
 
     for ln in stdout_text.splitlines():
         if ln.startswith("CSV_ABL,"):
-            parts = ln.split(",")[1:]
+            parts = [p.strip() for p in ln.split(",")[1:]]
             if len(parts) >= len(cols):
                 row: Dict[str, Any] = {}
                 for c, val in zip(cols, parts):
-                    v = val.strip()
                     if c in str_cols:
-                        row[c] = v
+                        row[c] = val
                     elif c in int_cols:
-                        row[c] = int(v)
+                        row[c] = int(val)
                     else:
-                        row[c] = float(v)
+                        row[c] = float(val)
+                # Trailing optional fields: present in new lines, absent in legacy ones.
+                extra = parts[len(cols):]
+                for idx, c in enumerate(tail_cols):
+                    if idx < len(extra) and extra[idx] != "":
+                        row[c] = int(float(extra[idx]))
+                    else:
+                        row[c] = 1  # legacy default: DeepEP final barrier was ON
                 return row
     return None
 
@@ -328,13 +361,16 @@ def finalize_and_report(
         for pf in (
             "r1_ms", "r2_3_ms", "r4a_ms", "r4b_ms", "r4b_cnt",
             "r5_ms", "pool_vmm_ms", "pool_mr_ms", "superslabs", "leaf_mrs", "ipc_exp_chunks",
+            "ipc_imp_slabs", "pool_sync_ms", "ctrl_payload_kb",
             "ep_local_ms", "ep_barrier1_ms", "ep_peers_ms", "ep_barrier2_ms",
         ):
             r.setdefault(pf, "")
+        r.setdefault("ep_final_barrier", 1)
         enriched.append(r)
 
     fieldnames = [
         "config", "label", "opt1_compact", "opt2_superslab", "opt3_umbrella", "opt4_batch",
+        "ep_final_barrier",
         "world_size", "num_nodes", "nccl_groups", "deepep_backend", "nvl_mb", "rdma_mb",
         "active_hbm_mb", "active_hbm_saved_mb", "nccl_hbm_mb", "deepep_hbm_mb",
         "reclaimed_mb", "reclaim_pct", "residual_mb", "host_backup_kb",
@@ -344,7 +380,8 @@ def finalize_and_report(
         "suspend_ms", "resume_ms", "total_ms", "p99_total_ms", "eff_bw_gibs",
         "speedup_vs_base", "step_speedup", "nccl_speedup_vs_base", "nccl_step_speedup", "deepep_speedup_vs_base",
         "r1_ms", "r2_3_ms", "r4a_ms", "r4b_ms", "r4b_cnt", "r5_ms",
-        "pool_vmm_ms", "pool_mr_ms", "superslabs", "leaf_mrs", "ipc_exp_chunks",
+        "pool_vmm_ms", "pool_mr_ms", "pool_sync_ms", "ctrl_payload_kb",
+        "superslabs", "leaf_mrs", "ipc_exp_chunks", "ipc_imp_slabs",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant", "status",
     ]
 
@@ -364,7 +401,7 @@ def finalize_and_report(
     n_grps_disp = next((r.get("nccl_groups", 0) for r in enriched if r.get("nccl_groups", 0) > 0), 10)
     print("\n" + "=" * 148)
     print(
-        f" [VCOMM 3-GROUP ABLATION SUMMARY: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4] "
+        f" [VCOMM LAYER-1/2 ABLATION SUMMARY: progressive ladder + leave-one-out] "
         f"{num_nodes} nodes x {world_size // max(num_nodes, 1)} GPUs = {world_size} GPUs\n"
         f" Setting: {n_grps_disp} Orthogonal NCCL Groups (P2P + RDMA + Hybrid AlltoAll) + "
         f"1x Real DeepEP V1 Hybrid ({setting_meta.get('deepep_backend', 'v1_hybrid')}, "
@@ -372,7 +409,7 @@ def finalize_and_report(
     )
     print("=" * 148)
     print(
-        f"{'Config':<13} | {'Opts':<7} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
+        f"{'Config':<17} | {'Opts':<7} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
         f"{'LeafMR':>6} | {'R4bCnt':>6} | {'Susp(ms)':>9} | {'Res(ms)':>9} | "
         f"{'Total(ms)':>9} | {'vsBase':>7} | {'Step':>6} | {'NCCL(ms)':>9} | {'EP(ms)':>8} | {'St':>4}"
     )
@@ -383,7 +420,7 @@ def finalize_and_report(
         lm_s = f"{int(round(r['leaf_mrs']))}" if r["leaf_mrs"] != "" else "-"
         r4_s = f"{int(round(r['r4b_cnt']))}" if r["r4b_cnt"] != "" else "-"
         print(
-            f"{r['config']:<13} | {opts_s:<7} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
+            f"{r['config']:<17} | {opts_s:<7} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
             f"{r['host_backup_kb']:>8.1f} | {lm_s:>6} | {r4_s:>6} | "
             f"{r['suspend_ms']:>9.2f} | {r['resume_ms']:>9.2f} | {r['total_ms']:>9.2f} | "
             f"{r['speedup_vs_base']:>6.2f}x | {r['step_speedup']:>5.2f}x | "
@@ -394,18 +431,36 @@ def finalize_and_report(
     def _fmt_f(v: Any) -> str:
         return f"{float(v):8.2f}" if v != "" and v is not None else f"{'-':>8}"
 
+    def _fmt_i(v: Any) -> str:
+        return f"{int(round(float(v))):>9}" if v != "" and v is not None else f"{'-':>9}"
+
     print(
-        f"{'Config':<13} | {'NCCL_R1':>8} | {'NCCL_R23':>8} | {'NCCL_R4a':>8} | {'NCCL_R4b':>8} | "
+        f"{'Config':<17} | {'Opts':<7} | {'Bar2':>4} | {'LeafMR':>9} | {'SuperSlab':>9} | "
+        f"{'IPCExpChk':>9} | {'IPCImpSlb':>9} | {'CtrlKB':>9} | {'AvgSavedMB':>10}"
+    )
+    print("-" * 112)
+    for r in enriched:
+        opts_s = f"{r['opt1_compact']},{r['opt2_superslab']},{r['opt3_umbrella']},{r['opt4_batch']}"
+        print(
+            f"{r['config']:<17} | {opts_s:<7} | {r.get('ep_final_barrier', 1):>4} | "
+            f"{_fmt_i(r['leaf_mrs'])} | {_fmt_i(r['superslabs'])} | "
+            f"{_fmt_i(r['ipc_exp_chunks'])} | {_fmt_i(r['ipc_imp_slabs'])} | "
+            f"{_fmt_f(r['ctrl_payload_kb'])} | {float(r.get('active_hbm_saved_mb', 0) or 0):>10.1f}"
+        )
+    print("=" * 112)
+
+    print(
+        f"{'Config':<17} | {'NCCL_R1':>8} | {'NCCL_R23':>8} | {'NCCL_R4a':>8} | {'NCCL_R4b':>8} | "
         f"{'NCCL_R5':>8} | {'EP_Loc':>8} | {'EP_Bar1':>8} | {'EP_Peers':>8} | {'EP_Bar2':>8}"
     )
-    print("-" * 108)
+    print("-" * 112)
     for r in enriched:
         print(
-            f"{r['config']:<13} | {_fmt_f(r['r1_ms'])} | {_fmt_f(r['r2_3_ms'])} | {_fmt_f(r['r4a_ms'])} | "
+            f"{r['config']:<17} | {_fmt_f(r['r1_ms'])} | {_fmt_f(r['r2_3_ms'])} | {_fmt_f(r['r4a_ms'])} | "
             f"{_fmt_f(r['r4b_ms'])} | {_fmt_f(r['r5_ms'])} | {_fmt_f(r['ep_local_ms'])} | "
             f"{_fmt_f(r['ep_barrier1_ms'])} | {_fmt_f(r['ep_peers_ms'])} | {_fmt_f(r['ep_barrier2_ms'])}"
         )
-    print("=" * 108)
+    print("=" * 112)
     print(f"Saved CSV  : {csv_specific}")
     print(f"Latest CSV : {csv_latest}")
     print(f"Saved JSON : {meta_path}\n", flush=True)
@@ -432,10 +487,16 @@ def main() -> None:
     args = ap.parse_args()
 
     out_root = Path(args.out_dir).resolve()
-    wanted = [CONFIG_ALIASES.get(x.strip(), x.strip()) for x in args.configs.split(",") if x.strip()]
-    selected = [c for c in ABLATION_ORDER if c[0] in wanted]
+    order = ABLATION_ORDER
+    if args.configs.strip():
+        wanted = [CONFIG_ALIASES.get(x.strip(), x.strip()) for x in args.configs.split(",") if x.strip()]
+        selected = [c for c in order if c[0] in wanted]
+    else:
+        selected = order
     if not selected:
-        raise ValueError(f"No valid configs selected from {wanted}; valid={[c[0] for c in ABLATION_ORDER]}")
+        raise ValueError(
+            f"No valid configs selected from {args.configs!r}; valid={[c[0] for c in order]}"
+        )
 
     # Mode B: Summarize JSON + stderr logs already produced by `--torchrun` mode
     if args.summarize_json_dir:

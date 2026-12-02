@@ -1845,11 +1845,25 @@ def main() -> None:
     ]
     all_have_upstream_nccl = all(has_up for _, _, has_up in probe_locs)
 
+    # Ray actors get a curated env whitelist, NOT the driver's full environment.
+    # 32x H20 with multiple orthogonal all_to_all_single subgroups: PXN proxy handshakes
+    # can exceed the TKE container somaxconn=128 and deadlock; force it off unless the
+    # caller explicitly overrides it.
+    os.environ.setdefault("NCCL_PXN_DISABLE", "1")
     env_vars: Dict[str, str] = {
         "NCCL_CUMEM_ENABLE": "1",
         "NCCL_NET_GDR_LEVEL": "SYS",
+        "NCCL_PXN_DISABLE": os.environ["NCCL_PXN_DISABLE"],
         "EP_SUPPRESS_NCCL_CHECK": "1",
     }
+    # Opt-in diagnostics: with async NCCL errors, one rank's CUDA OOM/exception surfaces only as
+    # `ncclCommWatchdog` SIGABRT on every other rank, hiding the real traceback. Set
+    # VCOMM_NCCL_BLOCKING_WAIT=1 to make collectives synchronous and fail at the offending op.
+    if os.environ.get("VCOMM_NCCL_BLOCKING_WAIT", "0") == "1":
+        env_vars["TORCH_NCCL_BLOCKING_WAIT"] = "1"
+        env_vars["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "0"
+    if os.environ.get("VCOMM_CUDA_LAUNCH_BLOCKING", "0") == "1":
+        env_vars["CUDA_LAUNCH_BLOCKING"] = "1"
     for k in (
         "NCCL_SOCKET_IFNAME",
         "GLOO_SOCKET_IFNAME",
@@ -1862,9 +1876,13 @@ def main() -> None:
         "NCCL_NVLS_ENABLE",
         "NCCL_P2P_DISABLE",
         "NCCL_P2P_LEVEL",
+        "NCCL_PXN_DISABLE",
         "NCCL_SHM_DISABLE",
         "NCCL_DEBUG",
         "NCCL_DEBUG_SUBSYS",
+        "TORCH_NCCL_BLOCKING_WAIT",
+        "TORCH_NCCL_ASYNC_ERROR_HANDLING",
+        "CUDA_LAUNCH_BLOCKING",
         "NVSHMEM_IB_GID_INDEX",
         "NVSHMEM_IB_ENABLE_IBGDA",
         "NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME",

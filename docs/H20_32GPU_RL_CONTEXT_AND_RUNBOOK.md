@@ -132,11 +132,11 @@ bash scripts/h20_32gpu/h20_oneclick.sh clean
 
 | 模型 (`MODEL_NAME`) | 总参数 / 激活 | 精确官方结构维度 (`HF config.json`) | Train 并行 (`32 GPUs`) | Rollout 并行 (`util=0.70`) | 单轮训练量 (`Prompts×G`, `MaxResp`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Qwen3-30B-A3B`** | `30.53B` / `3.30B` | `48L`, `H=2048`, `32Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=768)` | `TP=2, PP=1, EP=32` | `TP=1` × 32 副本 (`56.87 GiB/卡`, `96 KiB/tok`) | `128×8 = 1,024` 轨迹 (`~10.5M` tok, `16K`) |
+| **`Qwen3-30B-A3B`** | `30.53B` / `3.30B` | `48L`, `H=2048`, `32Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=768)` | `TP=2, PP=1, EP=32` | `TP=1` × 32 副本 (`56.87 GiB/卡`, `96 KiB/tok`) | `128×8 = 1,024` 轨迹 (`32K`，默认统一值) |
 | **`GLM-4.5-Air`** | `106.27B` / `12.10B` | `46L` (`L0 Dense 10944` + `45 MoE`), `H=4096`, `96Q/8KV (hd=128)`, `128E Top-8 + 1 Shared (inter=1408)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`49.50 GiB/卡`, `46 KiB/tok`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
 | **`Qwen3.5-122B-A10B`** | `122.11B` / `9.77B` | `48L` (`36 DeltaNet + 12 GatedAttn hd=256`), `H=3072`, `256E Top-8 + 1 GatedShared (inter=1024)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`56.86 GiB/卡`, `12 KiB/tok + 36.6 MiB SSM`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
-| **`Qwen3-235B-A22B`** | `235.09B` / `22.14B` | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=1536)` | `TP=4, PP=2, EP=32` | `TP=8` × 4 副本 (`54.74 GiB/卡`, `1 KV head/卡 = 47 KiB/tok`) | `64×8 = 512` 轨迹 (`~5.3M` tok, `16K`) |
-| **`Qwen3.5-397B-A17B`** | `396.35B` / `17.35B` | `60L` (`45 DeltaNet + 15 GatedAttn hd=256`), `H=4096`, `512E Top-10 + 1 GatedShared (inter=1024)` | `TP=16, PP=2, EP=32` | `TP=16` × 2 副本 (`46.14 GiB/卡`, `15 KiB/tok + 48.8 MiB SSM`) | `64×8 = 512` 轨迹 (`~10.3M` tok, `32K`) |
+| **`Qwen3-235B-A22B`** | `235.09B` / `22.14B` | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=1536)` | `TP=4, PP=2, EP=32` | `TP=8` × 4 副本 (`54.74 GiB/卡`, `1 KV head/卡 = 47 KiB/tok`) | `128×8 = 1,024` 轨迹 (`32K`，默认统一值；旧 16K/64 结果见 §4.2) |
+| **`Qwen3.5-397B-A17B`** | `396.35B` / `17.35B` | `60L` (`45 DeltaNet + 15 GatedAttn hd=256`), `H=4096`, `512E Top-10 + 1 GatedShared (inter=1024)` | `TP=16, PP=2, EP=32` | `TP=16` × 2 副本 (`46.14 GiB/卡`, `15 KiB/tok + 48.8 MiB SSM`) | `128×8 = 1,024` 轨迹 (`32K`，默认统一值) |
 | **`gpt-oss-120b`** | `116.79B` / `5.71B` | `36L` 交替 `18 Slide(win=128) + 18 Full`, `H=2880`, `64Q/8KV (hd=64, attention sink)`, `128E Top-4 (inter=2880)` **无共享专家** | `TP=2, PP=1, EP=32`（TP 不跨机） | `TP=4` × 8 副本 (`54.38 GiB/卡`, `9 KiB/tok` only full layers) | `128×8 = 1,024` 轨迹 (`~10.3M` tok, `32K`) |
 
 ```bash
@@ -160,6 +160,8 @@ python3 benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py --dry-run --model-name Qwen
 # 或批量校验仓库内全部 profile（含 estimator 与 HF 声明参数量的一致性断言）
 python3 tests/test_profile_dryrun.py
 ```
+
+> **默认工作负载统一（2026-12-02 起）**：8 个注册模型的默认 `--max-resp-len` 与 `--num-prompts` 已统一为 **32K / 128**（`128 prompts × G=8 = 1,024` 轨迹/轮），由 `h20_oneclick.sh` 的 `resolve_model_defaults` 统一下发；`Qwen3-235B-A22B`、`Qwen3-30B-A3B`、`Mixtral-8x22B`、`Qwen2.5-72B` 由原先的 16K/64 或 16K/128 升上来了。§4 与 `results/h20_32gpu/` 中的数字是**旧默认值下的历史实测**，不要与按新默认值重跑的结果直接相减比较。注意 235B 在 `util=0.70`、32K 下每 replica 的 KV 并发从约 7 降到约 3~4，单轮 token 量约放大 4×，重跑时间会显著变长；如需复现论文原表，显式传 `MAX_RESP_LEN=16384 NUM_PROMPTS=64`。
 
 > **`gpt-oss-120b` 为什么值得单独一档**：它的权重比 `122B` 还轻（单卡 `54.4 vs 56.9 GiB`），KV 也比 122B 便宜 25%（`324 vs 467 MiB/slot@32K`），但**共享 MLP 与 Token 路由的激活只 5.7B**，所以收益完全落在 Rollout KV 上、而不是训练侧。同时它是第四种独立架构（交替滑窗/全注意力 + 128E-Top4 + 无共享专家 + attention sink），能证明 VComm 不依赖某一种 MoE 内部布局。结构化投影见 `--dry-run` 的 `Gain@32K` 行（`~1.27×`，按 0.93 保守折减）。
 
@@ -213,10 +215,12 @@ python scripts/h20_32gpu/plot_h20_32gpu_breakdown.py \
 
 | Model | 1-Iter Workload | `NoOff(s)` | `NCCL232(s)` | `Teardown(s)` | `VComm(s)` | **vs `NoOff`** | **vs `NCCL232`** | **vs `Teardown`** |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3-30B-A3B`** (`30.5B/A3.3B`) | `1,024` traj / `10.30M` tok (`32K`) | `24.60s` | `25.13s` | `30.83s` | **`17.62s`** | **`1.40×`** | **`1.43×`** | **`1.75×`** |
+| **`GLM-4.5-Air`** (`106.3B/A12.1B`) | `1,024` traj / `20.60M` tok (`32K`) | `55.43s` | `55.40s` | `57.82s` | **`44.21s`** | **`1.25×`** | **`1.25×`** | **`1.31×`** |
 | **`Qwen3.5-122B-A10B`** (`122.1B/A9.8B`) | `1,024` traj / `20.60M` tok (`32K`) | `36.53s` | `37.69s` | `44.28s` | **`27.51s`** | **`1.33×`** | **`1.37×`** | **`1.61×`** |
 | **`Qwen3-235B-A22B`** (`235.1B/A22.1B`) | `512` traj / `5.14M` tok (`16K`) | `56.19s` | `56.73s` | `59.46s` | **`43.35s`** | **`1.30×`** | **`1.31×`** | **`1.37×`** |
 
-> 其余两个模型（`Qwen3-30B-A3B` 与 `GLM-4.5-Air`）可随时通过 `REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale` 增量补齐并自动合入总表。
+> `Qwen3-30B-A3B` 与 `GLM-4.5-Air` 均为 2026-12-02 用户提供的终端汇总（新 `32K/128` 默认值），阶段拆解见 `results/h20_32gpu/README.md` §3.0 / §3.0b；原始 JSONL 尚未归档，故未进入 `h20_moe_scale_summary_4x8.jsonl`。剩余 4 个模型（`Qwen3.5-397B-A17B` / `gpt-oss-120b` / `Mixtral-8x22B` / `Qwen2.5-72B`）可通过同一 `scale` 入口增量补齐。
 
 ### 4.1 `Qwen3.5-122B-A10B` 4 方案端到端双向共置 RL 对比（稳态 Step 2–3 均值，每轮 `1,024` 轨迹 / `20.60M` tokens）
 

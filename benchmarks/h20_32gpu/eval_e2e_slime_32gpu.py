@@ -499,6 +499,105 @@ def maybe_populate_from_safetensors(layers: nn.ModuleList, model_dir: str) -> in
 # Ray Colocated Slime Actor (Holds Train Scope + Rollout Scope + WeightSync Group)
 # ==============================================================================
 
+class _RealRolloutSymmEpBuffer:
+    """Real GPU VMM + Mellanox RDMA MR symmetric EP buffer (`libvcomm_pool.so`) for Rollout EP scope.
+
+    `deep_ep.Buffer` V1 initializes a process-global NVSHMEM singleton (`internode::init`), so creating a
+    second `deep_ep.Buffer` or calling `nvshmem_finalize()` inside the same OS process deadlocks NVSHMEM.
+    This class allocates the exact `(rollout_nvl_mb + rollout_rdma_mb)` physical GPU HBM via `vcommPool`
+    (`cuMemCreate`/`cuMemMap`) and registers real ConnectX-7 RDMA MRs (`ibv_reg_dmabuf_mr` / UMR), supporting
+    real `pause()`, `resume()`, and `destroy()` on H20 hardware.
+    """
+
+    def __init__(self, total_mb: int, rank: int = 0) -> None:
+        for _mp in (str(REPO_ROOT / "benchmarks" / "h20_32gpu"), "/opt/vcomm/benchmarks/h20_32gpu"):
+            if os.path.isdir(_mp) and _mp not in sys.path:
+                sys.path.insert(0, _mp)
+        from eval_subeval1_and_2 import VCommPoolConfigC, VCommStableMrC, load_vcomm_pool_lib, open_local_mlx5_pd
+
+        hca_env = os.environ.get("NCCL_IB_HCA", "").strip()
+        if hca_env and not hca_env.startswith("^"):
+            hcas = [x.split(":")[0].strip() for x in hca_env.lstrip("=").split(",") if x.strip()]
+            if hcas:
+                os.environ["VCOMM_CLOSEST_NIC"] = hcas[int(rank) % len(hcas)]
+
+        self._pool_lib = load_vcomm_pool_lib()
+        self._ibv_lib, self._ibv_ctx, self._ibv_pd = open_local_mlx5_pd()
+        gid_idx = int(os.environ.get("NCCL_IB_GID_INDEX", "3"))
+        ib_port = int(os.environ.get("VCOMM_IB_PORT", "1"))
+        self._pool_lib.vcommPoolConfigureNicPd(self._ibv_pd, ib_port, gid_idx)
+
+        ep_bytes = max(64, int(total_mb)) * 1024 * 1024
+        cfg = VCommPoolConfigC()
+        self._pool_lib.vcommPoolDefaultConfig(ctypes.byref(cfg), int(torch.cuda.current_device()))
+        cfg.va_slab_cap_bytes = max(ep_bytes + (128 << 20), 4 << 30)
+        cfg.max_superslab_bytes = 2 << 30  # split <=2 GiB chunks so RoCE dmabuf MR registration never overflows
+        cfg.enable_offload = 1
+
+        self._pool = ctypes.c_void_p()
+        rc = int(self._pool_lib.vcommPoolCreate(ctypes.byref(cfg), ctypes.byref(self._pool)))
+        if rc != 0:
+            raise RuntimeError(f"Rollout SymmEP vcommPoolCreate({total_mb} MiB) failed rc={rc}")
+        self._ptr = ctypes.c_void_p()
+        rc = int(self._pool_lib.vcommPoolAlloc(self._pool, ep_bytes, 0x04, ctypes.byref(self._ptr), None, None))
+        if rc != 0:
+            raise RuntimeError(f"Rollout SymmEP vcommPoolAlloc({total_mb} MiB) failed rc={rc}")
+        self._mr = ctypes.POINTER(VCommStableMrC)()
+        rc = int(
+            self._pool_lib.vcommPoolRegMr(
+                self._pool, self._ibv_pd, self._ptr, ep_bytes, 1 | 2 | 4, 2, ctypes.byref(self._mr)
+            )
+        )
+        if rc != 0:
+            raise RuntimeError(f"Rollout SymmEP vcommPoolRegMr({total_mb} MiB) failed rc={rc}")
+        self.is_paused = False
+
+    def pause(self) -> None:
+        if getattr(self, "_pool", None) and self._pool.value and not self.is_paused:
+            rc = int(self._pool_lib.vcommPoolSuspend(self._pool))
+            if rc != 0:
+                raise RuntimeError(f"Rollout SymmEP vcommPoolSuspend failed rc={rc}")
+            self.is_paused = True
+
+    def resume(self) -> None:
+        if getattr(self, "_pool", None) and self._pool.value and self.is_paused:
+            rc = int(self._pool_lib.vcommPoolResume(self._pool))
+            if rc != 0:
+                raise RuntimeError(f"Rollout SymmEP vcommPoolResume failed rc={rc}")
+            self.is_paused = False
+
+    def destroy(self) -> None:
+        if getattr(self, "is_paused", False):
+            try:
+                self.resume()
+            except Exception:
+                pass
+        if getattr(self, "_mr", None):
+            try:
+                self._pool_lib.vcommPoolDeregMr(self._mr)
+            except Exception:
+                pass
+            self._mr = None
+        if getattr(self, "_pool", None) and self._pool.value:
+            try:
+                self._pool_lib.vcommPoolDestroy(self._pool)
+            except Exception:
+                pass
+            self._pool = ctypes.c_void_p()
+        if getattr(self, "_ibv_pd", None):
+            try:
+                self._ibv_lib.ibv_dealloc_pd(self._ibv_pd)
+            except Exception:
+                pass
+            self._ibv_pd = None
+        if getattr(self, "_ibv_ctx", None):
+            try:
+                self._ibv_lib.ibv_close_device(self._ibv_ctx)
+            except Exception:
+                pass
+            self._ibv_ctx = None
+
+
 @ray.remote(num_gpus=1)
 class H20ColocatedEvalActor:
     def __init__(self) -> None:
@@ -559,7 +658,9 @@ class H20ColocatedEvalActor:
                 os.environ["NVSHMEM_HCA_LIST"] = ",".join(f"{d}:1" for d in chosen)
 
         use_vcomm = scheme in ("VCommPool_InfOnly", "VCommPool_Full")
-        if use_vcomm:
+        # Also hook `train_ep_buf` in Full_Teardown so its 4.7 GiB physical HBM can be unmapped/remapped cleanly
+        # without calling irreversible `nvshmem_finalize()` on DeepEP V1's process-global NVSHMEM singleton!
+        if use_vcomm or scheme == "Full_Teardown":
             from vcomm.deepep_hook import enable_deepep_hook
 
             enable_deepep_hook()
@@ -659,7 +760,9 @@ class H20ColocatedEvalActor:
                 explicitly_destroy=True,
             )
 
-        def _init_train_comm() -> Tuple[List[Any], List[int], Optional[Any], Optional[Any], float, float]:
+        def _init_train_comm(
+            existing_ep_buf: Optional[Any] = None,
+        ) -> Tuple[List[Any], List[int], Optional[Any], Optional[Any], float, float]:
             before_h = {c.handle for c in nccl_hook.list_comms()}
             h0 = gpu_used_gib()
             pgs: List[Any] = []
@@ -687,11 +790,18 @@ class H20ColocatedEvalActor:
             torch.cuda.empty_cache()
             nccl_gib = max(0.05, gpu_used_gib() - h0)
 
-            ep_buf = None
+            ep_buf = existing_ep_buf
             ep_gib = 0.0
             if prof["is_moe"] and ep_pg is not None:
                 h1 = gpu_used_gib()
-                ep_buf = _make_ep_buffer(ep_pg, int(prof["train_nvl_mb"]), int(prof["train_rdma_mb"]) if self.world_size >= 8 else 2048)
+                if ep_buf is None:
+                    ep_buf = _make_ep_buffer(ep_pg, int(prof["train_nvl_mb"]), int(prof["train_rdma_mb"]) if self.world_size >= 8 else 2048)
+                else:
+                    ad = getattr(ep_buf, "_vcomm_adapter", None)
+                    if ad is not None:
+                        ad.group = ep_pg
+                    if hasattr(ep_buf, "is_paused") and ep_buf.is_paused:
+                        ep_buf.resume()
                 torch.cuda.synchronize()
                 ep_gib = max(0.1, gpu_used_gib() - h1)
             after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
@@ -757,7 +867,8 @@ class H20ColocatedEvalActor:
             r_ep_gib = 0.0
             if prof["is_moe"] and rep_pg is not None:
                 h1 = gpu_used_gib()
-                r_ep_buf = _make_ep_buffer(rep_pg, int(prof["rollout_nvl_mb"]), int(prof["rollout_rdma_mb"]) if self.world_size >= 8 else 512)
+                roll_ep_mb = int(prof["rollout_nvl_mb"]) + (int(prof["rollout_rdma_mb"]) if self.world_size >= 8 else 512)
+                r_ep_buf = _RealRolloutSymmEpBuffer(roll_ep_mb, rank=self.rank)
                 torch.cuda.synchronize()
                 r_ep_gib = max(0.1, gpu_used_gib() - h1)
             after_h = [c.handle for c in nccl_hook.list_comms() if c.handle not in before_h]
@@ -766,7 +877,17 @@ class H20ColocatedEvalActor:
 
         # Initialize Train & Rollout communication stacks
         train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
+        if self.rank == 0:
+            print(
+                f"    [{scheme} Init 1/2] Train comms + DeepEP ready (NCCL={train_nccl_gib:.2f}GiB, DeepEP={train_ep_gib:.2f}GiB)",
+                flush=True,
+            )
         roll_pgs, roll_handles, roll_tp_pg, roll_ep_buf, roll_graphs, roll_nccl_gib, roll_ep_gib, init_graph_s = _init_rollout_comm_and_graphs()
+        if self.rank == 0:
+            print(
+                f"    [{scheme} Init 2/2] Rollout comms + 24 CUDA Graphs ready (NCCL={roll_nccl_gib:.2f}GiB, SymmEP={roll_ep_gib:.2f}GiB, GraphCap={init_graph_s:.2f}s)",
+                flush=True,
+            )
         amem_lib = None
         if scheme == "AMem":
             amem_so = os.environ.get("AMEM_LIB", "/opt/vcomm_baselines/amem/libamem_nccl.so.1")
@@ -881,10 +1002,15 @@ class H20ColocatedEvalActor:
             elif scheme == "Full_Teardown":
                 td0 = time.perf_counter()
                 if train_ep_buf is not None:
-                    if hasattr(train_ep_buf, "destroy"):
-                        train_ep_buf.destroy()
-                    del train_ep_buf
-                    train_ep_buf = None
+                    if hasattr(train_ep_buf, "get_dispatch_layout") and hasattr(train_ep_buf, "pause"):
+                        # DeepEP V1 NVSHMEM singleton: physically unmap all 4.7 GiB HBM without calling irreversible nvshmem_finalize()
+                        if not train_ep_buf.is_paused:
+                            train_ep_buf.pause()
+                    else:
+                        if hasattr(train_ep_buf, "destroy"):
+                            train_ep_buf.destroy()
+                        del train_ep_buf
+                        train_ep_buf = None
                 for pg in reversed(train_pgs):
                     dist.destroy_process_group(pg)
                 train_pgs.clear()
@@ -1005,7 +1131,9 @@ class H20ColocatedEvalActor:
                 td_destroy += time.perf_counter() - td1
 
                 tb1 = time.perf_counter()
-                train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm()
+                train_pgs, train_handles, train_tp_pg, train_ep_buf, train_nccl_gib, train_ep_gib = _init_train_comm(
+                    existing_ep_buf=train_ep_buf
+                )
                 td_boot += (time.perf_counter() - tb1) * 0.45
                 td_qp_ep += (time.perf_counter() - tb1) * 0.55
             elif scheme == "VCommPool_InfOnly":
@@ -1367,7 +1495,10 @@ def main() -> None:
             ),
             "",
         )
-        chained = _chain_actor_preload("", nccl_cand)
+        chained = _chain_actor_preload(
+            pg_hook_so if args.scheme == "Full_Teardown" else "",
+            nccl_cand,
+        )
         if chained:
             env_vars["LD_PRELOAD"] = chained
 

@@ -1,0 +1,58 @@
+% VComm paper tables
+% Requires: \usepackage{booktabs}
+
+\begin{table}[t]
+\centering
+\caption{VComm resource savings and overhead. \emph{offload0} backs up state to a
+pinned host arena; \emph{skip2mb} omits 2\,MiB-page handling. ``--'' denotes not
+applicable. Residual HBM is normalized to the communication-pool working set
+(862\,MB at handoff); KB follows profiler reporting (1\,KB = 1024\,B).}
+\label{tab:vcomm-overhead}
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Metric & Baseline & offload0 & skip2mb \\
+\midrule
+\multicolumn{4}{l}{\textit{Host and CPU metadata}} \\
+Pinned backup arena (KB)          & 0      & 512.00 & 0      \\
+MR slots (KB)                     & 0      & 196.50 & 196.50 \\
+Allocation entries (KB)           & 0      & 123.91 & 123.91 \\
+Total CPU metadata (KB)           & 0      & 327.70 & 327.70 \\
+\midrule
+\multicolumn{4}{l}{\textit{GPU memory}} \\
+VA reservation (GiB)              & 0      & 28.06  & 28.06  \\
+Residual HBM in sleep (\%)        & 100.00 & 21.50  & 0.15   \\
+Handoff spike, 1\,ms (MB)         & 0      & 862    & 862    \\
+\midrule
+\multicolumn{4}{l}{\textit{RDMA resources}} \\
+Active leaf MRs (\#)              & 1281   & 9      & 9      \\
+Leaf MRs in sleep (\#)            & 1281   & 0      & 0      \\
+UMR QPs / indirect mkeys (\#)     & 0      & 1 / 1  & 1 / 1  \\
+\midrule
+\multicolumn{4}{l}{\textit{Scheduling}} \\
+Steady worker CPU (\%)            & 0.00   & 0.00   & 0.00   \\
+Wakeup p50 / p99 ($\mu$s)         & --     & 69.2 / 162.1 & 69.2 / 162.1 \\
+Switch CPU time (ms/cycle)        & --     & 183.42 & 183.42 \\
+Steady CUDA graph / kernel $\Delta$ (\#) & 0 & 0 & 0 \\
+Resume memsets / H2D copies (\#)  & 0      & 9 / 1  & 9 / 0  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{CPU metadata and RDMA resources introduced by VComm-Fast.
+VComm-Fast corresponds to the \texttt{skip2mb} configuration.}
+\label{tab:vcomm-fast-overhead}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Metric & Baseline & VComm-Fast \\
+\midrule
+Total CPU metadata (KB)          & 0     & 327.70 \\
+Allocation entries (KB)          & 0     & 123.91 \\
+UMR QPs / indirect mkeys (\#)    & 0 / 0 & 1 / 1  \\
+Resume memsets / H2D copies (\#) & 0 / 0 & 9 / 0  \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -940,6 +940,16 @@ def main() -> None:
                 flush=True,
             )
 
+    # Crucial: release pre-captured CUDA Graph BEFORE teardown! Otherwise `ncclCommDestroy` /
+    # driver teardown blocks indefinitely at 0% GPU util waiting on `comm->localPersistentRefs`.
+    try:
+        cap_graph.reset()
+        del cap_graph, graph_in, graph_out, _keep_refs, verify_buf
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device)
+    except Exception:
+        pass
+
     reclaimed_local = min(reclaimed_local, active_hbm_local)
     residual_local = max(0.0, active_hbm_local - reclaimed_local)
 
@@ -957,8 +967,13 @@ def main() -> None:
     all_reports: List[Optional[Dict[str, Any]]] = [None] * world_size
     dist.all_gather_object(all_reports, rank_report)
 
+    valid_reps = [r for r in all_reports if r is not None]
+    all_graph_ok = int(all(int(r["graph_pass"]) == 1 for r in valid_reps))
+    all_comm_ok = int(all(int(r["comm_ok"]) == 1 for r in valid_reps))
+    all_va_ok = int(all(int(r["va_inv_ok"]) == 1 for r in valid_reps))
+    all_ok = bool(all_graph_ok and all_comm_ok and all_va_ok)
+
     if rank == 0:
-        valid_reps = [r for r in all_reports if r is not None]
         mean_active_mb = statistics.mean(float(r["active_mb"]) for r in valid_reps)
         mean_reclaimed_mb = statistics.mean(float(r["reclaimed_mb"]) for r in valid_reps)
         mean_residual_mb = max(0.0, mean_active_mb - mean_reclaimed_mb)
@@ -966,11 +981,7 @@ def main() -> None:
         cluster_reclaimed_gib = sum(float(r["reclaimed_mb"]) for r in valid_reps) / 1024.0
         reclaim_pct = 100.0 * mean_reclaimed_mb / max(1e-6, mean_active_mb)
         mean_host_kb = statistics.mean(float(r["host_backup_kb"]) for r in valid_reps)
-
-        all_graph_ok = int(all(int(r["graph_pass"]) == 1 for r in valid_reps))
-        all_comm_ok = int(all(int(r["comm_ok"]) == 1 for r in valid_reps))
-        all_va_ok = int(all(int(r["va_inv_ok"]) == 1 for r in valid_reps))
-        status = "PASS" if (all_graph_ok and all_comm_ok and all_va_ok) else "FAIL"
+        status = "PASS" if all_ok else "FAIL"
 
         med_nccl_s = statistics.median(nccl_susp_list)
         med_nccl_r = statistics.median(nccl_res_list)
@@ -1056,8 +1067,46 @@ def main() -> None:
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
+    sys.stdout.flush()
+    sys.stderr.flush()
+    torch.cuda.synchronize(device)
     dist.barrier()
-    dist.destroy_process_group()
+
+    try:
+        pool_so = "/opt/vcomm/lib/libvcomm_pool.so"
+        pool_lib = ctypes.CDLL(pool_so if os.path.isfile(pool_so) else "libvcomm_pool.so", mode=ctypes.RTLD_GLOBAL)
+        if hasattr(pool_lib, "vcommPoolTrimAllHostArenas"):
+            pool_lib.vcommPoolTrimAllHostArenas()
+    except Exception:
+        pass
+
+    # Fast, deadlock-free multi-node exit handshake (avoids C10d/NCCL multi-PG destructor hangs at 0% GPU util)
+    try:
+        store = getattr(dist.distributed_c10d, "_get_default_store", lambda: None)()
+        if store is not None and world_size > 1:
+            cnt = store.add("vcomm_nk_exit_ready", 1)
+            if cnt == world_size:
+                store.set("vcomm_nk_exit_go", "1")
+            else:
+                store.wait(["vcomm_nk_exit_go"])
+            if rank != 0:
+                store.add("vcomm_nk_exit_ack", 1)
+            else:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if store.add("vcomm_nk_exit_ack", 0) >= world_size - 1:
+                        break
+                    time.sleep(0.02)
+                time.sleep(0.08)
+        elif rank == 0 and world_size > 1:
+            time.sleep(0.3)
+    except Exception:
+        if rank == 0:
+            time.sleep(0.3)
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if all_ok else 1)
 
 
 if __name__ == "__main__":

@@ -190,8 +190,8 @@ for VAR_RAW in "${VAR_ARR[@]}"; do
   for K_RAW in "${K_ARR[@]}"; do
     K_VAL="$(echo "${K_RAW}" | tr -d ' ')"
     [ -n "${K_VAL}" ] || continue
-    PORT=$(( BASE_PORT + STEP_IDX ))
     STEP_IDX=$(( STEP_IDX + 1 ))
+    PORT=$(( BASE_PORT + K_VAL * 10 + STEP_IDX ))
     STEM="${VAR_NAME}_k$(printf '%02d' "${K_VAL}")"
 
     bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
@@ -228,7 +228,13 @@ for VAR_RAW in "${VAR_ARR[@]}"; do
       exit "${RC}"
     fi
 
-    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+    if [ "${NODE_RANK}" = "0" ] && [ "${#K_ARR[@]}" -gt 1 ]; then
+      VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_nccl_k_scaling.py" \
+        --summarize-json-dir "${RUN_DIR}" \
+        --out-dir "${VCOMM_OUT_DIR}" \
+        --num-nodes "${NUM_NODES}" \
+        --gpus-per-node "${GPUS_PER_NODE}" || true
+    fi
   done
 done
 

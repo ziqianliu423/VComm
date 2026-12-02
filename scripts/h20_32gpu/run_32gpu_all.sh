@@ -1343,12 +1343,27 @@ PY
     # Optional Suite 8: 32-GPU Pure-NCCL K=1,2,4,8,16 Scalability (5D Hetero PGs)
     # --------------------------------------------------------------------------
     if want_suite "nccl_k"; then
+      NK_K_LIST="${K_LIST:-1,2,4,8,16}"
+      NK_RESET_INIT="${RESET_K:-1}"
       echo ""
       echo "========================================================================"
-      echo ">>> [Suite 8: nccl_k] 32卡纯 NCCL Buffer 异构 5D 并行 K=${K_LIST:-1,2,4,8,16} 可扩展性实验"
+      echo ">>> [Suite 8: nccl_k] 32卡纯 NCCL Buffer 异构 5D 并行 K=${NK_K_LIST} 可扩展性实验"
       echo "========================================================================"
-      dispatch_ray_torchrun "nccl_k" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
-        "scripts/h20_32gpu/run_nccl_k_scaling.sh" "--torchrun"
+      IFS=',' read -r -a _nk_arr <<< "${NK_K_LIST}"
+      _nk_first=1
+      for _k_raw in "${_nk_arr[@]}"; do
+        _k_one="$(echo "${_k_raw}" | tr -d ' ')"
+        [ -n "${_k_one}" ] || continue
+        if [ "${_nk_first}" = "1" ]; then
+          _cur_reset="${NK_RESET_INIT}"
+          _nk_first=0
+        else
+          _cur_reset="0"
+        fi
+        K_LIST="${_k_one}" RESET_K="${_cur_reset}" \
+          dispatch_ray_torchrun "nccl_k_K${_k_one}" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+          "scripts/h20_32gpu/run_nccl_k_scaling.sh" "--torchrun"
+      done
     fi
 
     echo ""

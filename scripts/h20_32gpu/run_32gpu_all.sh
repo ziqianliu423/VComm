@@ -536,10 +536,8 @@ def _prep_node(repo: str, do_git: str, force_rb: str) -> str:
     env["VCOMM_AUTOLOAD"] = "0"
     if do_git == "1":
         git_cmd = (
-            "if curl -fsSI --connect-timeout 2 https://mirrors.tencent.com >/dev/null 2>&1; then "
-            "  git config --global url.'https://mirrors.tencent.com/github.com/'.insteadOf 'https://github.com/' || true; "
-            "fi; "
-            "git fetch origin main && git reset --hard origin/main"
+            "(git fetch origin main || git fetch https://github.com/ziqianliu423/VComm.git main:refs/remotes/origin/main) "
+            "&& git reset --hard origin/main"
         )
         subprocess.check_call(["bash", "-lc", git_cmd], cwd=repo, env=env)
 
@@ -966,7 +964,7 @@ PY
       echo "========================================================================"
       FG_ARGS=()
       [ "${INCLUDE_AMEM:-0}" = "1" ] && FG_ARGS+=("--include-amem")
-      [ -n "${GROUPS:-}" ] && FG_ARGS+=("--groups=${GROUPS}")
+      [ -n "${VCOMM_GROUPS:-}" ] && FG_ARGS+=("--groups=${VCOMM_GROUPS}")
       dispatch_ray_torchrun "4groups" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
         "scripts/h20_32gpu/run_4groups.sh" "--torchrun" ${FG_ARGS[@]+"${FG_ARGS[@]}"}
     fi

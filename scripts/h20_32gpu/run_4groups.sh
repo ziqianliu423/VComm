@@ -217,7 +217,7 @@ if [ "${1:-}" = "--torchrun" ]; then
 
   INCLUDE_UPSTREAM="${INCLUDE_UPSTREAM:-1}"
   INCLUDE_AMEM="${INCLUDE_AMEM:-0}"
-  GROUPS_FILTER="${GROUPS:-all}"
+  GROUPS_FILTER="${VCOMM_GROUPS:-all}"
   EXPLICIT_SYSTEMS="${SYSTEMS:-}"
   for arg in "$@"; do
     case "${arg}" in

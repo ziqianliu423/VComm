@@ -4,14 +4,11 @@
 Matches VComm/paper_eval plotting style:
   - White LaTeX-ready canvas, 12.9 x 3.16 in, dpi=300, TrueType PDF fonts.
   - DejaVu Sans, bold titles/labels/annotations, dotted y grid, no top/right spines.
-  - Soft blue / teal / coral / violet palette.
-  - Shared top legend (4 patches + baseline line) and a violet result badge.
-
-Reads the 32K/128 complete scale summary (4 models x 4 schemes) and writes
-fig_e2e_normalized_4models.{pdf,png} into paper_eval/figures/.
+  - Unified palette: upstream blue / NCCL teal / teardown red / VComm green.
+  - Shared top legend (4 patches + baseline line) and a green result badge.
 
 Usage:
-  python paper_eval/plot_e2e_normalized_4models.py [input.jsonl] [out_dir]
+  python normalize_throughput.py [input.jsonl] [out_dir]
 """
 from __future__ import annotations
 
@@ -118,7 +115,7 @@ ax.grid(axis="y", linestyle=":", alpha=0.45, zorder=0)
 
 ax.text(
     0.018, 0.965,
-    "VComm gain: +25% ~ +76%\nvs. No-Offload",
+    "VComm-Fast gain: +25% ~ +76%\nvs. No-Offload",
     transform=ax.transAxes, ha="left", va="top",
     fontsize=8.8, fontweight="bold", color=C_VCOMM_DARK,
     bbox=dict(boxstyle="round,pad=0.25", facecolor="#F3EFF9",
@@ -130,7 +127,7 @@ legend_handles = [
     Patch(facecolor=C_BASE, edgecolor=C_BASE_DARK, lw=0.9, label="No-Offload (baseline)"),
     Patch(facecolor=C_NCCL, edgecolor=C_NCCL_DARK, lw=0.9, label="Upstream NCCL 2.32"),
     Patch(facecolor=C_TEARDOWN, edgecolor=C_TEARDOWN_DARK, lw=0.9, label="Full Teardown"),
-    Patch(facecolor=C_VCOMM, edgecolor=C_VCOMM_DARK, lw=0.9, label="VCommPool Full (ours)"),
+    Patch(facecolor=C_VCOMM, edgecolor=C_VCOMM_DARK, lw=0.9, label="VComm-Fast"),
     Line2D([0], [0], color="#7F8C8D", linestyle="--", lw=1.1, label="1.0× baseline"),
 ]
 fig.legend(

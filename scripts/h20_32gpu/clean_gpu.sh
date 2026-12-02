@@ -35,7 +35,7 @@ PARENT_PID="${PPID:-0}"
 # 收集当前 shell 的祖先链，绝不误杀当前终端会话 (bash / sshd / docker-exec)
 ANCESTORS=" ${SELF_PID} ${PARENT_PID} 1 "
 cur_p="${PARENT_PID}"
-for _ in 1 2 3 4 5 6; do
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   [ -r "/proc/${cur_p}/stat" ] || break
   next_p="$(awk '{gsub(/^.*\)[[:space:]]*/, ""); print $2}' "/proc/${cur_p}/stat" 2>/dev/null || echo 0)"
   [ -n "${next_p}" ] && [ "${next_p}" -gt 1 ] 2>/dev/null || break
@@ -67,20 +67,32 @@ for proc_dir in /proc/[0-9]*; do
   # 读取无锁的 /proc/<pid>/stat 获取进程状态码 (第 3 列: R/S/D/Z/T)
   state="$(awk '{gsub(/^.*\)[[:space:]]*/, ""); print $1}' "${proc_dir}/stat" 2>/dev/null || echo "?")"
 
-  # 1) 检查是否持有 /dev/nvidia* 或 /dev/infiniband/uverbs* 句柄（纯 VFS 软链，永不阻塞）
+  # 1) 若启用了 --keep-ray，绝对保护所有 Ray 守护进程（raylet/dashboard_agent 会打开 /dev/nvidiactl 做监控，绝不能按 holds_dev 误杀！）
+  if [ "${KEEP_RAY}" = "1" ]; then
+    case "${comm}" in
+      raylet|gcs_server|plasma_store|redis-server|dashboard*|runtime_env*|log_monitor|ray::IDLE*)
+        continue
+        ;;
+    esac
+  fi
+
+  # 2) 检查是否持有 GPU 计算设备 (/dev/nvidia[0-9]* / uvm) 或 RDMA (/dev/infiniband/uverbs*) 句柄
   holds_dev=0
   for fd in "${proc_dir}"/fd/*; do
     [ -L "${fd}" ] || continue
     target="$(readlink "${fd}" 2>/dev/null || true)"
     case "${target}" in
-      /dev/nvidia*|/dev/infiniband/uverbs*|/dev/nvidiactl*|anon_inode:infiniband*)
+      /dev/nvidia[0-9]*|/dev/nvidia-uvm*|/dev/infiniband/uverbs*|anon_inode:infiniband*)
         holds_dev=1
         break
+        ;;
+      /dev/nvidiactl*)
+        [ "${KEEP_RAY}" = "1" ] || { holds_dev=1; break; }
         ;;
     esac
   done
 
-  # 2) 按无锁 comm 名称匹配已知残留守护/计算进程
+  # 3) 按无锁 comm 名称匹配已知残留守护/计算进程
   match_comm=0
   case "${comm}" in
     raylet|gcs_server|plasma_store|redis-server|dashboard*|runtime_env*|log_monitor)
@@ -90,14 +102,20 @@ for proc_dir in /proc/[0-9]*; do
       match_comm=1
       ;;
     python|python3|python3.*)
+      if [ "${KEEP_RAY}" = "1" ] && [ "${state}" != "D" ]; then
+        cmdline="$(timeout -k 1 1 tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+        if [[ "${cmdline}" =~ (dashboard_agent|runtime_env_agent|log_monitor|ray_32gpu_dispatch|run_32gpu_all|h20_oneclick) ]]; then
+          continue
+        fi
+        if [ "${holds_dev}" = "0" ] && [[ "${cmdline}" =~ (ray/core/src/ray|default_worker\.py) ]]; then
+          continue
+        fi
+      fi
       if [ "${holds_dev}" = "1" ]; then
         match_comm=1
       elif [ "${state}" != "D" ]; then
-        # 仅对非 D 状态的 python 进程带 1 秒超时读 cmdline（安全无卡死）
-        cmdline="$(timeout -k 1 1 tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)"
+        cmdline="${cmdline:-$(timeout -k 1 1 tr '\0' ' ' < "${proc_dir}/cmdline" 2>/dev/null || true)}"
         if [ "${KEEP_WORKER}" = "1" ] && [[ "${cmdline}" == *"zero_ssh_coordinator.py worker"* ]]; then
-          match_comm=0
-        elif [ "${KEEP_RAY}" = "1" ] && [[ "${cmdline}" =~ (ray/core/src/ray|dashboard_agent|runtime_env_agent|log_monitor|ray_32gpu_dispatch|run_32gpu_all|h20_oneclick) ]]; then
           match_comm=0
         elif [ "${KEEP_RAY}" = "1" ]; then
           if [[ "${cmdline}" =~ (zero_ssh_coordinator|eval_|bench_|run_amem|run_vcomm|gpu_guard_holder|vllm|sglang|torchrun) ]]; then
@@ -111,6 +129,7 @@ for proc_dir in /proc/[0-9]*; do
       fi
       ;;
   esac
+  unset cmdline
 
   if [ "${holds_dev}" = "1" ] || [ "${match_comm}" = "1" ]; then
     KILL_LIST+=("${pid}:${comm}:${state}")

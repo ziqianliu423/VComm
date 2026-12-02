@@ -984,21 +984,26 @@ case "${CMD}" in
       fi
     fi
 
-    python3 - "${EXPECTED_GPUS}" "${MASTER_IP}:${RAY_PORT}" <<'PY'
+    env -u LD_PRELOAD VCOMM_AUTOLOAD=0 python3 - "${EXPECTED_GPUS}" "${MASTER_IP}:${RAY_PORT}" <<'PY'
 import sys, time, ray
 target = int(sys.argv[1])
 ray_addr = sys.argv[2]
 ray.init(address=ray_addr, ignore_reinit_error=True)
-last_cur = -1
+last_msg = ""
 while True:
+    alive = sorted(
+        [n.get("NodeManagerAddress", "?") for n in ray.nodes() if n.get("Alive") and n.get("Resources", {}).get("GPU", 0) > 0]
+    )
     cur = int(ray.cluster_resources().get("GPU", 0))
-    if cur != last_cur:
-        print(f"  [Ray Cluster] GPUs online: {cur}/{target}", flush=True)
-        last_cur = cur
+    msg = f"  [Ray Cluster] GPUs online: {cur}/{target} (alive nodes: {', '.join(alive) if alive else 'none'})"
+    if msg != last_msg:
+        print(msg, flush=True)
+        last_msg = msg
     if cur >= target:
         break
     time.sleep(2.0)
 print(f"  [OK] 全部 {cur}/{target} 张 H20 GPU 已在线！", flush=True)
+ray.shutdown()
 PY
 
     run_ray_preflight_all_nodes "${MASTER_IP}:${RAY_PORT}" "${NUM_NODES}"

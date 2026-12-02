@@ -249,7 +249,7 @@ if [ "${1:-}" = "--torchrun" ]; then
   echo "================================================================================"
 
   PORT="${BASE_PORT}"
-  ABLATION_TIMEOUT="${ABLATION_TIMEOUT:-${BENCH_TIMEOUT:-60}}"
+  ABLATION_TIMEOUT="${ABLATION_TIMEOUT:-${BENCH_TIMEOUT:-120}}"
   ABLATION_CONFIGS_FILTER="${ABLATION_CONFIGS:-all}"
   for spec in "${CONFIG_SPECS[@]}"; do
     IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 N_IT <<< "${spec}"

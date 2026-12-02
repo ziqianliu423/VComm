@@ -1,0 +1,9 @@
+group_id,memory_type,transports,num_gpus,system,active_hbm_mb,nccl_hbm_mb,deepep_hbm_mb,reclaimed_mb,cluster_reclaimed_gib,reclaim_pct,leaked_mb,suspend_ms,resume_ms,total_ms,p99_total_ms,nccl_susp_ms,deepep_susp_ms,nccl_res_ms,deepep_res_ms,eff_bw_gibs,va_invariant,rkey_invariant,status
+G1_4N32G_P2P,P2P,IntraNode_NVLink_P2P_Only,32,Upstream_NCCL_232,2305.4,2305.4,0.0,2022.1,63.19,87.71,283.2,2586.08,8839.36,11659.28,13057.42,2370.95,0.00,8308.36,0.00,0.169,1,1,PASS
+G1_4N32G_P2P,P2P,IntraNode_NVLink_P2P_Only,32,VComm,2060.5,2060.5,0.0,1717.6,53.67,83.36,343.0,60.26,452.95,534.03,647.64,28.03,0.00,346.39,0.00,3.141,1,1,PASS
+G2_4N32G_RDMA_Buffer,RDMA_Buffer,CrossNode_RoCEv2_RDMA_Only,32,Upstream_NCCL_232,2780.3,2780.3,0.0,288.0,9.00,10.36,2492.3,439.04,352.99,802.16,826.89,387.96,0.00,337.55,0.00,0.351,1,1,PASS
+G2_4N32G_RDMA_Buffer,RDMA_Buffer,CrossNode_RoCEv2_RDMA_Only,32,VComm,2480.3,2480.3,0.0,2114.7,66.08,85.26,365.6,32.69,102.81,154.55,164.03,22.18,0.00,93.11,0.00,13.362,1,1,PASS
+G3_4N32G_DeepEP,DeepEP,DeepEP_Hybrid_NVLink+NVSHMEM_RDMA,32,Upstream_NCCL_232,4204.2,0.0,4204.2,26.0,0.81,0.62,4178.2,6.51,0.79,7.36,17.72,0.00,0.00,0.00,0.00,3.451,1,1,PASS
+G3_4N32G_DeepEP,DeepEP,DeepEP_Hybrid_NVLink+NVSHMEM_RDMA,32,VComm,3890.2,0.0,3890.2,3627.8,113.37,93.25,262.5,379.48,1595.84,2063.17,2355.15,0.00,344.71,0.00,1413.68,1.717,1,1,PASS
+G4_4N32G_All_Mix,All_Mix,Mixed_P2P+RDMA_Buffer+DeepEP,32,Upstream_NCCL_232,-1,-1,-1,-1,0.00,0.00,-1,-1,-1,-1,-1,-1,-1,-1,-1,0.000,0,0,DEADLOCK_TIMEOUT
+G4_4N32G_All_Mix,All_Mix,Mixed_P2P+RDMA_Buffer+DeepEP,32,VComm,6580.3,2872.3,3708.0,6464.3,202.01,98.24,116.0,284.61,1702.42,1987.03,2291.74,71.80,193.20,538.95,1115.57,3.177,1,1,PASS

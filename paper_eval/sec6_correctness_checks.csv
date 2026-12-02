@@ -1,0 +1,9 @@
+check_id,detail,measured_metric,status
+C1a,ibv_rereg_mr_cannot_preserve_vmm_rkey,rc=-1_errno=22_rkey_broken=1,PASS
+C1b,connectx_zero_based_imkey_rkey_invariance,rkey=0x40000000_invariant=1,PASS
+C2,local_inv_fence_100x_fault_injection,fence_dereg_us=677.55_blocked=100/100_wc=12_canary_err=0,PASS
+C3_1frags,klm_umr_1x2MiB_stitch,umr_rebind_us=4.81_bw_gbs=19.22_bit_err=0,PASS
+C3_16frags,klm_umr_16x2MiB_stitch,umr_rebind_us=3.26_bw_gbs=24.08_bit_err=0,PASS
+C3_64frags,klm_umr_64x2MiB_stitch,umr_rebind_us=3.47_bw_gbs=24.29_bit_err=0,PASS
+C3_256frags,klm_umr_256x2MiB_stitch,umr_rebind_us=4.96_bw_gbs=24.29_bit_err=0,PASS
+C3_1024frags,klm_umr_1024x2MiB_stitch,umr_rebind_us=5.45_bw_gbs=24.29_bit_err=0,PASS

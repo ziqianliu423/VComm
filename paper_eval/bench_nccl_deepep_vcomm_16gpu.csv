@@ -1,0 +1,9 @@
+category,point,native_ms,native_bw_gbps,vcomm_ms,vcomm_bw_gbps,vcomm_overhead_pct,vcomm_post_resume_ms,vcomm_post_resume_bw_gbps,post_resume_overhead_pct
+nccl_allreduce,1.0MB,0.0922,21.32,0.1294,15.20,40.35,0.1333,14.75,44.58
+nccl_allreduce,8.0MB,0.2166,72.63,0.2161,72.79,-0.23,0.2499,62.93,15.37
+nccl_allreduce,32.0MB,0.3393,185.43,0.3555,176.96,4.77,0.3680,170.97,8.46
+nccl_allreduce,128.0MB,0.8647,291.02,0.8496,296.21,-1.75,0.9673,260.16,11.87
+nccl_allreduce,512.0MB,2.5685,391.92,2.4937,403.67,-2.91,2.8602,351.94,11.36
+deepep_disp_comb,512tok,2.7952,12.00,2.8382,11.82,1.54,4.6054,7.29,64.76
+deepep_disp_comb,2048tok,10.6881,12.56,13.9883,9.59,30.88,12.9699,10.35,21.35
+deepep_disp_comb,4096tok,20.1802,13.30,22.6410,11.86,12.19,20.4888,13.10,1.53

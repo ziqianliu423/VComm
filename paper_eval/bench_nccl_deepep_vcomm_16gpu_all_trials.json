@@ -1,0 +1,82 @@
+{
+  "metadata": {
+    "cluster": "2x8 NVIDIA H20 (16 GPUs, NVLink intra-node + RoCEv2 inter-node)",
+    "commit": "820a1e8",
+    "native_nccl_lib": "/opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7",
+    "vcomm_nccl_lib": "/opt/vcomm/lib/libnccl.so.2.32.7",
+    "deepep_mode": "v1_hybrid_nvl_rdma",
+    "deepep_shape": "BF16, H=4096, E=64, Top-4",
+    "num_trials": 5,
+    "offload_ms": 641.29,
+    "onload_ms": 1549.52,
+    "hbm_before_mb": 4187.8,
+    "hbm_after_mb": 735.8,
+    "hbm_reclaimed_mb": 3452.0,
+    "rkey_invariant": true,
+    "va_invariant": true
+  },
+  "nccl_allreduce": [
+    {
+      "size_mb": 1.0,
+      "native_trials_ms": [0.1137, 0.0892, 0.0922, 0.0906, 0.2554],
+      "vcomm_steady_trials_ms": [0.1941, 0.1798, 0.1084, 0.0975, 0.1294],
+      "vcomm_post_resume_trials_ms": [0.1333, 0.1371, 0.1024, 0.1433, 0.0938]
+    },
+    {
+      "size_mb": 8.0,
+      "native_trials_ms": [0.5086, 0.1997, 0.2166, 0.25, 0.2058],
+      "vcomm_steady_trials_ms": [0.2126, 0.221, 0.1966, 0.2161, 0.2299],
+      "vcomm_post_resume_trials_ms": [0.2749, 0.2499, 0.2246, 0.2575, 0.239]
+    },
+    {
+      "size_mb": 32.0,
+      "native_trials_ms": [0.3644, 0.3393, 0.3304, 0.361, 0.3264],
+      "vcomm_steady_trials_ms": [0.4092, 0.3555, 0.4246, 0.3311, 0.3264],
+      "vcomm_post_resume_trials_ms": [0.5518, 0.3515, 0.3496, 0.4094, 0.368]
+    },
+    {
+      "size_mb": 128.0,
+      "native_trials_ms": [1.0151, 0.8536, 0.8638, 0.8725, 0.8647],
+      "vcomm_steady_trials_ms": [0.8831, 0.8496, 0.8474, 0.8539, 0.8487],
+      "vcomm_post_resume_trials_ms": [1.2677, 0.9673, 0.8733, 1.0375, 0.8553]
+    },
+    {
+      "size_mb": 512.0,
+      "native_trials_ms": [2.4986, 2.4811, 7.8319, 3.0582, 2.5685],
+      "vcomm_steady_trials_ms": [2.8459, 2.4662, 2.4741, 2.4937, 2.6005],
+      "vcomm_post_resume_trials_ms": [5.2637, 2.7868, 2.7893, 2.8602, 3.4742]
+    }
+  ],
+  "deepep_disp_comb": [
+    {
+      "tokens": 512,
+      "payload_mb": 16,
+      "native_disp_trials_ms": [1.4031, 1.3732, 1.3825, 1.3967, 1.3956],
+      "native_comb_trials_ms": [1.3648, 1.391, 1.4017, 1.3996, 1.4067],
+      "vcomm_steady_disp_trials_ms": [1.4631, 1.4262, 1.4116, 1.4073, 1.3992],
+      "vcomm_steady_comb_trials_ms": [1.4493, 1.4408, 1.4212, 1.4266, 1.4216],
+      "vcomm_post_resume_disp_trials_ms": [2.5743, 2.4666, 2.4266, 2.1655, 1.8173],
+      "vcomm_post_resume_comb_trials_ms": [2.1457, 2.4648, 2.4278, 2.1788, 1.4607]
+    },
+    {
+      "tokens": 2048,
+      "payload_mb": 64,
+      "native_disp_trials_ms": [5.3354, 5.2927, 5.3454, 5.3336, 5.5573],
+      "native_comb_trials_ms": [5.2849, 5.3699, 5.3246, 5.3528, 7.7037],
+      "vcomm_steady_disp_trials_ms": [7.2202, 7.218, 5.2935, 6.4784, 7.5952],
+      "vcomm_steady_comb_trials_ms": [7.3384, 5.3075, 6.7703, 7.1823, 5.3128],
+      "vcomm_post_resume_disp_trials_ms": [7.9916, 11.2001, 5.7737, 5.0694, 5.2653],
+      "vcomm_post_resume_comb_trials_ms": [8.8589, 7.244, 5.1631, 5.0616, 7.1961]
+    },
+    {
+      "tokens": 4096,
+      "payload_mb": 128,
+      "native_disp_trials_ms": [10.167, 9.9312, 10.166, 10.4297, 10.0089],
+      "native_comb_trials_ms": [10.3078, 10.014, 10.2221, 9.9713, 10.0142],
+      "vcomm_steady_disp_trials_ms": [13.5243, 11.9868, 12.6752, 10.1684, 11.8051],
+      "vcomm_steady_comb_trials_ms": [10.3356, 13.7556, 10.2235, 10.6542, 16.3856],
+      "vcomm_post_resume_disp_trials_ms": [10.2221, 10.2881, 10.1634, 10.0896, 11.0183],
+      "vcomm_post_resume_comb_trials_ms": [10.0747, 10.2668, 10.0449, 10.4308, 16.335]
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+category,point,payload_mb,upstream_nccl_ms,upstream_nccl_bw_gbps,vcomm_nccl_offload0_ms,vcomm_nccl_offload0_bw_gbps,latency_delta_pct,bw_delta_pct,upstream_disp_ms,upstream_comb_ms,vcomm_run_disp_ms,vcomm_run_comb_ms,note
+nccl_allreduce,1.0MB,1.0,0.3516,5.59,0.4300,4.57,22.30,-18.25,,,,,first_point_cold_warmup_busbw
+nccl_allreduce,8.0MB,8.0,0.1923,81.80,0.5400,29.13,180.81,-64.39,,,,,anomaly_jitter_or_algo_switch_busbw
+nccl_allreduce,32.0MB,32.0,0.3542,177.64,0.9467,66.46,167.28,-62.59,,,,,non_monotonic_32MB_gt_128MB_in_vcomm_run_busbw
+nccl_allreduce,128.0MB,128.0,0.8431,298.50,0.8995,279.78,6.69,-6.27,,,,,near_parity_busbw
+nccl_allreduce,512.0MB,512.0,2.5825,389.80,2.5029,402.18,-3.08,3.18,,,,,line_rate_parity_vcomm_slightly_faster_busbw
+deepep_v1_disp_comb,512tok,16.0,2.6882,12.48,2.7207,12.33,1.21,-1.20,1.3427,1.3455,1.3816,1.3391,both_runs_native_deepep_repeatability_totbw
+deepep_v1_disp_comb,2048tok,64.0,10.0369,13.37,10.1601,13.21,1.23,-1.20,4.9497,5.0872,5.0797,5.0805,both_runs_native_deepep_repeatability_totbw
+deepep_v1_disp_comb,4096tok,128.0,19.7727,13.58,19.7894,13.56,0.08,-0.15,9.7997,9.9730,9.9159,9.8735,both_runs_native_deepep_repeatability_totbw

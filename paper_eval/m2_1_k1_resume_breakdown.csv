@@ -1,0 +1,8 @@
+phase,stage_id,stage_name,call_count,latency_ms,avg_ms,max_ms,pct_of_resume,root_cause
+Suspend,S0,Suspend_Total_Local105_Peer57_D2H434MB,162,375.76,,,0.00,105 discrete cuMemUnmap/Release + 434MB sync D2H cudaMemcpy + 57 peer unmap
+Resume,R1,Stage1_Local_105_VMM_CreateMap_H2D434MB,105,262.35,2.50,,3.44,105 discrete cuMemCreate/Map + 434MB sync H2D cudaMemcpy
+Resume,R2_3,Stage2_3_Barrier_And_32Rank_ON2_HandleExchange,32,64.83,,,0.85,bootstrapBarrier(0xBEEF) + O(N^2) bootstrapSend/Recv across all 32 ranks
+Resume,R4a,Stage4a_Serial_UDS_GetFd_RPC,57,307.55,5.40,13.11,4.03,Serial UDS RPC to peer proxy thread calling cuMemExportToShareableHandle under RM lock contention
+Resume,R4b,Stage4b_Serial_cuMemImport_cuMemMap_SetAccess,57,5020.35,88.08,292.10,65.82,PRIMARY BOTTLENECK: 8 GPUs/node x 57 handles = 456 concurrent cross-GPU P2P ioctls serialized on NVIDIA RM lock & NVLink TLB shootdown (~200x slowdown)
+Resume,R5,Stage5_Final_Barrier_Straggler_Wait,32,1972.17,,,25.86,Unbalanced 8-GPU RM lock tail latency across 32 ranks waiting at bootstrapBarrier(0xCAFE)
+Resume,R_TOT,Resume_Total_Measured,162,7627.25,,,100.00,Stage 4b + Stage 5 account for 6992.52 ms (91.68%) of total Resume latency

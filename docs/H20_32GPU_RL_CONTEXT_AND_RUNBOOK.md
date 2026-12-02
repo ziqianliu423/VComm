@@ -93,7 +93,37 @@ bash scripts/h20_32gpu/h20_oneclick.sh clean
 
 ---
 
-### 3.3 查看结果明细、Ray 底层日志与重新生成论文图表
+### 3.3 多 MoE 模型扩展评测（4 种真实 MoE 架构，极简端到端 Gain + 单轮耗时 + 单轮训练量）
+
+为验证 VComm 在不同参数规模（`30.5B` $\to$ `106.3B` $\to$ `122.1B` $\to$ `235.1B`）、不同注意力机制（标准 GQA + QK-Norm、高头数 GQA + Dense 首层替换、3:1 DeltaNet 混合注意力）及不同非对称推理并行度（`Rollout TP=1 / TP=4 / TP=8`）下的一致收益，已内置基于 HuggingFace 官方 `config.json` 精确维度的 **4-MoE 扩展套件**：
+
+| 模型 (`MODEL_NAME`) | 总参数 / 激活 | 精确官方结构维度 (`HF config.json`) | Train 并行 (`32 GPUs`) | Rollout 并行 (`util=0.70`) | 单轮训练量 (`Prompts×G`, `MaxResp`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Qwen3-30B-A3B`** | `30.53B` / `3.30B` | `48L`, `H=2048`, `32Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=768)` | `TP=2, PP=1, EP=32` | `TP=1` × 32 副本 (`56.87 GiB/卡`, `96 KiB/tok`) | `128×8 = 1,024` 轨迹 (`~10.5M` tok, `16K`) |
+| **`GLM-4.5-Air`** | `106.27B` / `12.10B` | `46L` (`L0 Dense 10944` + `45 MoE`), `H=4096`, `96Q/8KV (hd=128)`, `128E Top-8 + 1 Shared (inter=1408)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`49.50 GiB/卡`, `46 KiB/tok`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
+| **`Qwen3.5-122B-A10B`** | `122.11B` / `9.77B` | `48L` (`36 DeltaNet + 12 GatedAttn hd=256`), `H=3072`, `256E Top-8 + 1 GatedShared (inter=1024)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`56.86 GiB/卡`, `12 KiB/tok + 36.6 MiB SSM`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
+| **`Qwen3-235B-A22B`** | `235.09B` / `22.14B` | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=1536)` | `TP=4, PP=2, EP=32` | `TP=8` × 4 副本 (`54.74 GiB/卡`, `1 KV head/卡 = 47 KiB/tok`) | `64×8 = 512` 轨迹 (`~5.3M` tok, `16K`) |
+
+```bash
+# 1) 一键顺序跑完新增的 3 种 MoE 模型（Qwen3-30B-A3B / GLM-4.5-Air / Qwen3-235B-A22B）
+#    终端仅输出精简 Step 进度 + 单轮时间/单轮训练量/端到端 Gain 表，并自动合并已有的 Qwen3.5-122B-A10B 生成 4 模型总表！
+REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 2) 只跑其中某一个扩展模型（例如单独跑 GLM-4.5-Air 或 Qwen3-235B-A22B）
+REUSE_RAY=1 SCALE_MODELS="GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+REUSE_RAY=1 SCALE_MODELS="Qwen3-235B-A22B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 3) 如需重跑全部 4 种模型（含 Qwen3.5-122B-A10B）并强制覆盖旧记录
+RESET_E2E=1 REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air Qwen3.5-122B-A10B Qwen3-235B-A22B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+```
+
+输出文件说明：
+- 各模型独立结果：`/root/workspace/vcomm_eval_out/results/h20_e2e_compare_<model_arch>_4x8.jsonl`
+- 4 模型合并总表数据：`/root/workspace/vcomm_eval_out/results/h20_moe_scale_summary_4x8.jsonl`
+
+---
+
+### 3.4 查看结果明细、Ray 底层日志与重新生成论文图表
 
 ```bash
 # 1) 在 Master 查看 4 方案 E2E 原始 JSONL（含每个稳态 step 的 raw_steps 与 30+ 项显存/阶段拆解）

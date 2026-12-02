@@ -15,14 +15,15 @@
 #     bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>
 #
 # Modes for `master <mode>`:
-#   - rl     : Real THUDM/slime + Exact Qwen3-30B-A3B + DeepEP + VComm + TMS
-#              (High-Gain Asymmetric TP=1 16K Long-CoT Multi-Wave GRPO)
-#   - e2e    : Side-by-side 2x8 H20 E2E Comparison (`No-Offload` vs
-#              `Full_Teardown` vs `VCommPool_Full`) with Speedup Table
-#   - all    : Run `rl` + `e2e` sequentially (Recommended!)
-#   - train  : Launch real `/root/slime/train.py` with optimal High-Gain 2x8 H20
-#              Asymmetric Long-CoT Qwen3-30B-A3B GRPO parameters
-#              (requires MODEL_DIR=/path/to/Qwen3-30B-A3B DATASET_PATH=/path/to/data.jsonl)
+#   - rl     : Real THUDM/slime + Exact MoE + DeepEP + VComm + TMS
+#              (High-Gain Asymmetric Long-CoT Multi-Wave GRPO)
+#   - e2e    : Side-by-side H20 E2E Comparison (`No-Offload`, `Upstream_NCCL_232`,
+#              `Full_Teardown`, `VCommPool_Full`) for a single `MODEL_NAME`
+#   - scale  : Scale 4-scheme E2E RL across multiple MoE models (`Qwen3-30B-A3B`,
+#              `GLM-4.5-Air`, `Qwen3-235B-A22B`, plus `Qwen3.5-122B-A10B`) with
+#              minimalist observability (End-to-End Gain, 1-Iter Time, 1-Iter Workload)
+#   - all    : Run `rl` + `e2e` sequentially
+#   - train  : Launch real `/root/slime/train.py` with optimal High-Gain H20 GRPO args
 # ==============================================================================
 
 set -euo pipefail
@@ -637,7 +638,7 @@ case "${CMD}" in
     ;;
 
   master)
-    MODE="${2:-all}"          # rl | e2e | all | train
+    MODE="${2:-all}"          # rl | e2e | scale | all | train
     NUM_NODES="${NUM_NODES:-2}"
     DEEPEP_BACKEND="${DEEPEP_BACKEND:-auto}"   # auto | v1_hybrid | elastic | v1_ll
     REQ_RAY_PORT="${RAY_HEAD_PORT:-6389}"
@@ -704,7 +705,7 @@ PY
     # Guard against container images pre-setting MODEL_NAME to an internal checkpoint string
     # (e.g. Tencent container's `MODEL_NAME=HY4P-R3-SFT0820-RL0823-...`)
     case "${VCOMM_MODEL_NAME:-${MODEL_NAME:-}}" in
-      Qwen3-235B-A22B|Qwen3.5-122B-A10B|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
+      Qwen3-235B-A22B|Qwen3.5-122B-A10B|GLM-4.5-Air|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
         CLEAN_MODEL_NAME="${VCOMM_MODEL_NAME:-${MODEL_NAME}}"
         ;;
       *)
@@ -712,23 +713,51 @@ PY
         ;;
     esac
 
+    resolve_model_defaults() {
+      # Outputs: "<MODEL_ARCH>|<ROLLOUT_TP>|<MAX_RESP_LEN>|<NUM_PROMPTS>"
+      local m="$1"
+      local n_nodes="$2"
+      case "${m}" in
+        Qwen3-235B-A22B)
+          echo "qwen3_235b_a22b|8|16384|64"
+          ;;
+        Qwen3.5-122B-A10B)
+          echo "qwen3_5_122b_a10b|4|32768|128"
+          ;;
+        GLM-4.5-Air)
+          echo "glm_4_5_air|4|32768|128"
+          ;;
+        Qwen3-30B-A3B)
+          if [ "${n_nodes}" -ge 4 ]; then
+            echo "qwen3_30b_a3b|1|16384|128"
+          else
+            echo "qwen3_30b_a3b|1|32768|64"
+          fi
+          ;;
+        Mixtral-8x22B)
+          echo "mixtral_8x22b|4|16384|64"
+          ;;
+        Qwen2.5-72B)
+          echo "qwen2_5_72b|2|16384|64"
+          ;;
+        *)
+          echo "qwen3_5_122b_a10b|4|32768|128"
+          ;;
+      esac
+    }
+
     if [ "${NUM_NODES}" -ge 4 ]; then
-      MODEL_ARCH="${MODEL_ARCH:-qwen3_5_122b_a10b}"
       MODEL_NAME="${CLEAN_MODEL_NAME:-Qwen3.5-122B-A10B}"
-      ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-4}"
-      ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
-      TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
-      MAX_RESP_LEN="${MAX_RESP_LEN:-32768}"
-      NUM_PROMPTS="${NUM_PROMPTS:-128}"
     else
-      MODEL_ARCH="${MODEL_ARCH:-qwen3_30b_a3b}"
       MODEL_NAME="${CLEAN_MODEL_NAME:-Qwen3-30B-A3B}"
-      ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-1}"
-      ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
-      TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
-      MAX_RESP_LEN="${MAX_RESP_LEN:-32768}"
-      NUM_PROMPTS="${NUM_PROMPTS:-64}"
     fi
+    IFS='|' read -r DEF_ARCH DEF_RTP DEF_MAX_RESP DEF_PROMPTS <<< "$(resolve_model_defaults "${MODEL_NAME}" "${NUM_NODES}")"
+    MODEL_ARCH="${MODEL_ARCH:-${DEF_ARCH}}"
+    ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-${DEF_RTP}}"
+    ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
+    TRAJECTORIES_PER_GPU="${TRAJECTORIES_PER_GPU:-32}"
+    MAX_RESP_LEN="${MAX_RESP_LEN:-${DEF_MAX_RESP}}"
+    NUM_PROMPTS="${NUM_PROMPTS:-${DEF_PROMPTS}}"
 
     if [ "${MODE}" = "rl" ] || [ "${MODE}" = "all" ]; then
       echo ""
@@ -878,6 +907,253 @@ print("=" * 142 + "\n")
 PY
     fi
 
+    if [ "${MODE}" = "scale" ]; then
+      # Scale colocated RL E2E evaluation across the 3 additional MoE models (and merge existing Qwen3.5-122B-A10B
+      # results into a unified 4-MoE End-to-End Gain + 1-Iter Time + 1-Iter Workload table).
+      SCALE_MODELS="${SCALE_MODELS:-Qwen3-30B-A3B GLM-4.5-Air Qwen3-235B-A22B}"
+      E2E_SCHEMES="${E2E_SCHEMES:-No-Offload Upstream_NCCL_232 Full_Teardown VCommPool_Full}"
+      SCALE_STEPS="${E2E_STEPS:-3}"
+      echo ""
+      echo "======================================================================================================"
+      echo ">>> [SCALE] 4x8 H20 多 MoE 模型共置 RL 扩展评测 (极简视图: 端到端 Gain + 单轮耗时 + 单轮训练量)"
+      echo ">>>   Models  : ${SCALE_MODELS}"
+      echo ">>>   Schemes : ${E2E_SCHEMES} (Steps=${SCALE_STEPS}: Step 1 Warmup + Steady-State Mean)"
+      echo "======================================================================================================"
+
+      # One-time parallel Ray preflight across all nodes
+      python3 - "${MASTER_IP}:${RAY_PORT}" "${REPO_ROOT}" "${E2E_SCHEMES}" <<'PY'
+import os, subprocess, sys, ray
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+ray_addr, repo_root, schemes = sys.argv[1], sys.argv[2], sys.argv[3]
+need_upstream = ("Upstream_NCCL_232" in schemes.split()) or ("Full_Teardown" in schemes.split())
+ray.init(address=ray_addr, ignore_reinit_error=True)
+alive_nodes = [n for n in ray.nodes() if n.get("Alive") and n.get("Resources", {}).get("GPU", 0) > 0]
+
+@ray.remote(num_cpus=1)
+def _prep_node(repo: str, build_up: bool) -> str:
+    ip = ray.util.get_node_ip_address()
+    vcomm_prefix = os.environ.get("VCOMM_HOME", "/opt/vcomm")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    if os.path.isdir(os.path.join(repo, "python", "vcomm")):
+        subprocess.call(
+            ["make", "-C", os.path.join(repo, "python", "vcomm"), "all", f"CUDA_HOME={cuda_home}", f"NCCL_HOME={vcomm_prefix}", f"EXTRA_LDFLAGS=-L{vcomm_prefix}/lib"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        src_so = os.path.join(repo, "python", "vcomm", "lib", "libvcomm_pg_hook.so")
+        if os.path.isfile(src_so):
+            for dst in (os.path.join(vcomm_prefix, "lib", "libvcomm_pg_hook.so"), os.path.join(vcomm_prefix, "python", "vcomm", "lib", "libvcomm_pg_hook.so")):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                subprocess.call(["cp", "-f", src_so, dst])
+    for sub in (("python", "vcomm"), ("benchmarks",), ("benchmarks", "h20_32gpu")):
+        sdir = os.path.join(repo, *sub)
+        ddir = os.path.join(vcomm_prefix, *sub)
+        if os.path.isdir(sdir) and os.path.isdir(ddir):
+            for fn in os.listdir(sdir):
+                if fn.endswith(".py"):
+                    subprocess.call(["cp", "-f", os.path.join(sdir, fn), os.path.join(ddir, fn)])
+    up_so = "/opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7"
+    if build_up and not os.path.isfile(up_so):
+        b_sh = os.path.join(repo, "scripts", "h20_32gpu", "build_optional_baselines.sh")
+        if os.path.isfile(b_sh):
+            subprocess.call(["bash", b_sh, "--upstream-only"])
+    return f"{ip}:ok"
+
+if alive_nodes:
+    futs = [
+        _prep_node.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n["NodeID"], soft=False)).remote(repo_root, need_upstream)
+        for n in alive_nodes
+    ]
+    print("  [Preflight] " + ", ".join(ray.get(futs)), flush=True)
+PY
+
+      PORT_BASE=29700
+      MODEL_IDX=0
+      TOTAL_MODELS="$(echo "${SCALE_MODELS}" | wc -w | tr -d ' ')"
+      for CUR_MODEL in ${SCALE_MODELS}; do
+        MODEL_IDX=$(( MODEL_IDX + 1 ))
+        IFS='|' read -r CUR_ARCH CUR_RTP CUR_MAX_RESP CUR_PROMPTS <<< "$(resolve_model_defaults "${CUR_MODEL}" "${NUM_NODES}")"
+        CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
+        if [ "${RESET_E2E:-0}" = "1" ]; then
+          rm -f "${CUR_E2E_LOG}"
+        fi
+        echo ""
+        echo "------------------------------------------------------------------------------------------------------"
+        echo ">>> [Model ${MODEL_IDX}/${TOTAL_MODELS}] ${CUR_MODEL} (Rollout TP=${CUR_RTP}, MaxResp=${CUR_MAX_RESP}, Prompts=${CUR_PROMPTS}x${GROUP_SIZE:-8})"
+        echo "------------------------------------------------------------------------------------------------------"
+
+        for SCHEME in ${E2E_SCHEMES}; do
+          PORT_BASE=$(( PORT_BASE + 10 ))
+          RAW_RUN_LOG="${OUT_DIR}/logs/scale_${CUR_ARCH}_${SCHEME}_${NUM_NODES}x${GPUS_PER_NODE}.log"
+          echo "  -> [${CUR_MODEL}] Running ${SCHEME} ..."
+          if [ "${SCALE_VERBOSE:-0}" = "1" ]; then
+            python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \
+              --ray-address="${MASTER_IP}:${RAY_PORT}" \
+              --master-addr="${MASTER_IP}" \
+              --master-port="${PORT_BASE}" \
+              --num-nodes="${NUM_NODES}" \
+              --gpus-per-node="${GPUS_PER_NODE}" \
+              --model-name="${CUR_MODEL}" \
+              --scheme="${SCHEME}" \
+              --steps="${SCALE_STEPS}" \
+              --num-prompts="${CUR_PROMPTS}" \
+              --group-size="${GROUP_SIZE:-8}" \
+              --max-resp-len="${CUR_MAX_RESP}" 2>&1 | tee "${RAW_RUN_LOG}"
+          else
+            # Minimalist live progress: keep full log on disk, show only step completion lines on terminal
+            python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \
+              --ray-address="${MASTER_IP}:${RAY_PORT}" \
+              --master-addr="${MASTER_IP}" \
+              --master-port="${PORT_BASE}" \
+              --num-nodes="${NUM_NODES}" \
+              --gpus-per-node="${GPUS_PER_NODE}" \
+              --model-name="${CUR_MODEL}" \
+              --scheme="${SCHEME}" \
+              --steps="${SCALE_STEPS}" \
+              --num-prompts="${CUR_PROMPTS}" \
+              --group-size="${GROUP_SIZE:-8}" \
+              --max-resp-len="${CUR_MAX_RESP}" 2>&1 | tee "${RAW_RUN_LOG}" | grep --line-buffered -E 'Step [0-9]+/[0-9]+\]' || true
+          fi
+          OUT_LINE="$(grep '^JSON_E2E_SUMMARY,' "${RAW_RUN_LOG}" | tail -n 1 || true)"
+          if [ -z "${OUT_LINE}" ]; then
+            echo "  [ERROR] ${CUR_MODEL} / ${SCHEME} 未生成 JSON_E2E_SUMMARY，末尾日志 (${RAW_RUN_LOG})：" >&2
+            tail -n 30 "${RAW_RUN_LOG}" >&2 || true
+            exit 1
+          fi
+          NEW_JSON="${OUT_LINE#JSON_E2E_SUMMARY,}"
+          python3 - "${CUR_E2E_LOG}" "${SCHEME}" "${NEW_JSON}" <<'PY'
+import json, sys
+from pathlib import Path
+
+log_p = Path(sys.argv[1])
+sch = sys.argv[2]
+new_row = sys.argv[3].strip()
+kept = []
+if log_p.is_file():
+    for ln in log_p.read_text().splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            if json.loads(ln).get("scheme") != sch:
+                kept.append(ln)
+        except Exception:
+            pass
+kept.append(new_row)
+log_p.write_text("\n".join(kept) + "\n")
+PY
+        done
+
+        # Print concise Per-Model End-to-End Gain + 1-Iter Time + 1-Iter Workload table
+        python3 - "${CUR_E2E_LOG}" "${NUM_NODES}x${GPUS_PER_NODE}" <<'PY'
+import json, sys
+from pathlib import Path
+
+order = ["No-Offload", "Upstream_NCCL_232", "Full_Teardown", "VCommPool_Full"]
+rows = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()]
+rows.sort(key=lambda r: order.index(r["scheme"]) if r["scheme"] in order else 99)
+base_no = next((r for r in rows if r["scheme"] == "No-Offload"), rows[0])
+r0 = rows[0]
+m0 = r0["mem_ref"]
+trajs = int(r0.get("trajectories_per_iter", m0.get("total_seqs", 0)))
+gen_m = float(r0.get("gen_tokens_per_iter", m0.get("total_gen_tokens", 0))) / 1e6
+arch_str = r0.get("arch_spec", "")
+
+print("\n" + "=" * 118)
+print(f"[{sys.argv[2]} H20 RL] Model={r0['model']} ({arch_str})")
+print(f"  1-Iter Training Workload : {trajs} trajectories/iter | {gen_m:.2f}M generated & scored tokens/iter")
+print("-" * 118)
+print(f"{'Scheme':<18} | {'Iter Time(s)':>12} | {'Stage (Roll/Trn/Sw+Gr)':>24} | {'1-Iter Workload':>21} | {'E2E tok/s':>11} | {'E2E Gain':>9}")
+print("-" * 118)
+for r in rows:
+    gain = r["e2e_tok_per_s"] / max(1e-6, base_no["e2e_tok_per_s"])
+    sw_gr = r["t_comm_switch_s"] + r["t_graph_recapture_s"]
+    stg = f"{r['t_rollout_s']:5.1f}/{r['t_train_s']:4.1f}/{sw_gr:5.1f}s"
+    wkl = f"{trajs:4d} traj ({gen_m:5.2f}M)"
+    print(
+        f"{r['scheme']:<18} | {r['t_step_total_s']:>11.2f}s | {stg:>24} | {wkl:>21} | "
+        f"{r['e2e_tok_per_s']:>11.1f} | {gain:>8.2f}x"
+    )
+print("=" * 118)
+PY
+      done
+
+      # Aggregate ALL available MoE models (including Qwen3.5-122B-A10B if present) into one unified 4-MoE summary!
+      SCALE_SUMMARY_JSONL="${OUT_DIR}/results/h20_moe_scale_summary_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
+      python3 - "${OUT_DIR}/results" "${REPO_ROOT}/results/h20_32gpu" "${NUM_NODES}x${GPUS_PER_NODE}" "${SCALE_SUMMARY_JSONL}" <<'PY'
+import json, sys
+from pathlib import Path
+
+out_res_dir = Path(sys.argv[1])
+repo_res_dir = Path(sys.argv[2])
+cluster_lbl = sys.argv[3]
+summary_out = Path(sys.argv[4])
+
+model_specs = [
+    ("Qwen3-30B-A3B", "qwen3_30b_a3b", "30.5B/A3.3B (48L,128E,TP2EP32<->TP1)"),
+    ("GLM-4.5-Air", "glm_4_5_air", "106.3B/A12.1B (46L,128E+1S,TP2EP32<->TP4)"),
+    ("Qwen3.5-122B-A10B", "qwen3_5_122b_a10b", "122.1B/A9.8B (48L-Hyb,256E+1S,TP2EP32<->TP4)"),
+    ("Qwen3-235B-A22B", "qwen3_235b_a22b", "235.1B/A22.1B (94L,128E,TP4PP2EP32<->TP8)"),
+]
+scheme_order = ["No-Offload", "Upstream_NCCL_232", "Full_Teardown", "VCommPool_Full"]
+
+merged_lines = []
+table_entries = []
+for m_name, m_arch, m_desc in model_specs:
+    fname = f"h20_e2e_compare_{m_arch}_{cluster_lbl}.jsonl"
+    cand = out_res_dir / fname
+    if not cand.is_file():
+        cand = repo_res_dir / fname
+    if not cand.is_file():
+        continue
+    by_sch = {}
+    for ln in cand.read_text().splitlines():
+        if ln.strip():
+            obj = json.loads(ln)
+            by_sch[obj["scheme"]] = obj
+    for s in scheme_order:
+        if s in by_sch:
+            merged_lines.append(json.dumps(by_sch[s]))
+    if "No-Offload" in by_sch and "VCommPool_Full" in by_sch:
+        table_entries.append((m_name, m_desc, by_sch))
+
+if merged_lines:
+    summary_out.write_text("\n".join(merged_lines) + "\n")
+
+if table_entries:
+    print("\n" + "=" * 144)
+    print(f"=== [{cluster_lbl} H20 MULTI-MOE RL SCALING SUMMARY] End-to-End Gain + 1-Iteration Time + 1-Iteration Workload ===")
+    print(
+        f"{'Model':<18} | {'1-Iter Workload':<21} | {'NoOff(s)':>8} | {'NCCL232(s)':>10} | "
+        f"{'Teardown(s)':>11} | {'VComm(s)':>8} | {'vs NoOff':>8} | {'vs NCCL232':>10} | {'vs Teardown':>11}"
+    )
+    print("-" * 144)
+    for m_name, m_desc, by_sch in table_entries:
+        r_no = by_sch["No-Offload"]
+        r_vc = by_sch["VCommPool_Full"]
+        r_up = by_sch.get("Upstream_NCCL_232")
+        r_td = by_sch.get("Full_Teardown")
+        m_ref = r_vc["mem_ref"]
+        trajs = int(r_vc.get("trajectories_per_iter", m_ref.get("total_seqs", 0)))
+        gen_m = float(r_vc.get("gen_tokens_per_iter", m_ref.get("total_gen_tokens", 0))) / 1e6
+        wkl_s = f"{trajs:4d} traj / {gen_m:5.2f}M tok"
+        t_no = r_no["t_step_total_s"]
+        t_vc = r_vc["t_step_total_s"]
+        t_up_s = f"{r_up['t_step_total_s']:9.2f}s" if r_up else "      N/A "
+        t_td_s = f"{r_td['t_step_total_s']:10.2f}s" if r_td else "       N/A "
+        g_no = f"{r_vc['e2e_tok_per_s'] / max(1e-6, r_no['e2e_tok_per_s']):7.2f}x"
+        g_up = f"{r_vc['e2e_tok_per_s'] / max(1e-6, r_up['e2e_tok_per_s']):9.2f}x" if r_up else "       N/A"
+        g_td = f"{r_vc['e2e_tok_per_s'] / max(1e-6, r_td['e2e_tok_per_s']):10.2f}x" if r_td else "        N/A"
+        print(
+            f"{m_name:<18} | {wkl_s:<21} | {t_no:7.2f}s | {t_up_s} | "
+            f"{t_td_s} | {t_vc:7.2f}s | {g_no} | {g_up} | {g_td}"
+        )
+    print("=" * 144)
+    print(f"  [Saved Combined JSONL] {summary_out}\n")
+PY
+    fi
+
     if [ "${MODE}" = "train" ]; then
       MODEL_DIR="${MODEL_DIR:?请指定 MODEL_DIR=/path/to/Qwen3-30B-A3B}"
       DATASET_PATH="${DATASET_PATH:?请指定 DATASET_PATH=/path/to/dapo-math-17k.jsonl}"
@@ -920,11 +1196,13 @@ PY
   1. 所有机器分别执行一键安装与环境自检:
        bash scripts/h20_32gpu/h20_oneclick.sh setup
 
-  2. 在主节点 (Node 0) 启动 (支持 rl | e2e | all | train):
+  2. 在主节点 (Node 0) 启动 (支持 rl | e2e | scale | all | train):
        - 2x8 H20 (默认 Qwen3-30B-A3B):
            bash scripts/h20_32gpu/h20_oneclick.sh master all
-       - 4x8 H20 (自动启用精确 Qwen3.5-122B-A10B, TP=2+EP=32+DP=16 <-> Rollout TP=4):
-           NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master all
+       - 4x8 H20 主模型 (精确 Qwen3.5-122B-A10B, TP=2+EP=32+DP=16 <-> Rollout TP=4):
+           NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master e2e
+       - 4x8 H20 多 MoE 模型扩展评测 (Qwen3-30B-A3B + GLM-4.5-Air + Qwen3-235B-A22B，自动合并 Qwen3.5-122B-A10B 输出 4 模型总表):
+           REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
 
   3. 在其余从节点执行主节点打印的加入命令:
        RAY_HEAD_PORT=<PORT> bash scripts/h20_32gpu/h20_oneclick.sh worker <MASTER_IP>

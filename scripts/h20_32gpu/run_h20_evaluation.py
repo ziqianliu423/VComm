@@ -469,19 +469,36 @@ class H20EvaluationRunner:
             rows_3b,
         )
 
-        # 3C: Virtualization Layer Management Overhead Bill (Table 2)
-        res_3c = self.ctrl.run_distributed_ranks(
-            node_ranks=list(range(self.num_nodes)),
-            gpus_per_node_list=list(range(self.gpus_per_node)),
-            argv=["python3", py_script, "--mode", "3c", "--heap-mb", "8192", "--switch-samples", "10"],
-            master_port=self.next_port(),
-            env=self.env_for_system("VCommPool"),
-            timeout_sec=900.0,
-            label="se3_3c_overhead_audit",
-        )
-        out_3c = self.save_log("subeval3", "3c_overhead_audit", res_3c)
-        rows_audit = [ln.split("CSV_SE3C_AUDIT,", 1)[1].strip() for ln in out_3c.splitlines() if "CSV_SE3C_AUDIT," in ln]
-        self.write_csv("subeval3_overhead_audit.csv", "category,metric_name,baseline_value,vcomm_offload0_value,vcomm_skip2mb_value,unit", rows_audit)
+        # 3C: Real NCCL (4 P2P + 4 RDMA) Suspend/Resume Overhead Bill vs Upstream NCCL 2.32.7 (Table 2)
+        if self.has_upstream_nccl:
+            jdir_3c = self.logs_dir / "subeval3" / "audit3c_json"
+            jdir_3c.mkdir(parents=True, exist_ok=True)
+            for sys_key, env_key, res_mb, nsamp, st_s in (
+                ("Upstream_NCCL_232", "Upstream_NCCL_232", 0, 3, 0),
+                ("VComm_RES0", "VCommPool", 0, 6, 15),
+                ("VComm_RES2MB", "VCommPool_Skip2MB", 2, 6, 0),
+            ):
+                res_p = self.ctrl.run_distributed_ranks(
+                    node_ranks=list(range(self.num_nodes)),
+                    gpus_per_node_list=list(range(self.gpus_per_node)),
+                    argv=[
+                        "python3", py_script, "--mode", "3c", "--nccl-system", sys_key,
+                        "--switch-samples", str(nsamp), "--steady-seconds", str(st_s),
+                        "--out-json", str(jdir_3c / f"{sys_key}.json"),
+                    ],
+                    master_port=self.next_port(),
+                    env=self.env_for_system(env_key, resident_mb=res_mb),
+                    timeout_sec=600.0,
+                    label=f"se3_3c_{sys_key}",
+                )
+                self.save_log("subeval3", f"3c_{sys_key}", res_p)
+            sum_proc = subprocess.run(
+                ["python3", py_script, "--mode", "3c", "--summarize-json-dir", str(jdir_3c), "--out-dir", str(self.out_root)],
+                capture_output=True, text=True, check=False,
+            )
+            rows_audit = [ln.split("CSV_SE3C_AUDIT,", 1)[1].strip() for ln in (sum_proc.stdout or "").splitlines() if "CSV_SE3C_AUDIT," in ln]
+            if rows_audit:
+                self.write_csv("subeval3_overhead_audit.csv", "category,metric_name,baseline_value,vcomm_offload0_value,vcomm_skip2mb_value,unit", rows_audit)
 
     # ==========================================================================
     # Exp-SubEval-4 (§7.6 — Fig. 7): 3-Axis Scalability (K / Intra-Node / 1024-GPU)

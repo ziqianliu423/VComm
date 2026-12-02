@@ -806,9 +806,15 @@ FORWARD_ENV_KEYS = (
     "INCLUDE_AMEM",
     "VCOMM_GROUPS",
     "K_LIST",
+    "VARIANTS",
+    "ITERS",
+    "RESET_K",
+    "SLEEP_ALLOC_MB",
+    "K_TIMEOUT",
     "STEPS",
     "E2E_STEPS",
     "E2E_SCHEMES",
+    "UPSTREAM_SAMPLES",
     "SWITCH_SAMPLES",
     "STEADY_SECONDS",
     "EP_HEAP_MB",
@@ -1016,6 +1022,15 @@ case "${CMD}" in
         --out-dir "${OUT_DIR}" \
         --summarize-json-dir "${AB_JSON_DIR}" || true
     fi
+    NK_JSON_DIR="${OUT_DIR}/logs/nccl_k_scaling/torchrun_${NUM_NODES}n${WORLD_SIZE}g"
+    if [ -d "${NK_JSON_DIR}" ]; then
+      echo ">>> [EXPORT] 导出已完成的 nccl_k (K=1,2,4,8,16) JSON 结果 (${NK_JSON_DIR}) ..."
+      VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_nccl_k_scaling.py" \
+        --num-nodes "${NUM_NODES}" \
+        --gpus-per-node "${GPUS_PER_NODE}" \
+        --out-dir "${OUT_DIR}" \
+        --summarize-json-dir "${NK_JSON_DIR}" || true
+    fi
     ;;
 
   stop)
@@ -1130,13 +1145,16 @@ PY
       local item
       IFS=',' read -r -a _slist <<< "${SUITES_RAW,,}"
       for item in "${_slist[@]}"; do
-        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ]; then
+        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ]; then
           return 0
         fi
         if [ "${item}" = "full" ]; then
           return 0
         fi
         if [ "${target}" = "audit3c" ] && { [ "${item}" = "audit3c" ] || [ "${item}" = "3c" ] || [ "${item}" = "subeval3_3c" ]; }; then
+          return 0
+        fi
+        if [ "${target}" = "nccl_k" ] && { [ "${item}" = "nccl_k" ] || [ "${item}" = "k_nccl" ] || [ "${item}" = "k16" ] || [ "${item}" = "subeval4a" ] || [ "${item}" = "4a" ]; }; then
           return 0
         fi
         if [ "${item}" = "${target}" ]; then
@@ -1321,6 +1339,18 @@ PY
         "scripts/h20_32gpu/run_subeval3_3c.sh" "--torchrun"
     fi
 
+    # --------------------------------------------------------------------------
+    # Optional Suite 8: 32-GPU Pure-NCCL K=1,2,4,8,16 Scalability (5D Hetero PGs)
+    # --------------------------------------------------------------------------
+    if want_suite "nccl_k"; then
+      echo ""
+      echo "========================================================================"
+      echo ">>> [Suite 8: nccl_k] 32卡纯 NCCL Buffer 异构 5D 并行 K=${K_LIST:-1,2,4,8,16} 可扩展性实验"
+      echo "========================================================================"
+      dispatch_ray_torchrun "nccl_k" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+        "scripts/h20_32gpu/run_nccl_k_scaling.sh" "--torchrun"
+    fi
+
     echo ""
     echo "========================================================================"
     echo ">>> [DONE] 32卡 (${NUM_NODES}x${GPUS_PER_NODE} H20) 实验已完成！结果文件目录: ${OUT_DIR}/results"
@@ -1339,14 +1369,15 @@ PY
        bash scripts/h20_32gpu/run_32gpu_all.sh master all
      支持指定单项或组合 (逗号分隔):
        - all       : 依次跑完 4groups + ablation + dataplane + rl + e2e (推荐)
-       - full      : 依次跑完 4groups + ablation + dataplane + rl + e2e + kscale
+       - full      : 依次跑完 4groups + ablation + dataplane + rl + e2e + kscale + audit3c + nccl_k
        - 4groups   : 32卡 4类通信显存回收与切换开销 (Upstream_NCCL_232 vs VComm)
        - ablation  : 32卡 10正交PG + DeepEP V1 三组消融 (Base -> +Opt1+2+3 -> +Opt1+2+3+4)
        - dataplane : 32卡 Native vs VComm AllReduce + DeepEP 数据面吞吐与双栈切换分解
        - rl        : 32卡 THUDM/slime + Qwen3.5-122B-A10B (32K Long-CoT) + DeepEP + VComm
        - e2e       : 32卡 Qwen3.5-122B-A10B 双向共置 RL 四方案端到端吞吐对比
-       - kscale    : 32卡 Resume 5阶段微秒拆解 + K=1,2,4,8 扩展性测试
+       - kscale    : 32卡 Resume 5阶段微秒拆解 + K=1,2,4,8 同构全局组扩展性测试
        - audit3c   : 32卡 虚拟化层管理开销账单 (Table 2)
+       - nccl_k    : 32卡 纯 NCCL Buffer 异构 5D 并行 K=1,2,4,8,16 可扩展性实验
 
   3. 在 3 台从节点 (Node 1..3) 粘贴主节点打印的一行命令 (全程只需执行一次):
        RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/run_32gpu_all.sh worker <MASTER_IP>

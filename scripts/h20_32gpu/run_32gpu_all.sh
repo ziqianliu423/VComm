@@ -321,6 +321,21 @@ clean_gpu_procs() {
   echo "  [WARN] 清理后最大显存占用仍为 ${used} MiB (阈值 ${thr} MiB)"
 }
 
+_vcomm_content_hash() {
+  for p in "$@"; do
+    if [ -d "${p}" ]; then
+      find "${p}" -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cu' \) \
+        -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+          printf 'PATH %s\n' "${f#./}"
+          tr -d '\r' < "${f}" 2>/dev/null || true
+        done
+    elif [ -f "${p}" ]; then
+      printf 'PATH %s\n' "${p#./}"
+      tr -d '\r' < "${p}" 2>/dev/null || true
+    fi
+  done | sha256sum | awk '{print $1}'
+}
+
 compute_nccl_tree_stamp() {
   # CONTENT hash, not `git status` + mtime. Rationale:
   #   * `git status --porcelain` reports a checkout dirty for reasons that do not change a single byte of
@@ -328,20 +343,6 @@ compute_nccl_tree_stamp() {
   #     trigger a 40-90 min full NVCC rebuild after a trivial `git pull`.
   #   * `git rev-parse HEAD:vcomm_nccl` misses uncommitted-but-real source edits.
   # Hashing the actual .cc/.h/.cu bytes captures exactly what the compiler consumes.
-  _vcomm_content_hash() {
-    for p in "$@"; do
-      if [ -d "${p}" ]; then
-        find "${p}" -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cu' \) \
-          -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
-            printf 'PATH %s\n' "${f#./}"
-            tr -d '\r' < "${f}" 2>/dev/null || true
-          done
-      elif [ -f "${p}" ]; then
-        printf 'PATH %s\n' "${p#./}"
-        tr -d '\r' < "${p}" 2>/dev/null || true
-      fi
-    done | sha256sum | awk '{print $1}'
-  }
   echo "nccl=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_nccl/src")_pool=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")_hook=$(_vcomm_content_hash "${REPO_ROOT}/python/vcomm/csrc")"
 }
 
@@ -388,12 +389,19 @@ ensure_node_built_and_loaded() {
   local cur_stamp old_stamp=""
   cur_stamp="$(compute_nccl_tree_stamp)"
   [ -f "${stamp_file}" ] && old_stamp="$(cat "${stamp_file}" 2>/dev/null || true)"
+  local cur_nccl_only="${cur_stamp%%_pool=*}"
+  local old_nccl_only="${old_stamp%%_pool=*}"
+  local pool_hdr_stamp="${vcomm_prefix}/.build_stamps/pool_hdr.sha256"
+  local pool_hdr_cur
+  pool_hdr_cur="$(_vcomm_content_hash "${REPO_ROOT}/vcomm_pool/include")"
+  mkdir -p "${vcomm_prefix}/.build_stamps"
+  [ -f "${pool_hdr_stamp}" ] || printf '%s\n' "${pool_hdr_cur}" > "${pool_hdr_stamp}"
 
   local need_full_nccl=0
   if [ "${force_rebuild}" = "1" ] || \
      [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
-     [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
-     { [ -n "${old_stamp}" ] && [ "${cur_stamp}" != "${old_stamp}" ]; }; then
+     { [ -n "${old_nccl_only}" ] && [ "${cur_nccl_only}" != "${old_nccl_only}" ]; } || \
+     [ "$(cat "${pool_hdr_stamp}" 2>/dev/null || echo none)" != "${pool_hdr_cur}" ]; then
     need_full_nccl=1
   fi
 

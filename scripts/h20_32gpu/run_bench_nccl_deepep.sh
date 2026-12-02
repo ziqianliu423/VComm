@@ -112,7 +112,20 @@ if [ "${SKIP_CLEAN}" = "0" ]; then
   fi
 fi
 
-# Ensure libvcomm_pool.so & libvcomm_pg_hook.so are up-to-date
+ulimit -l unlimited 2>/dev/null || true
+ulimit -n 65536 2>/dev/null || true
+
+# Ensure libvcomm_hostname_shim.so, libvcomm_pool.so & libvcomm_pg_hook.so are up-to-date
+mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
+if [ -f "${SCRIPT_DIR}/vcomm_hostname_shim.c" ]; then
+  CC_BIN="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
+  if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || \
+     [ "${SCRIPT_DIR}/vcomm_hostname_shim.c" -nt /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
+    echo ">>> [REBUILD] Updating libvcomm_hostname_shim.so ..."
+    "${CC_BIN}" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so "${SCRIPT_DIR}/vcomm_hostname_shim.c" -ldl || true
+  fi
+fi
+
 if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
   if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
@@ -122,6 +135,7 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
      [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
+     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pool.so ] || \
      ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
     echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
     make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${CUDA_HOME_CUR}"
@@ -135,7 +149,9 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
   fi
   if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
      [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable; then
+     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+     ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_tms_enter_disable || \
+     ! strings /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q "VCOMM_USE_BATCH_SUSPEND"; then
     echo ">>> [REBUILD] Updating libvcomm_pg_hook.so + libvcomm_symm_ep.so ..."
     mkdir -p "${REPO_ROOT}/python/vcomm/lib" /opt/vcomm/lib /opt/vcomm/python/vcomm/lib
     make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${CUDA_HOME_CUR}" || true
@@ -146,6 +162,14 @@ if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
     cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so
   fi
   cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
+fi
+
+# Auto-build clean Upstream NVIDIA NCCL 2.32.7 baseline if missing (set AUTO_BUILD_UPSTREAM=0 to skip)
+if [ "${AUTO_BUILD_UPSTREAM:-1}" = "1" ] && \
+   [ ! -f /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 ] && \
+   [ -f "${SCRIPT_DIR}/build_optional_baselines.sh" ]; then
+  echo ">>> [BASELINE] 未检测到纯净 Upstream NCCL 2.32.7，自动编译 (一次性 ~45s) ..."
+  bash "${SCRIPT_DIR}/build_optional_baselines.sh" --upstream-only || true
 fi
 
 # Locate stock/upstream libnccl.so.2 for a 100% clean Native baseline
@@ -253,6 +277,14 @@ else
 fi
 echo "================================================================================"
 
+REAL_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
+NODE_HOST_OVR="${VCOMM_HOSTNAME_OVERRIDE:-${REAL_HOST}-node${NODE_RANK}}"
+SYS_PRELOAD="$(echo "${LD_PRELOAD:-}" | tr ',:' '\n' | grep -vE '(^$|libvcomm|libnccl|libamem|torch_memory_saver)' | paste -sd: - || true)"
+SHIM_PRELOAD=""
+if [ -f /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
+  SHIM_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so"
+fi
+
 # ==============================================================================
 # Phase 1: Native NCCL + Native DeepEP (ZERO VComm hooks, stock NCCL if present)
 # ==============================================================================
@@ -264,19 +296,20 @@ if [ -n "${ORIG_NCCL_SO}" ]; then
   ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
   NATIVE_LD_PATH="${ORIG_NCCL_DIR}${CLEAN_LD_PATH:+:${CLEAN_LD_PATH}}"
 fi
+NATIVE_PRELOAD=""
+for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "${ORIG_NCCL_SO}"; do
+  [ -n "${_p}" ] && NATIVE_PRELOAD="${NATIVE_PRELOAD:+${NATIVE_PRELOAD}:}${_p}"
+done
 NATIVE_ENV=(
   "${COMMON_NET_ENV[@]}"
+  "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
   "VCOMM_AUTOLOAD=0"
   "VCOMM_ENABLE_OFFLOAD=0"
   "VCOMM_POOL_ENABLE_OFFLOAD=0"
   "VLLM_NCCL_SO_PATH="
   "LD_LIBRARY_PATH=${NATIVE_LD_PATH}"
+  "LD_PRELOAD=${NATIVE_PRELOAD}"
 )
-if [ -n "${ORIG_NCCL_SO}" ]; then
-  NATIVE_ENV+=("LD_PRELOAD=${ORIG_NCCL_SO}")
-else
-  NATIVE_ENV+=("LD_PRELOAD=")
-fi
 
 env "${NATIVE_ENV[@]}" torchrun \
   --nnodes="${NUM_NODES}" \
@@ -296,9 +329,13 @@ sleep 3
 # ==============================================================================
 echo ""
 echo ">>> [Phase 2/2] Running VCOMM + NCCL + VCOMM + DeepEP ..."
-VCOMM_PRELOAD="/opt/vcomm/lib/libvcomm_pg_hook.so:/opt/vcomm/lib/libnccl.so.2.32.7"
+VCOMM_PRELOAD=""
+for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "/opt/vcomm/lib/libvcomm_pg_hook.so" "/opt/vcomm/lib/libnccl.so.2.32.7"; do
+  [ -n "${_p}" ] && VCOMM_PRELOAD="${VCOMM_PRELOAD:+${VCOMM_PRELOAD}:}${_p}"
+done
 VCOMM_ENV=(
   "${COMMON_NET_ENV[@]}"
+  "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
   "VCOMM_AUTOLOAD=1"
   "VCOMM_ENABLE_OFFLOAD=1"
   "VCOMM_POOL_ENABLE_OFFLOAD=1"

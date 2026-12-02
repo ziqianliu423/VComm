@@ -70,7 +70,12 @@ if [ "${BUILD_UPSTREAM}" = "1" ] && [ ! -f "${BUNDLE_DIR}/upstream_nccl/libnccl.
   if [ -d "${REPO_ROOT}/vcomm_nccl" ] && [ -f "${REPO_ROOT}/patches/vcomm_nccl_v2.32.7.patch" ]; then
     cp -a "${REPO_ROOT}/vcomm_nccl" "${TMP_UP}"
     rm -rf "${TMP_UP}/.git" "${TMP_UP}/build"
-    (cd "${TMP_UP}" && git apply -R "${REPO_ROOT}/patches/vcomm_nccl_v2.32.7.patch")
+    if ! (cd "${TMP_UP}" && git apply -R "${REPO_ROOT}/patches/vcomm_nccl_v2.32.7.patch"); then
+      echo "[Baseline] Reverse patch failed (vcomm_nccl diverged) -> cloning clean NVIDIA/nccl v2.32.7-1 ..."
+      rm -rf "${TMP_UP}"
+      git clone --depth 1 --branch v2.32.7-1 https://github.com/NVIDIA/nccl.git "${TMP_UP}" || \
+        git clone --depth 1 https://github.com/NVIDIA/nccl.git "${TMP_UP}"
+    fi
   else
     git clone --depth 1 --branch v2.32.7-1 https://github.com/NVIDIA/nccl.git "${TMP_UP}" || \
       git clone --depth 1 https://github.com/NVIDIA/nccl.git "${TMP_UP}"

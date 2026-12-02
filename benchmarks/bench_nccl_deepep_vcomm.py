@@ -45,7 +45,7 @@ def detect_loaded_libs() -> Dict[str, Any]:
                 path = parts[-1]
                 if "libnccl" in path and path not in nccl_paths:
                     nccl_paths.append(path)
-                if ("libvcomm" in path) and path not in vcomm_paths:
+                if ("libvcomm" in path) and ("hostname_shim" not in path) and path not in vcomm_paths:
                     vcomm_paths.append(path)
     except Exception:
         pass
@@ -630,11 +630,18 @@ def compare_reports(
 
     if vc.get("vcomm_offload"):
         vo = vc["vcomm_offload"]
+        ep_bd = ""
+        if vo.get("ep_onload_local_ms", 0.0) > 0.0 or vo.get("ep_onload_peers_ms", 0.0) > 0.0:
+            ep_bd = (
+                f" [local {vo.get('ep_onload_local_ms', 0.0):.1f} + "
+                f"b1 {vo.get('ep_onload_barrier1_ms', 0.0):.1f} + "
+                f"peers {vo.get('ep_onload_peers_ms', 0.0):.1f} ms]"
+            )
         print(f"{'-' * 116}")
         print(
             f"  3) VComm Offload/Onload & HBM Reclamation:\n"
             f"     Offload: {vo['total_offload_ms']:.2f} ms (NCCL {vo['nccl_offload_ms']:.2f} ms + DeepEP {vo['ep_offload_ms']:.2f} ms) | "
-            f"Onload: {vo['total_onload_ms']:.2f} ms (NCCL {vo['nccl_onload_ms']:.2f} ms + DeepEP {vo['ep_onload_ms']:.2f} ms)\n"
+            f"Onload: {vo['total_onload_ms']:.2f} ms (NCCL {vo['nccl_onload_ms']:.2f} ms + DeepEP {vo['ep_onload_ms']:.2f} ms{ep_bd})\n"
             f"     HBM: {vo['hbm_before_mb']:.1f} MB -> {vo['hbm_sleep_mb']:.1f} MB "
             f"(Reclaimed {vo['reclaimed_mb']:.1f} MB/GPU) | "
             f"RKeyInvariant={vo['rkey_invariant']} | VAInvariant={vo['va_invariant']}"
@@ -921,6 +928,10 @@ def main() -> None:
             "total_onload_ms": round(float(on_res.get("total_ms", 0.0)), 2),
             "nccl_onload_ms": round(float(on_res.get("nccl_ms", 0.0)), 2),
             "ep_onload_ms": round(float(on_res.get("ep_ms", 0.0)), 2),
+            "ep_onload_local_ms": round(float(on_res.get("ep_local_ms", 0.0)), 2),
+            "ep_onload_barrier1_ms": round(float(on_res.get("ep_barrier1_ms", 0.0)), 2),
+            "ep_onload_peers_ms": round(float(on_res.get("ep_peers_ms", 0.0)), 2),
+            "ep_onload_barrier2_ms": round(float(on_res.get("ep_barrier2_ms", 0.0)), 2),
             "rkey_invariant": bool(on_res.get("all_rkeys_invariant", True)),
             "va_invariant": bool(on_res.get("all_vas_invariant", True)),
         }

@@ -919,7 +919,11 @@ class H20ColocatedEvalActor:
             _offload_train_weights_to_cpu()
 
             # Physically allocate Rollout model weights + SGLang runtime workspace on GPU!
-            free_before_rwt_gib = gpu_free_gib() / float(ranks_per_phys_gpu)
+            # Synchronize free-HBM MIN across all ranks on Gloo world group so TP/EP peers never diverge on
+            # rollout wave count / CUDA graph bucket or activation-recompute policy due to ~20 MiB CUDA context jitter!
+            _sync_f = torch.tensor([gpu_free_gib() / float(ranks_per_phys_gpu)], dtype=torch.float64)
+            dist.all_reduce(_sync_f, op=dist.ReduceOp.MIN)
+            free_before_rwt_gib = float(_sync_f.item())
             eff_rwt_gib = max(0.5, min(target_rollout_res_gib, free_before_rwt_gib - 1.2))
             rollout_wt_bytes = int(eff_rwt_gib * (1024 ** 3))
             rollout_wt_tensor = torch.empty((rollout_wt_bytes,), dtype=torch.uint8, device=self.device)
@@ -927,7 +931,9 @@ class H20ColocatedEvalActor:
             torch.cuda.synchronize()
 
             # Measure REAL free HBM in Rollout phase & allocate Paged KV (+ DeltaNet SSM) Cache!
-            free_rollout_gib = gpu_free_gib() / float(ranks_per_phys_gpu)
+            _sync_rk = torch.tensor([gpu_free_gib() / float(ranks_per_phys_gpu)], dtype=torch.float64)
+            dist.all_reduce(_sync_rk, op=dist.ReduceOp.MIN)
+            free_rollout_gib = float(_sync_rk.item())
             avail_kv_gib = max(0.5, free_rollout_gib * 0.86)
             block_tokens = 16
             kv_block_bytes = max(4096, int(prof["kv_bytes_per_tok_per_gpu"]) * block_tokens)
@@ -1020,10 +1026,13 @@ class H20ColocatedEvalActor:
             t_switch_accum += (time.perf_counter() - ts1) - recap_train_s
 
             # Restore Train weights/optimizer to GPU & measure real available activation HBM!
+            # AllReduce MIN across all 32 ranks so every TP/EP peer selects the exact same recompute policy!
             _onload_train_weights_to_gpu()
             fixed_train_tokens = fixed_cpu.to(self.device)
             del fixed_cpu
-            avail_act_gib = max(0.5, gpu_free_gib() * 0.88)
+            _sync_act = torch.tensor([max(0.5, gpu_free_gib() * 0.88)], dtype=torch.float64)
+            dist.all_reduce(_sync_act, op=dist.ReduceOp.MIN)
+            avail_act_gib = float(_sync_act.item())
             recomp_policy, recomp_pct = _select_recompute_policy(avail_act_gib)
 
             # ---------------- C. GRPO Training Forward + Backward + Optimizer Step ----------------
@@ -1134,6 +1143,14 @@ class H20ColocatedEvalActor:
                     "train_recomp_layers_pct": recomp_pct,
                 }
             )
+            if self.rank == 0:
+                print(
+                    f"    [{scheme} Step {step_id}/{n_steps}] "
+                    f"KV={avail_kv_gib:.2f}GiB (MaxBS={max_conc_bs}, Waves={rollout_waves}) | "
+                    f"Recompute={recomp_policy} | Roll={t_rollout_s:.2f}s | Train={t_train_s:.2f}s | "
+                    f"Switch={t_switch_accum:.3f}s | GraphRecap={t_graph_recap:.3f}s",
+                    flush=True,
+                )
 
         for g_obj, *_ in roll_graphs:
             g_obj.reset()

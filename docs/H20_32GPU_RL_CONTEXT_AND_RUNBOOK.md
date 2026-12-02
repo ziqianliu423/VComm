@@ -154,12 +154,23 @@ python scripts/h20_32gpu/plot_h20_32gpu_breakdown.py \
 
 ## 4. 已归档入库的 4×8 (32-GPU) H20 实测结果摘要
 
-原始数据与论文矢量图均已保存在本仓库 `results/h20_32gpu/` 下：
-- `results/h20_32gpu/h20_e2e_compare_qwen3_5_122b_a10b_4x8.jsonl`（4 方案端到端显存 + 阶段耗时拆解）
+原始数据与论文矢量图均已保存在本仓库 `results/h20_32gpu/` 下（详见 `results/h20_32gpu/README.md`）：
+- `results/h20_32gpu/h20_moe_scale_summary_4x8.jsonl`（多 MoE 模型端到端汇总 JSONL：含单轮耗时、单轮训练量与逐 step 明细）
+- `results/h20_32gpu/h20_e2e_compare_qwen3_5_122b_a10b_4x8.jsonl`（`Qwen3.5-122B-A10B` 4 方案端到端拆解）
+- `results/h20_32gpu/h20_e2e_compare_qwen3_235b_a22b_4x8.jsonl`（`Qwen3-235B-A22B` 4 方案端到端拆解）
 - `results/h20_32gpu/h20_slime_qwen3_5_122b_a10b_4x8.json`（Slime + DeepEP 完整瀑布流与 `0.70..0.90` 利用率扫描）
 - `results/h20_32gpu/figures/fig_h20_32gpu_qwen35_122b_breakdown.pdf` & `.png`（3 联论文分解图）
 
-### 4.1 4 方案端到端双向共置 RL 对比（稳态 Step 2–3 均值，每步 `1,024` 轨迹 / `20.60M` tokens）
+### 4.0 多 MoE 模型扩展评测核心汇总（单轮训练量 + 单轮时间 + 端到端 Gain）
+
+| Model | 1-Iter Workload | `NoOff(s)` | `NCCL232(s)` | `Teardown(s)` | `VComm(s)` | **vs `NoOff`** | **vs `NCCL232`** | **vs `Teardown`** |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3.5-122B-A10B`** (`122.1B/A9.8B`) | `1,024` traj / `20.60M` tok (`32K`) | `36.53s` | `37.69s` | `44.28s` | **`27.51s`** | **`1.33×`** | **`1.37×`** | **`1.61×`** |
+| **`Qwen3-235B-A22B`** (`235.1B/A22.1B`) | `512` traj / `5.14M` tok (`16K`) | `56.19s` | `56.73s` | `59.46s` | **`43.35s`** | **`1.30×`** | **`1.31×`** | **`1.37×`** |
+
+> 其余两个模型（`Qwen3-30B-A3B` 与 `GLM-4.5-Air`）可随时通过 `REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale` 增量补齐并自动合入总表。
+
+### 4.1 `Qwen3.5-122B-A10B` 4 方案端到端双向共置 RL 对比（稳态 Step 2–3 均值，每轮 `1,024` 轨迹 / `20.60M` tokens）
 
 | Scheme | E2E `tok/s` | vs `No-Offload` | Rollout `Avail KV` | `MaxBS` / `Waves` | Train `Act. Pool` & Recompute | `Roll(s)` | `Train(s)` | `Switch(s)` | `GraphRecap(s)` | `Total(s)` |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -171,7 +182,21 @@ python scripts/h20_32gpu/plot_h20_32gpu_breakdown.py \
 - **`VCommPool_Full` 相对加速比**：**`1.33×`** vs `No-Offload`、**`1.37×`** vs `Upstream_NCCL_232`、**`1.61×`** vs `Full_Teardown`。
 - **`Full_Teardown` 切换惩罚精细拆解（`15.435s`，占单步 `34.86%`）**：`Destroy+Bootstrap = 4.053s`（`2.228s` 销毁注销 + `1.825s` TCPStore/拓扑发现）+ `RDMA QP/MR 重建 = 6.639s` + `24 档 Decode CUDA Graph 重捕获 = 4.743s`；`VCommPool_Full` 仅需 `0.927s + 0.000s`（**快 `16.7×`**）。
 
-### 4.2 长思维链（`32 traj/GPU × 16K gen`）归一化吞吐（`h20_slime_qwen3_5_122b_a10b_4x8.json`）
+### 4.2 `Qwen3-235B-A22B` 4 方案端到端双向共置 RL 对比（稳态 Step 2–3 均值，每轮 `512` 轨迹 / `5.14M` tokens）
+
+- **精确结构与并行拓扑**：`94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=1536)`；**Train** `TP=4, PP=2, EP=32`（单卡 `41.08 GiB` 权重+FP32 优化器） $\leftrightarrow$ **Rollout** `TP=8`（4 个推理副本，单卡 `54.74 GiB` 权重，1 KV 头复制 `47 KiB/tok`）。
+- **单轮工作量**：`64 prompts × 8 = 512` 轨迹/轮，生成并评分 `5,135,147`（`5.14M`）tokens/轮，GRPO 优化器步训练 `131,072` tokens/轮。
+
+| Scheme | E2E `tok/s` (`traj/s`) | vs `No-Offload` | Rollout `Avail KV` | `MaxBS` / `Waves` | Train `Act. Pool` & Recompute | `Roll(s)` | `Train(s)` | `Switch(s)` | `GraphRecap(s)` | `Total(s)` |
+| :--- | ---: | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **`No-Offload`** | `91,386.5` (`9.11`) | `1.00×` | `5.53 GiB` (Leak `4.94G`) | `7` / `19w` | `30.70 GiB` (`65%` attn+moe) | `49.66s` | `6.14s` | `0.002s` | `0.000s` | `56.19s` |
+| **`Upstream_NCCL_232`** | `90,520.2` (`9.03`) | `0.99×` | `5.68 GiB` (Leak `4.90G`) | `7` / `19w` | `30.70 GiB` (`65%` attn+moe) | `49.28s` | `6.28s` | `0.851s` | `0.000s` | `56.73s` |
+| **`Full_Teardown`** | `86,360.6` (`8.61`) | `0.95×` | `9.48 GiB` (`0.00G` Leak) | `12` / `11w` | `34.17 GiB` (`35%` attn only) | `35.74s` | `6.57s` | `11.089s` | `5.745s` | `59.46s` |
+| **`VCommPool_Full` (Ours)** | **`118,467.0` (`11.81`)** | **`1.30×`** | **`10.52 GiB` (`+90.4%`)** | **`14` / `10w`** | **`33.97 GiB` (`35%` attn only)** | **`36.29s`** | **`5.53s`** | **`1.174s`** | **`0.000s`** | **`43.35s`** |
+
+- **双向加速同时生效**：Rollout KV 翻倍（`5.53 -> 10.52 GiB`）使并发度 `7 -> 14`、波次 `19 -> 10`（Rollout `49.66s -> 36.29s`，快 **`1.37×`**）；Train 激活池从 `30.70 GiB` 扩至 `33.97 GiB`，重计算从 `65%` 降至 `35%`（Train `6.14s -> 5.53s`，快 **`11.1%`**）；`Full_Teardown` 付出 `11.089s + 5.745s = 16.834s`（占整轮 `28.31%`）重建惩罚，`VCommPool_Full` 仅需 `1.174s + 0.000s`（切换快 **`14.3×`**）。
+
+### 4.3 长思维链（`32 traj/GPU × 16K gen`）归一化吞吐（`h20_slime_qwen3_5_122b_a10b_4x8.json`）
 - **单卡通信显存回收**：`5,755.3 MiB/GPU`（32 卡合计 **`180 GiB`**），休眠态残余仅 `1.58 GiB/GPU`，`graph_max_err = 0.0`，`va_invariant = 1.0`。
 - **SGLang `util=0.70` 主指标**：KV 容量 `2.36 → 8.01 GiB`（`+239.6%`，并发 `5 → 19 seqs/replica`），48 层混合 Decode 实测吞吐 `605.8 → 992.3 tok/s/GPU`（`+64.3%`），工作量归一化 `traj/s/GPU` 加速比：**Fixed-Batch (`32 traj/GPU`) = `1.580×`**（目标 `T(1536): 13.34h → 8.44h`），**Capacity-Matched (`20 → 76 traj/GPU`) = `1.574×`**，VComm 切换耗时占比仅 `0.38%` / `0.17%`。
 

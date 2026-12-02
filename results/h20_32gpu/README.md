@@ -1,0 +1,65 @@
+# 4×8 H20 (32-GPU) Colocated RL Experimental Results Archive
+
+本目录归档了 **4×8 = 32 张 NVIDIA H20**（单卡可用显存 `95.00 GiB`，ConnectX-7 RoCEv2 多口聚合 `GID=3`，`CUDA 12.9`）集群上的真实双向共置 RL 端到端评测结果与论文图表。
+
+---
+
+## 1. 归档文件清单
+
+- **`h20_moe_scale_summary_4x8.jsonl`**：多 MoE 模型扩展评测合并结果（稳态 Step 2–3 均值及逐 step 原始记录 `raw_steps`）。
+- **`h20_e2e_compare_qwen3_5_122b_a10b_4x8.jsonl`**：`Qwen3.5-122B-A10B`（`122.11B / A9.77B`）4 方案端到端原始 JSONL。
+- **`h20_e2e_compare_qwen3_235b_a22b_4x8.jsonl`**：`Qwen3-235B-A22B`（`235.09B / A22.14B`）4 方案端到端原始 JSONL。
+- **`h20_slime_qwen3_5_122b_a10b_4x8.json`**：`THUDM/slime` + `DeepEP` 显存瀑布流与 `0.70..0.90` 静态池利用率敏感性扫描。
+- **`figures/fig_h20_32gpu_qwen35_122b_breakdown.{pdf,png}`**：`Qwen3.5-122B-A10B` 竖向显存拆解 + 横向阶段耗时拆解三联论文图。
+
+---
+
+## 2. 多 MoE 模型端到端核心汇总（单轮训练量 + 单轮时间 + 端到端 Gain）
+
+统一采用 SGLang 共置默认静态池比例 `mem_fraction_static = 0.70`，每方案运行 3 步（Step 1 Warmup，统计 Step 2–3 稳态均值）：
+
+| 模型 (`MODEL_NAME`) | 官方精确结构与非对称并行 (`32×H20`) | 单轮训练量 (`1-Iter Workload`) | `No-Offload` (`s`) | `NCCL 2.32` (`s`) | `Full_Teardown` (`s`) | `VCommPool_Full` (`s`) | **vs `No-Offload`** | **vs `NCCL 2.32`** | **vs `Full_Teardown`** |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Qwen3.5-122B-A10B`** (`122.1B/A9.8B`) | `48L` (`36 DeltaNet + 12 GatedAttn`), `H=3072`, `256E-Top8+1S`, `TP2EP32 <-> Roll TP4` | `1,024` 轨迹 / `20.60M` gen tok (`32K` max, `131K` train tok) | `36.53s` | `37.69s` | `44.28s` | **`27.51s`** | **`1.33×`** | **`1.37×`** | **`1.61×`** |
+| **`Qwen3-235B-A22B`** (`235.1B/A22.1B`) | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E-Top8`, `TP4PP2EP32 <-> Roll TP8` | `512` 轨迹 / `5.14M` gen tok (`16K` max, `131K` train tok) | `56.19s` | `56.73s` | `59.46s` | **`43.35s`** | **`1.30×`** | **`1.31×`** | **`1.37×`** |
+
+---
+
+## 3. 各模型详细阶段与显存拆解
+
+### 3.1 `Qwen3-235B-A22B`（`235.09B` 总参数 / `22.14B` 激活，`94L`, `Train TP4PP2EP32 <-> Rollout TP8`）
+- **单轮训练工作量**：`64 prompts × 8 = 512` 条轨迹/轮，生成并打分 **`5,135,147` (`5.14M`) tokens/轮**（`MaxResp=16384`），GRPO 优化器步训练 **`131,072` tokens/轮**。
+- **单卡权重与状态规模**：Rollout 权重 `54.74 GiB/GPU`（`TP=8`，4 个独立推理副本，单卡 `1` 个复制 KV 头 = `47.0 KiB/tok`）；Train 分片权重+FP32 主权重优化器 `41.08 GiB/GPU`（`PP=2` 每级 47 层，`EP=32` 每卡 4 个本地专家）。
+
+| Scheme | 单轮总时间 | `Roll(s)` | `Train(s)` | `WS(s)` | `Switch(s)` | `GraphRecap(s)` | Rollout `Avail KV` (`MaxBS` / `Waves`) | Train `Act. Pool` & 重计算档位 | E2E `tok/s` (`traj/s`) | **E2E Gain** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: |
+| **`No-Offload`** | `56.19s` | `49.66s` | `6.14s` | `0.38s` | `0.002s` | `0.000s` | `5.53 GiB` (Leak `4.94G`, `BS=7` / `19w`) | `30.70 GiB` (`65%` attn+moe) | `91,386.5` (`9.11`) | `1.00×` |
+| **`Upstream_NCCL_232`** | `56.73s` | `49.28s` | `6.28s` | `0.31s` | `0.851s` | `0.000s` | `5.68 GiB` (Leak `4.90G`, `BS=7` / `19w`) | `30.70 GiB` (`65%` attn+moe) | `90,520.2` (`9.03`) | `0.99×` |
+| **`Full_Teardown`** | `59.46s` | `35.74s` | `6.57s` | `0.33s` | `11.089s` | `5.745s` | `9.48 GiB` (`0.00G` Leak, `BS=12` / `11w`) | `34.17 GiB` (`35%` attn only) | `86,360.6` (`8.61`) | `0.95×` |
+| **`VCommPool_Full` (Ours)** | **`43.35s`** | **`36.29s`** | **`5.53s`** | `0.35s` | **`1.174s`** | **`0.000s`** | **`10.52 GiB` (`+90.4%`, `BS=14` / `10w`)** | **`33.97 GiB` (`35%` attn only)** | **`118,467.0` (`11.81`)** | **`1.30×`** |
+
+- **关键发现**：
+  1. **双向收益同时兑现**：`VCommPool_Full` 在 Rollout 阶段释放 `4.94 GiB` 训练通信泄漏，使可用 KV Cache 从 `5.53 GiB` 翻倍至 **`10.52 GiB`（`+90.4%`）**，单副本并发度从 `7` 翻倍至 **`14`**、波次从 `19` 压降至 **`10`**（Rollout 耗时 `49.66s -> 36.29s`，快 **`1.37×`**）；同时在 Train 阶段释放 `3.58 GiB` 推理通信泄漏，使激活可用显存跨过选择性重计算阈值（`30.70 -> 33.97 GiB`），重计算比例从 `65%` 降至 `35%`，**训练耗时从 `6.14s` 进一步缩短至 `5.53s`（快 `11.1%`）**。
+  2. **彻底消除重建与重捕获惩罚**：`Full_Teardown` 虽同样减少了推理波次，但每轮付出 `11.089s` 通信组/RDMA QP/MR 销毁重建（Destroy `2.40s` + Bootstrap/Topo `2.09s` + QP/DeepEP `5.14s`）+ `5.745s` 24 档 Decode CUDA Graph 重捕获 = **`16.834s`（占整轮 `28.31%`）**，导致端到端反而慢至 `59.46s`（`0.95×`）；`VCommPool_Full` 凭借 VA 不变性与 Indirect MKey 免重注册仅需 **`1.174s + 0.000s`**（切换快 **`14.3×`**）。
+
+---
+
+### 3.2 `Qwen3.5-122B-A10B`（`122.11B` 总参数 / `9.77B` 激活，`48L` 3:1 Hybrid DeltaNet, `Train TP2EP32 <-> Rollout TP4`）
+- **单轮训练工作量**：`128 prompts × 8 = 1,024` 条轨迹/轮，生成并打分 **`20,595,498` (`20.60M`) tokens/轮**（`MaxResp=32768`），GRPO 优化器步训练 **`131,072` tokens/轮**。
+
+| Scheme | 单轮总时间 | `Roll(s)` | `Train(s)` | `WS(s)` | `Switch(s)` | `GraphRecap(s)` | Rollout `Avail KV` (`MaxBS` / `Waves`) | Train `Act. Pool` & 重计算档位 | E2E `tok/s` (`traj/s`) | **E2E Gain** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: |
+| **`No-Offload`** | `36.53s` | `28.98s` | `7.10s` | `0.45s` | `0.002s` | `0.000s` | `3.46 GiB` (Leak `4.89G`, `BS=8` / `16w`) | `15.71 GiB` (`65%` attn+moe) | `563,773.4` (`28.03`) | `1.00×` |
+| **`Upstream_NCCL_232`** | `37.69s` | `29.03s` | `7.15s` | `0.49s` | `1.020s` | `0.000s` | `3.59 GiB` (Leak `4.74G`, `BS=8` / `16w`) | `15.71 GiB` (`65%` attn+moe) | `546,515.7` (`27.17`) | `0.97×` |
+| **`Full_Teardown`** | `44.28s` | `21.98s` | `6.35s` | `0.51s` | `10.692s` | `4.743s` | `7.39 GiB` (`0.00G` Leak, `BS=17` / `8w`) | `19.09 GiB` (`35%` attn only) | `465,094.0` (`23.12`) | `0.82×` |
+| **`VCommPool_Full` (Ours)** | **`27.51s`** | **`18.94s`** | `7.16s` | `0.48s` | **`0.927s`** | **`0.000s`** | **`8.25 GiB` (`+138%`, `BS=19` / `7w`)** | **`18.91 GiB` (`35%` attn only)** | **`748,564.6` (`37.22`)** | **`1.33×`** |
+
+---
+
+## 4. 继续补齐其余 2 种 MoE 模型（`Qwen3-30B-A3B` 与 `GLM-4.5-Air`）命令
+
+在 Master（`29.191.137.55`）执行以下命令，跑完后会自动合并本目录已归档的 `Qwen3.5-122B-A10B` 与 `Qwen3-235B-A22B`，输出完整 4 模型汇总表：
+
+```bash
+REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+```

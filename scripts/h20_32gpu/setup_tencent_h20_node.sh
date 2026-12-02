@@ -24,14 +24,21 @@ WITH_SLIME=1
 NODE_TAG=""
 PREFIX_DIR="${PREFIX_DIR:-/opt/vcomm}"
 REPLACE_SYSTEM_NCCL="${REPLACE_SYSTEM_NCCL:-1}"
-CLEAN_BUILD_OBJS="${CLEAN_BUILD_OBJS:-1}"
+# KEEP THE OBJECT FILES BY DEFAULT. `vcomm_nccl/build/obj` holds the per-arch NVCC output and takes
+# 40-90 min to regenerate on 544 host+device translation units; `git pull` + a wrapper-script edit
+# must never throw that away. Opt in to reclaiming the space with `--clean-objs` / CLEAN_BUILD_OBJS=1.
+CLEAN_BUILD_OBJS="${CLEAN_BUILD_OBJS:-0}"
 SKIP_BASHRC="${SKIP_BASHRC:-0}"
+CHECK_ONLY=0
 
 for arg in "$@"; do
   case "${arg}" in
     --with-baselines) WITH_BASELINES=1 ;;
     --with-slime)     WITH_SLIME=1 ;;
     --no-slime)       WITH_SLIME=0 ;;
+    --clean-objs)     CLEAN_BUILD_OBJS=1 ;;
+    --keep-objs)      CLEAN_BUILD_OBJS=0 ;;
+    --check|--dry-run) CHECK_ONLY=1 ;;
     --node-rank=*)    NODE_TAG="${arg#*=}" ;;
     --prefix=*)       PREFIX_DIR="${arg#*=}" ;;
   esac
@@ -56,6 +63,35 @@ USE_TX_GH=0
 if curl -fsSL --connect-timeout 2 --max-time 4 \
      "https://mirrors.tencent.com/github.com/ziqianliu423/VComm.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
   USE_TX_GH=1
+fi
+
+# ------------------------------------------------------------------------------------------------
+# `--check` / `--dry-run`: report the build decision and exit BEFORE touching GPU, apt, pip, git, or .o.
+# Side-effect free by construction: nothing above this point has written outside /tmp.
+# ------------------------------------------------------------------------------------------------
+if [ "${CHECK_ONLY}" = "1" ]; then
+  echo "=== [CHECK] VComm setup pre-flight (read-only) ==="
+  echo "  repo            : ${REPO_ROOT}"
+  echo "  prefix          : ${PREFIX_DIR}"
+  echo "  CUDA            : ${CUDA_HOME:-/usr/local/cuda}"
+  echo "  GPU arch        : ${GPU_ARCH:-auto(probe)}"
+  echo "  CLEAN_BUILD_OBJS: ${CLEAN_BUILD_OBJS} (0 = 保留 .o 缓存)"
+  for art in lib/libnccl.so.2.32.7 lib/libvcomm_pool.so lib/libvcomm_pg_hook.so; do
+    if [ -f "${PREFIX_DIR}/${art}" ]; then echo "  artifact        : present  ${art}"; else echo "  artifact        : MISSING  ${art}"; fi
+  done
+  echo "  obj cache       : $(du -sh "${REPO_ROOT}/vcomm_nccl/build/obj" 2>/dev/null | awk '{print $1}') (${REPO_ROOT}/vcomm_nccl/build/obj)"
+  echo -n "  compile?        : "
+  if [ "${VCOMM_FAST_BUILD:-1}" = "1" ] && [ "${FORCE_REBUILD:-0}" != "1" ] && \
+     [ -f "${PREFIX_DIR}/lib/libnccl.so.2.32.7" ] && [ -f "${PREFIX_DIR}/lib/libvcomm_pool.so" ] && \
+     [ -f "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" ] && \
+     CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" GPU_ARCH="${GPU_ARCH:-sm_90}" PREFIX_DIR="${PREFIX_DIR}" \
+     VCOMM_CHECK_UPTODATE=1 bash "${REPO_ROOT}/scripts/build_vcomm.sh" >/dev/null 2>&1; then
+    echo "NO  (content stamps match: all C++/CUDA components up to date)"
+  else
+    echo "YES (artifacts missing or C++ content changed)"
+  fi
+  echo "=== [CHECK] done: nothing was deleted, compiled, installed or probed ==="
+  exit 0
 fi
 
 echo "=== [1/6] Checking Mirrors & System Build Dependencies (TencentMirror=${USE_TX_MIRROR}, TencentGH=${USE_TX_GH}) ==="
@@ -313,7 +349,24 @@ fi
 
 echo "=== [4/6] Building & Installing VComm (${GPU_ARCH}) -> ${PREFIX_DIR} ==="
 cd "${REPO_ROOT}"
-rm -rf vcomm_pool/build python/vcomm/lib vcomm_nccl/build/lib/libvcomm_pool.so "${PREFIX_DIR}/lib/libvcomm_pool.so"
+
+# Fast path: if every C++/CUDA component already matches its content stamp and the
+# installed artifacts are present, the whole compile step is a no-op. Without this,
+# a `git pull` that only touched Python/shell files still paid a full rebuild.
+VCOMM_SETUP_REBUILT=0
+if [ "${VCOMM_FAST_BUILD:-1}" = "1" ] && [ "${FORCE_REBUILD:-0}" != "1" ] && \
+   [ -f "${PREFIX_DIR}/lib/libnccl.so.2.32.7" ] && [ -f "${PREFIX_DIR}/lib/libvcomm_pool.so" ] && \
+   [ -f "${PREFIX_DIR}/lib/libvcomm_pg_hook.so" ] && \
+   CUDA_HOME="${CUDA_HOME}" GPU_ARCH="${GPU_ARCH}" PREFIX_DIR="${PREFIX_DIR}" \
+   VCOMM_CHECK_UPTODATE=1 bash "${REPO_ROOT}/scripts/build_vcomm.sh" >/dev/null 2>&1; then
+  echo ">>> [4/6] All VComm C++/CUDA components up to date -> skipping compile, restaging only"
+  VCOMM_SETUP_REBUILT=1
+fi
+
+if [ "${VCOMM_SETUP_REBUILT}" != "1" ]; then
+# Do NOT wipe vcomm_pool/build or vcomm_nccl/build/obj here: make already rebuilds exactly what changed,
+# and `vcomm_nccl/build/obj` is 40-90 min of NVCC output. Only the stale link-time artifacts are replaced.
+rm -f python/vcomm/lib/libvcomm_pool.so vcomm_nccl/build/lib/libvcomm_pool.so "${PREFIX_DIR}/lib/libvcomm_pool.so"
 make -C vcomm_pool all CUDA_HOME="${CUDA_HOME}" GPU_ARCH="${GPU_ARCH}" CXX="${CXX_BIN}" EXTRA_LDFLAGS="${EXTRA_LDFLAGS}"
 mkdir -p vcomm_nccl/build/lib
 cp -f vcomm_pool/build/libvcomm_pool.so vcomm_nccl/build/lib/libvcomm_pool.so
@@ -327,6 +380,7 @@ REPLACE_SYSTEM_NCCL="${REPLACE_SYSTEM_NCCL}" \
 CLEAN_BUILD_OBJS="${CLEAN_BUILD_OBJS}" \
 JOBS="$(nproc 2>/dev/null || echo 32)" \
   bash "${REPO_ROOT}/scripts/install_vcomm_slime.sh"
+fi
 
 PROFILE_FILE="/etc/profile.d/vcomm.sh"
 if [ "${PREFIX_DIR}" != "/opt/vcomm" ] || [ ! -d /etc/profile.d ] || [ ! -w /etc/profile.d ]; then

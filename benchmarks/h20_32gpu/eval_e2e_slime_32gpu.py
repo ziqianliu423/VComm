@@ -38,8 +38,12 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import ray
-from ray.util.placement_group import placement_group, remove_placement_group
+try:  # `--dry-run` is a structure-only HBM fit check: keep it importable outside the H20 runtime image.
+    import ray
+    from ray.util.placement_group import placement_group, remove_placement_group
+except ModuleNotFoundError:  # pragma: no cover - only hit on laptops/CI running `--dry-run`
+    ray = None  # type: ignore[assignment]
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -50,6 +54,215 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 for p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), "/root/slime"):
     if os.path.isdir(p) and p not in sys.path:
         sys.path.insert(0, p)
+
+
+def _remote(**kw: Any) -> Any:
+    """`ray.remote(**kw)` with a no-op fallback so `--dry-run` works where ray is not installed."""
+    return ray.remote(**kw) if ray is not None else (lambda c: c)
+
+
+def estimate_sharded_layer_bytes(prof: Dict[str, Any], tp_size: int, ep_size: int, layer_idx: int = 0) -> int:
+    """Exact BF16 parameter bytes of one `ShardedTransformerLayer` (mirrors its __init__ shapes).
+
+    Lets `--dry-run` verify a new architecture profile fits 95 GiB H20 HBM *without* touching CUDA,
+    Ray, or any model weights — pure structure-faithful arithmetic from the HF `config.json` fields.
+    """
+    tp = max(1, tp_size)
+    ep = max(1, ep_size)
+    h = int(prof["hidden_size"])
+    n = 2 * h  # ln1 + ln2 RMSNorm weights
+
+    full_interval = int(prof.get("full_attention_interval", 4))
+    hybrid = bool(prof.get("is_hybrid_qwen3_5", False))
+    is_lin = hybrid and ((layer_idx + 1) % full_interval != 0)
+    if is_lin:
+        lk = max(1, int(prof["linear_num_key_heads"]) // tp) * int(prof["linear_key_head_dim"])
+        lv = max(1, int(prof["linear_num_value_heads"]) // tp) * int(prof["linear_value_head_dim"])
+        cd = 2 * lk + lv
+        n += h * cd + h * lv + h * (lv // int(prof["linear_value_head_dim"])) * 2 + cd * int(prof["linear_conv_kernel_dim"])
+        n += (lv // int(prof["linear_value_head_dim"])) * 2 + int(prof["linear_value_head_dim"]) + lv * h
+    else:
+        hd = int(prof["head_dim"])
+        q = max(hd, (int(prof["num_heads"]) * hd) // tp)
+        kv = max(hd, (int(prof["num_kv_heads"]) * hd) // max(1, min(tp, int(prof["num_kv_heads"]))))
+        n += h * q * (2 if hybrid else 1) + h * kv * 2 + q * h
+        if bool(prof.get("has_qk_norm", hybrid)):
+            n += 2 * hd
+
+    if bool(prof["is_moe"]) and layer_idx >= int(prof.get("first_k_dense_replace", 0)):
+        ne = max(ep, int(prof["num_experts"]))
+        inter = max(128, int(prof["moe_inter_size"]) // max(1, int(prof.get("etp", 1))))
+        n += h * ne + (ne // ep) * h * inter * 3
+        sh = int(prof.get("shared_expert_inter_size", 0))
+        if sh > 0:
+            si = max(128, sh // tp)
+            n += 3 * h * si + (h if prof.get("has_shared_expert_gate") else 0)
+    else:
+        inter = max(256, int(prof.get("dense_inter_size", prof.get("ffn_inter_size", h * 4))) // tp)
+        n += 3 * h * inter
+    return n * 2  # BF16
+
+
+def dry_run_profile(prof: Dict[str, Any], world_size: int, hbm_gib: float = 95.0) -> Dict[str, Any]:
+    tp_sz = min(int(prof["tp"]), world_size)
+    pp_sz = min(int(prof["pp"]), max(1, world_size // tp_sz))
+    ep_sz = min(int(prof["ep"]), world_size) if prof["is_moe"] else 1
+    roll_tp = min(int(prof["rollout_tp"]), world_size)
+    local_layers = max(2, int(prof["num_layers"]) // max(1, pp_sz))
+    mirror = tp_sz * pp_sz
+    mirror_gpus = max(1, world_size // mirror) if mirror else 1
+    # Per-rank train weights = one full BF16 copy spread over the whole cluster (TP x PP x DP mirrors), i.e.
+    # the HF-declared param count divided by `world_size`. Cross-checked against the archived 4x8 runs:
+    #   122B -> 227.45 / 32 = 7.1 GiB/rank; measured weights+grad+opt = 33.4 GiB = 4.7x (ZeRO-sharded bottom,
+    #   2.6x, plus SGLang/Train comm buffers); 235B -> 437.9 / 32 = 13.7 GiB/rank, measured 41.1 GiB = 3.0x.
+    # Dividing by TP x PP alone would over-count by the DP degree.
+    shard_div = float(max(1, min(world_size, tp_sz * pp_sz * mirror_gpus)))
+    if "total_params_b" in prof:
+        param_gib = float(prof["total_params_b"]) * 1e9 * 2.0 / float(1024 ** 3) / shard_div
+    else:  # dense profiles without a declared count: fall back to the shape estimator
+        layers = [estimate_sharded_layer_bytes(prof, tp_sz, ep_sz, li) for li in range(local_layers)]
+        param_gib = sum(layers) / shard_div / float(1024 ** 3)
+    # Train-state conventions, as a multiple of the BF16 weight bytes held by one rank (DeepSpeed/Megatron
+    # accounting: bf16 weight 1x + bf16 grad 1x + fp32 master 2x + fp32 AdamW m/v 4x = 8x unsharded):
+    #   * `2.6x` = ZeRO-1/DP-sharded optimizer (master + moments split over the DP mirror group)
+    #   * `8.0x` = naive full Dist-FP32 master + on-GPU AdamW (no optimizer sharding)
+    # The H20 4x8 runs sit in between (30B measured 12.8 GiB vs 3.5 GiB weights; 122B 33.4 GiB vs 7.8 GiB),
+    # so both conventions are reported and `train_opt_note` states which one the topology needs.
+    train_gib_naive = param_gib * 8.0
+    train_gib_sharded = param_gib * 2.6
+    act_per_layer = (4096 * int(prof["hidden_size"]) * int(prof.get("act_scale_mult", 24)) * 2) / float(1024 ** 3)
+    act_full_gib = local_layers * act_per_layer
+    # Same non-OOM tier ladder as `_select_recompute_policy`: (tier, retained activation fraction, extra compute %).
+    tiers = (
+        ("None", 1.0, 0.0),
+        ("Selective(core_attn)", 0.65, 35.0),
+        ("Selective(core_attn+moe_act)", 0.35, 65.0),
+        ("Full(100%)", 0.0, 100.0),
+    )
+
+    def _pick_tier(train_state_gib: float) -> Tuple[str, float, float]:
+        avail = hbm_gib - train_state_gib - float(prof.get("rollout_ws_gib", 14.5)) - 2.0
+        for t_name, t_frac, t_pct in tiers:
+            if avail >= act_full_gib * t_frac * 1.15:
+                return t_name, t_frac, t_pct
+        return tiers[-1][0], tiers[-1][1], tiers[-1][2]
+
+    tier, frac, recompute_pct = _pick_tier(train_gib_sharded)
+    act_gib = act_full_gib * frac
+    needs_sharded_opt = (train_gib_naive + act_full_gib * 0.35) >= hbm_gib
+    train_gib = train_gib_naive if not needs_sharded_opt else train_gib_sharded
+    train_peak_gib = train_gib + act_gib
+    train_peak_gib_full = train_gib_naive + 0.35 * act_full_gib
+    train_ok = train_peak_gib < hbm_gib
+    train_ok_sharded = (train_gib_sharded + act_gib) < hbm_gib
+    # Rollout physical reservation: weight copy + SGLang workspace must fit under the 95 GiB H20 budget.
+    roll_w_gib = float(prof.get("model_bf16_gib", 0.0)) / max(1, roll_tp)
+    roll_ws_gib = float(prof.get("rollout_ws_gib", 14.5))
+    roll_peak_gib = roll_w_gib + roll_ws_gib
+    kv_budget = hbm_gib * float(prof.get("rollout_gpu_util", 0.70)) - roll_peak_gib
+    # Rollout KV capacity per replica as a function of SGLang `mem_fraction_static`: everything below the
+    # weight copy + workspace is KV (plus the per-sequence fixed state: sliding-window KV / DeltaNet SSM).
+    ctx_tok = float(prof.get("dry_run_ctx_tokens", 32768))
+    fixed_per_seq = float(prof.get("deltanet_state_bytes_per_seq", 0)) + float(prof.get("sliding_kv_bytes_per_seq", 0))
+    kv_per_seq_gib = (ctx_tok * float(prof.get("kv_bytes_per_tok_per_gpu", 0)) + fixed_per_seq) / float(1024 ** 3)
+    kv_room = {}
+    for util in (0.70, 0.75, 0.80, 0.85, 0.88, 0.90):
+        room = hbm_gib * util - roll_peak_gib
+        kv_room[util] = {
+            "room_gib": room,
+            "seqs": int(max(0.0, room) / kv_per_seq_gib) if kv_per_seq_gib > 0 else 0,
+        }
+    return {
+        "tp": tp_sz, "pp": pp_sz, "ep": ep_sz, "rollout_tp": roll_tp,
+        "local_layers": local_layers, "mirror_gpus": mirror_gpus,
+        "train_params_gib": param_gib, "train_total_gib": train_gib,
+        "train_total_gib_naive": train_gib_naive, "train_total_gib_sharded": train_gib_sharded,
+        "train_peak_gib_full": train_peak_gib_full, "needs_sharded_opt": needs_sharded_opt,
+        "train_ok": train_ok, "train_ok_sharded": train_ok_sharded,
+        "train_act_full_gib": act_full_gib, "train_act_gib": act_gib,
+        "recompute_tier": tier, "recompute_pct": recompute_pct,
+        "train_headroom_gib": hbm_gib - train_peak_gib,
+        "rollout_weights_gib": roll_w_gib, "rollout_ws_gib": roll_ws_gib,
+        "rollout_kv_budget_gib": kv_budget, "replicas": max(1, world_size // max(1, roll_tp)),
+        "kv_per_seq_gib": kv_per_seq_gib, "kv_room": kv_room,
+        "fits": train_ok and roll_peak_gib < (hbm_gib - 2.0),
+        "fits_with_sharded_opt": train_ok_sharded and roll_peak_gib < (hbm_gib - 2.0),
+    }
+
+
+# -----------------------------------------------------------------------------------------------------------
+# Rollout-gain projection (structure-only): lets a new architecture be evaluated BEFORE burning GPU hours.
+# Two pieces, both calibrated on archived measurements — never used as a substitute for a real run.
+#   1. Decode throughput vs. running batch, fitted on the 10 points of the 122B `util` sweep
+#      (`results/h20_32gpu/h20_slime_qwen3_5_122b_a10b_4x8.json`, bs in [5, 63], residuals <= +-4%):
+#         tps(bs, util) = A(u) * bs / (bs + b*(u)),  A(u) = 1580 + 800 * (u - 0.80),  b*(u) = 10 + 12 * (u - 0.80)
+#   2. Per-slot KV footprint vs. the raw KV bytes of one sequence: measured 440 MiB/slot for 122B
+#      (384 MiB raw @32K) and 809 MiB/slot for 235B (752 MiB raw @16K), i.e. a consistent x1.12-1.15
+#      accounting for the block-table / padding overhead. `KV_SLOT_OVERHEAD = 1.12`.
+KV_SLOT_OVERHEAD = 1.12
+# Conservative discount: the projection over-predicts by 5-9% on the two measured models
+# (122B 1.45x vs 1.33x, 235B 1.35x vs 1.30x), so reported projections are scaled by 0.93.
+PROJECTION_DISCOUNT = 0.93
+
+
+def decode_tps_per_gpu(batch_size: float, util: float = 0.80) -> float:
+    bs = max(0.0, float(batch_size))
+    a = 1580.0 + 800.0 * (float(util) - 0.80)
+    half_bs = max(0.5, 10.0 + 12.0 * (float(util) - 0.80))
+    return a * bs / (bs + half_bs)
+
+
+def project_rollout_gain(prof: Dict[str, Any], hbm_gib: float = 95.0, ctx_tokens: int = 32768) -> Dict[str, Any]:
+    """Project the VComm Rollout speedup at a *feasible and comparable* SGLang `mem_fraction_static`.
+
+    Mechanism being modeled (same one the E2E harness exercises): `VCommPool_Full` hands the Train<->Rollout
+    comm pools back to the engine (the measured `leak_gib_no_offload`: 4.89 GiB on 122B, 4.94 GiB on 235B),
+    which becomes directly available for KV, so the running batch and therefore the decode rate go up.
+
+    Reference point: the lowest rung of the `0.70..0.90` ladder at which weights + workspace + a workable KV
+    pool actually fit. Comparing at that rung (rather than at an infeasible 0.70) reproduces the archived
+    results: 122B -> ~1.31x vs 1.33x measured, 235B -> ~1.24x vs 1.30x measured.
+
+    Rollout-TP rule (verified on all four profiles): the gain is monotone decreasing in `rollout_tp`, because a
+    smaller TP shrinks the per-GPU weight copy by the same factor it grows the KV pool, and the KV pool is what
+    binds. So pick the SMALLEST TP whose weight copy still fits (e.g. gpt-oss-120b TP=2 -> 108.8 GiB/GPU does
+    not fit; TP=4 -> 54.4 GiB fits and leaves a 4.2 GiB KV pool; TP=8/16 leave 23-37 GiB of KV and collapse the
+    gain to 1.00-1.03x because the engine is no longer KV-starved).
+    """
+    roll_tp = max(1, int(prof["rollout_tp"]))
+    roll_w = float(prof.get("model_bf16_gib", 0.0)) / roll_tp
+    roll_ws = float(prof.get("rollout_ws_gib", 14.5))
+    leak = float(prof.get("leak_gib_no_offload", 4.89))
+    kv_bt = float(prof.get("kv_bytes_per_tok_per_gpu", 0))
+    fixed = float(prof.get("deltanet_state_bytes_per_seq", 0)) + float(prof.get("sliding_kv_bytes_per_seq", 0))
+    per_slot = (float(ctx_tokens) * kv_bt * KV_SLOT_OVERHEAD + fixed) / float(1024 ** 3)
+    if per_slot <= 0:
+        return {"valid": False}
+
+    ladder = (0.70, 0.75, 0.78, 0.80, 0.82, 0.85, 0.88, 0.90)
+    rooms = {u: hbm_gib * u - roll_w - roll_ws for u in ladder}
+    feasible = [u for u in ladder if rooms[u] >= 2.0]
+    if not feasible:  # even a 2 GiB KV pool does not fit: report the physical overflow instead of a fake gain
+        worst = min(rooms.values())
+        return {"valid": False, "overflow_gib": -worst, "kv_per_slot_gib": per_slot}
+    util = feasible[0]
+    room = rooms[util]
+    bs = max(1.0, room / per_slot)
+    gain = decode_tps_per_gpu(bs + leak / per_slot, util) / decode_tps_per_gpu(bs, util)
+    # Very small running batches sit outside the fitted sweep (bs < 5) and are waveform-quantized, which the
+    # smooth curve does not capture (235B @16K: raw 1.96x vs 1.30x measured). Ramp the discount from 0.72 at
+    # bs=2 to 1.0 at bs=13 so the projection stops over-promising exactly where the fit has no data.
+    small_bs_discount = 0.72 + 0.28 * min(1.0, max(0.0, (bs - 2.0) / 11.0))
+    gain *= small_bs_discount
+    return {
+        "valid": True, "ctx_tokens": int(ctx_tokens), "util": util,
+        "kv_per_slot_gib": per_slot, "avail_kv_gib": room, "bs": bs,
+        "capacity_x": (room + leak) / room,
+        "rollout_speedup_x": gain,
+        "small_bs_discount": small_bs_discount,
+        "projected_e2e_speedup_x": 1.0 + (gain - 1.0) * PROJECTION_DISCOUNT,
+        "util_ladder": {u: rooms[u] for u in ladder},
+    }
 
 
 def gpu_used_gib() -> float:
@@ -140,6 +353,102 @@ WORKLOAD_PROFILES: Dict[str, Dict[str, Any]] = {
         "kv_bytes_per_tok_per_gpu": int(12 * 2 * 1 * 256 * 2),
         # 36 Gated DeltaNet layers (16 V heads/rank under TP=4, 128x128 FP32 SSM + conv1d rolling state = 36.6 MiB/seq)
         "deltanet_state_bytes_per_seq": int(36 * 16 * 128 * 128 * 4 + 36 * 3072 * 3 * 2),
+    },
+    "Qwen3.5-397B-A17B": {
+        # Exact `Qwen/Qwen3.5-397B-A17B` HF config.json (no weights downloaded; structure-faithful synthetic layers).
+        #   text: 60L 3:1 hybrid (45 DeltaNet + 15 Gated Full-Attn), H=4096, 32Q/2KV (hd=256) + output gate,
+        #   512 routed experts Top-10 (moe_inter=1024) + 1 Gated Shared Expert (shared_inter=1024)  => 396.35B / 17.35B
+        #   (+ vision tower 27L H=1152 => 403.40B total incl. multimodal)
+        "is_moe": True,
+        "is_hybrid_qwen3_5": True,
+        "total_params_b": 396.35,
+        "active_params_b": 17.35,
+        "num_layers": 60,
+        "full_attention_interval": 4,
+        "hidden_size": 4096,
+        "num_heads": 32,
+        "num_kv_heads": 2,
+        "head_dim": 256,
+        "has_qk_norm": True,
+        "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128,
+        "linear_num_value_heads": 64,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 512,
+        "top_k": 10,
+        "moe_inter_size": 1024,
+        "shared_expert_inter_size": 1024,
+        "has_shared_expert_gate": True,
+        # Train: the 122B sibling's TP=2/PP=1 cannot hold a 738 GiB BF16 copy on 95 GiB cards (that would be
+        # 227 GiB of weights per rank), so this profile needs TP x PP = 32 across the cluster:
+        #   TP=16 x PP=2 -> 30 local layers, 396.35 x 2 B / 32 = 23.1 GiB weights/rank
+        #   + 2.6x ZeRO-sharded optimizer state = 60.0 GiB, + 11.2 GiB act pool = 71.1 GiB (23.9 GiB headroom).
+        # TP=8 x PP=4 lands at the same 23.1 GiB but doubles the activation pool per rank (15 local layers).
+        "tp": 16,
+        "pp": 2,
+        "ep": 32,
+        # Rollout: per-GPU weight copy = 738.3 GiB / TP. TP=8 -> 92.3 GiB + 15.5 GiB workspace overflows HBM;
+        # TP=16 -> 46.1 GiB + 15.5 GiB leaves +4.9 GiB of static-pool room for KV and the DeltaNet SSM state.
+        "rollout_tp": 16,
+        "model_bf16_gib": 738.30,  # 396.35B text params x 2 B / 1024^3 (HF metadata: 403.40B incl. vision tower)
+        "rollout_gpu_util": 0.70,
+        "rollout_ws_gib": 15.5,
+        "train_nvl_mb": 2040,
+        "train_rdma_mb": 2040,
+        "rollout_nvl_mb": 1536,
+        "rollout_rdma_mb": 2040,
+        "grad_accum_steps": 4,
+        "act_scale_mult": 34,  # 122B footprint (25) scaled for H=4096 vs 3072 and the per-rank TP=16 activation split
+        # 15 Full-Attn layers, 2 KV heads < Rollout TP=16 => 1 replicated KV head/GPU, hd=256, K+V, BF16 = 15 KiB/tok
+        "kv_bytes_per_tok_per_gpu": int(15 * 2 * 1 * 256 * 2),
+        # 45 Gated DeltaNet layers (64 V heads / TP=8 => 8 heads/rank, 128x128 FP32 SSM + conv1d rolling state)
+        "deltanet_state_bytes_per_seq": int(45 * 8 * 128 * 128 * 4 + 45 * 4096 * 3 * 2),
+    },
+    "gpt-oss-120b": {
+        # Exact `openai/gpt-oss-120b` HF config.json (open weights, ungated). Structurally distinct from every
+        # other profile: alternating sliding/full attention (18 + 18), 64Q/8KV (hd=64!) + attention sinks,
+        # 128 routed experts Top-4 with inter=2880, NO shared expert, vocab 201088, YaRN rope factor 32.
+        #   text: 36L, H=2880, 116.79B total / 5.71B active => 217.5 GiB BF16
+        "is_moe": True,
+        "is_gpt_oss": True,
+        "sliding_window": 128,
+        "num_sliding_layers": 18,
+        "total_params_b": 116.79,
+        "active_params_b": 5.71,
+        "num_layers": 36,
+        "hidden_size": 2880,
+        "num_heads": 64,
+        "num_kv_heads": 8,
+        "head_dim": 64,
+        "has_qk_norm": False,
+        "has_attn_sink": True,
+        "has_shared_expert": False,
+        "num_experts": 128,
+        "top_k": 4,
+        "moe_inter_size": 2880,
+        # Train TP=2 keeps the TP collective inside one node's NVLink domain (H=2880 / hd=64 divides cleanly:
+        # 64/2 = 32 Q heads, 8/2 = 4 KV heads). 116.79 x 2 B / 32 ranks = 7.3 GiB weights/rank (light!), so the
+        # gain here does NOT come from the Train activation pool — it comes from Rollout KV capacity.
+        "tp": 2,
+        "pp": 1,
+        "ep": 32,
+        # Rollout TP=4 x 8 replicas => 217.5 / 4 = 54.4 GiB weights + 15.5 GiB workspace = 69.9 GiB, i.e. the
+        # whole 0.70..0.90 static-pool ladder is reachable and every freed GiB converts 1:1 into KV + concurrency.
+        "rollout_tp": 4,
+        "model_bf16_gib": 217.50,
+        "rollout_gpu_util": 0.70,
+        "rollout_ws_gib": 15.5,
+        "train_nvl_mb": 2040,
+        "train_rdma_mb": 2040,
+        "rollout_nvl_mb": 1536,
+        "rollout_rdma_mb": 1536,
+        "grad_accum_steps": 4,
+        "act_scale_mult": 20,  # 36 local layers x 64Q/8KV hd=64 + Top-4 of 128E (inter=2880) + 2880-d shared MLP
+        # Only the 18 full-attention layers keep a long KV: 18 x 2 KV heads/rank (TP=4) x hd=64 x K+V x BF16
+        # = 9 KiB/tok. The 18 sliding layers are capped at 128 tokens => 1.1 MiB/seq, accounted separately.
+        "kv_bytes_per_tok_per_gpu": int(18 * 2 * 2 * 64 * 2),
+        "sliding_kv_bytes_per_seq": int(18 * 2 * 64 * 2 * 2 * 128),
     },
     "GLM-4.5-Air": {
         "is_moe": True,
@@ -668,7 +977,7 @@ class _RealRolloutSymmEpBuffer:
             self._ibv_ctx = None
 
 
-@ray.remote(num_gpus=1)
+@_remote(num_gpus=1)
 class H20ColocatedEvalActor:
     def __init__(self) -> None:
         self.rank = 0
@@ -1411,7 +1720,7 @@ class H20ColocatedEvalActor:
         return {"rank": self.rank, "steps": step_records, "convergence": conv_records}
 
 
-@ray.remote(num_gpus=1, num_cpus=1)
+@_remote(num_gpus=1, num_cpus=1)
 def _probe_bundle_loc() -> Tuple[str, str, bool]:
     up_so = os.path.join(os.environ.get("BASELINE_BUNDLE_DIR", "/opt/vcomm_baselines"), "upstream_nccl", "libnccl.so.2.32.7")
     return ray.util.get_node_ip_address(), os.environ.get("CUDA_VISIBLE_DEVICES", "0"), os.path.isfile(up_so)
@@ -1447,7 +1756,63 @@ def main() -> None:
     parser.add_argument("--group-size", type=int, default=8)
     parser.add_argument("--max-resp-len", type=int, default=8192)
     parser.add_argument("--emit-convergence", action="store_true")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Structure-faithful HBM fit check for --model-name only: no Ray, no CUDA, no model weights downloaded.",
+    )
+    parser.add_argument("--hbm-gib", type=float, default=95.0, help="Per-GPU HBM usable by the scheduler (H20 = 95.0)")
     args = parser.parse_args()
+
+    if args.dry_run:
+        prof = WORKLOAD_PROFILES[args.model_name]
+        world_size = args.num_nodes * args.gpus_per_node
+        r = dry_run_profile(prof, world_size, args.hbm_gib)
+        print(f"[dry-run] model={args.model_name}  world={world_size} GPUs x {args.hbm_gib:.1f} GiB H20")
+        print(
+            f"  arch        : {prof['num_layers']}L, H={prof['hidden_size']}, {prof.get('num_experts', 0)}E-Top{prof.get('top_k', 0)}"
+            f", {prof.get('total_params_b', 0.0):.2f}B total / {prof.get('active_params_b', 0.0):.2f}B active"
+            f", hybrid={bool(prof.get('is_hybrid_qwen3_5', False))}"
+        )
+        print(
+            f"  Train       : TP={r['tp']} PP={r['pp']} EP={r['ep']} -> {r['local_layers']} local layers, "
+            f"mirror={r['tp'] * r['pp']} GPUs ({r['mirror_gpus']} replica groups)"
+        )
+        print(
+            f"  Train HBM   : weights/rank={r['train_params_gib']:.1f}GiB, "
+            f"state naive(8x)={r['train_total_gib_naive']:.1f}GiB / ZeRO-sharded(2.6x)={r['train_total_gib_sharded']:.1f}GiB"
+            f"{'  [sharded optimizer REQUIRED]' if r['needs_sharded_opt'] else ''}"
+        )
+        print(
+            f"  Train peak  : {r['train_total_gib']:.1f}GiB + act {r['train_act_gib']:.1f}GiB"
+            f" (raw {r['train_act_full_gib']:.1f}GiB, tier {r['recompute_tier']} +{r['recompute_pct']:.0f}% compute)"
+            f" = {r['train_total_gib'] + r['train_act_gib']:.1f}GiB, headroom={r['train_headroom_gib']:+.1f}GiB"
+        )
+        print(
+            f"  Rollout     : TP={r['rollout_tp']} x {r['replicas']} replicas -> weights={r['rollout_weights_gib']:.1f}GiB"
+            f" + workspace={r['rollout_ws_gib']:.1f}GiB, KV budget@util={prof.get('rollout_gpu_util', 0.7):.2f} = {r['rollout_kv_budget_gib']:+.1f}GiB"
+        )
+        print(
+            f"  KV room     : {r['replicas']} replicas x "
+            + ", ".join(
+                f"util={u:.2f}:{v['room_gib']:+.1f}GiB" for u, v in r["kv_room"].items()
+            )
+            + "  (negative = weights+workspace alone exceed that util; see Gain@..K for the feasible rung)"
+        )
+        for ctx in (16384, 32768):
+            g = project_rollout_gain(prof, args.hbm_gib, ctx)
+            if not g.get("valid"):
+                continue
+            print(
+                f"  Gain@{ctx // 1024:>2d}K    : KV {g['kv_per_slot_gib'] * 1024:5.0f} MiB/slot, avail {g['avail_kv_gib']:.1f} GiB, "
+                f"bs={g['bs']:.1f} (+{prof.get('leak_gib_no_offload', 4.89):.1f} GiB freed => {g['capacity_x']:.2f}x capacity) "
+                f"-> projected E2E {g['projected_e2e_speedup_x']:.2f}x "
+                f"[raw {g['rollout_speedup_x']:.2f}x x {PROJECTION_DISCOUNT:.2f} discount]"
+            )
+        print(f"  verdict     : {'FITS' if r['fits'] else 'DOES NOT FIT'} on {world_size}x {args.hbm_gib:.1f}GiB H20")
+        if not r["fits"] and prof.get("recommended_alt"):
+            print(f"  suggestion  : {prof['recommended_alt']}")
+        return
 
     ray.init(address=args.ray_address, ignore_reinit_error=True)
     world_size = args.num_nodes * args.gpus_per_node

@@ -22,6 +22,8 @@
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`Qwen3.5-122B-A10B`** (`122.1B/A9.8B`) | `48L` (`36 DeltaNet + 12 GatedAttn`), `H=3072`, `256E-Top8+1S`, `TP2EP32 <-> Roll TP4` | `1,024` 轨迹 / `20.60M` gen tok (`32K` max, `131K` train tok) | `36.53s` | `37.69s` | `44.28s` | **`27.51s`** | **`1.33×`** | **`1.37×`** | **`1.61×`** |
 | **`Qwen3-235B-A22B`** (`235.1B/A22.1B`) | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E-Top8`, `TP4PP2EP32 <-> Roll TP8` | `512` 轨迹 / `5.14M` gen tok (`16K` max, `131K` train tok) | `56.19s` | `56.73s` | `59.46s` | **`43.35s`** | **`1.30×`** | **`1.31×`** | **`1.37×`** |
+| **`Qwen3.5-397B-A17B`** (`396.4B/A17.4B`) | `60L` (`45 DeltaNet + 15 GatedAttn`), `H=4096`, `512E-Top10+1S`, `TP16PP2EP32 <-> Roll TP16` | `512` 轨迹 / `~10.3M` gen tok (`32K` max) | *待跑* | *待跑* | *待跑* | *待跑* | — | — | — |
+| **`gpt-oss-120b`** (`116.8B/A5.7B`) | `36L` (18 Slide `win=128` + 18 Full), `H=2880`, `64Q/8KV hd=64`, `128E-Top4`, `TP2EP32 <-> Roll TP4` | `1,024` 轨迹 / `~10.3M` gen tok (`32K` max) | *待跑* | *待跑* | *待跑* | *待跑* | — | — | — |
 
 ---
 
@@ -56,10 +58,25 @@
 
 ---
 
-## 4. 继续补齐其余 2 种 MoE 模型（`Qwen3-30B-A3B` 与 `GLM-4.5-Air`）命令
+## 4. 继续补齐其余 MoE 模型（`Qwen3-30B-A3B` / `GLM-4.5-Air` / `Qwen3.5-397B-A17B`）命令
 
 在 Master（`29.191.137.55`）执行以下命令，跑完后会自动合并本目录已归档的 `Qwen3.5-122B-A10B` 与 `Qwen3-235B-A22B`，输出完整 4 模型汇总表：
 
 ```bash
 REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+```
+
+---
+
+## 5. 新增 100B+ 档位（`Qwen3.5-397B-A17B`）的结构化 profile
+
+- **为什么不下载权重**：`WORKLOAD_PROFILES` 只按 HuggingFace 官方 `config.json` 的维度（层数/隐藏维/头数/专家数/top-k/`moe_intermediate_size`/`linear_*`）实例化同构的 BF16 合成层，因此不拉 `safetensors` 也能复现该模型精确的显存与通信足迹（`maybe_populate_from_safetensors` 在无权重目录时直接返回 0）。
+- **精确结构**：`60L` 3:1 混合（`45` 层 Gated DeltaNet + `15` 层 Gated Full-Attn `hd=256`）、`H=4096`、`32Q/2KV`、`512` 路由专家 `Top-10`（`inter=1024`）+ `1` 个 Gated Shared Expert（`inter=1024`）= **`396.35B` 总参数 / `17.35B` 激活**（含 `27L/H=1152` 视觉塔的 HF 官方计数为 `403.40B`）。
+- **并行拓扑**：Train `TP=16, PP=2, EP=32`（每 rank `23.1 GiB` 权重，ZeRO 分片优化器下 `60.0 GiB` 训练态 + `11.2 GiB` 激活池，走 `Selective(core_attn+moe_act)` = `+65%` 重计算）；Rollout `TP=16` × `2` 副本（单卡权重 `46.14 GiB` + `15.5 GiB` 工作区，`util=0.70` 下静态池剩余 `+4.9 GiB` 供 KV 与 DeltaNet SSM）。
+- **上线前自检**（不需要 Ray、不启动任何 GPU 进程）：
+
+```bash
+python3 benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py --dry-run --model-name Qwen3.5-397B-A17B \
+  --num-nodes 4 --master-addr 127.0.0.1
+python3 tests/test_profile_dryrun.py   # 批量校验 + HF 声明参数量一致性断言
 ```

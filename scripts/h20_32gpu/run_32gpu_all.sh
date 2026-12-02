@@ -322,10 +322,27 @@ clean_gpu_procs() {
 }
 
 compute_nccl_tree_stamp() {
-  local h="" dirty=""
-  h="$(git -C "${REPO_ROOT}" rev-parse HEAD:vcomm_nccl 2>/dev/null || echo unknown)"
-  dirty="$(git -C "${REPO_ROOT}" status --porcelain vcomm_nccl 2>/dev/null | sha1sum 2>/dev/null | awk '{print $1}' || true)"
-  echo "${h}_${dirty}"
+  # CONTENT hash, not `git status` + mtime. Rationale:
+  #   * `git status --porcelain` reports a checkout dirty for reasons that do not change a single byte of
+  #     compilable source (line-ending normalisation on a CRLF checkout, docs/patch churn), which used to
+  #     trigger a 40-90 min full NVCC rebuild after a trivial `git pull`.
+  #   * `git rev-parse HEAD:vcomm_nccl` misses uncommitted-but-real source edits.
+  # Hashing the actual .cc/.h/.cu bytes captures exactly what the compiler consumes.
+  _vcomm_content_hash() {
+    for p in "$@"; do
+      if [ -d "${p}" ]; then
+        find "${p}" -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cu' \) \
+          -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            printf 'PATH %s\n' "${f#./}"
+            tr -d '\r' < "${f}" 2>/dev/null || true
+          done
+      elif [ -f "${p}" ]; then
+        printf 'PATH %s\n' "${p#./}"
+        tr -d '\r' < "${p}" 2>/dev/null || true
+      fi
+    done | sha256sum | awk '{print $1}'
+  }
+  echo "nccl=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_nccl/src")_pool=$(_vcomm_content_hash "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")_hook=$(_vcomm_content_hash "${REPO_ROOT}/python/vcomm/csrc")"
 }
 
 ensure_unique_hostname() {
@@ -340,8 +357,17 @@ ensure_unique_hostname() {
   so="${vcomm_prefix}/lib/libvcomm_hostname_shim.so"
   mkdir -p "${vcomm_prefix}/lib"
   cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
-  if [ ! -f "${so}" ] || [ "${src}" -nt "${so}" ]; then
-    "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}.tmp.$$" "${src}" -ldl && mv -f "${so}.tmp.$$" "${so}" || true
+  # Content hash, not mtime: a `git pull` refreshes this .c's mtime and would recompile for nothing.
+  _shim_stamp="${vcomm_prefix}/.build_stamps/hostname_shim.sha256"
+  mkdir -p "$(dirname "${_shim_stamp}")"
+  _shim_hash="$(sha256sum "${src}" 2>/dev/null | awk '{print $1}')"
+  if [ ! -f "${so}" ] || [ "$(cat "${_shim_stamp}" 2>/dev/null || echo none)" != "${_shim_hash}" ]; then
+    if "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}.tmp.$$" "${src}" -ldl; then
+      mv -f "${so}.tmp.$$" "${so}"
+      printf '%s\n' "${_shim_hash}" > "${_shim_stamp}"
+    else
+      rm -f "${so}.tmp.$$" 2>/dev/null || true
+    fi
   fi
   export VCOMM_HOSTNAME_OVERRIDE="${VCOMM_HOSTNAME_OVERRIDE:-${real_host}-${my_ip//./-}}"
   case ":${LD_PRELOAD:-}:" in
@@ -367,9 +393,7 @@ ensure_node_built_and_loaded() {
   if [ "${force_rebuild}" = "1" ] || \
      [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
      [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
-     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
-     { [ -n "${old_stamp}" ] && [ "${cur_stamp}" != "${old_stamp}" ]; } || \
-     find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer "${vcomm_prefix}/lib/libnccl.so.2.32.7" -print -quit 2>/dev/null | grep -q .; then
+     { [ -n "${old_stamp}" ] && [ "${cur_stamp}" != "${old_stamp}" ]; }; then
     need_full_nccl=1
   fi
 
@@ -385,13 +409,18 @@ ensure_node_built_and_loaded() {
       done
     fi
 
+    local pool_hash_file="${vcomm_prefix}/.build_stamps/pool.sha256"
+    local pool_hash_cur=""
+    pool_hash_cur="$(_vcomm_content_hash "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")"
     if [ "${force_rebuild}" = "pool" ] || \
-       find "${REPO_ROOT}/vcomm_pool" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer "${vcomm_prefix}/lib/libvcomm_pool.so" -print -quit 2>/dev/null | grep -q .; then
+       [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
+       [ "$(cat "${pool_hash_file}" 2>/dev/null || echo none)" != "${pool_hash_cur}" ]; then
       echo ">>> [FAST-BUILD] 检测到 vcomm_pool 源码更新，重编 libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" clean CUDA_HOME="${cur_cuda}" >/dev/null 2>&1 || true
       make -C "${REPO_ROOT}/vcomm_pool" -j 4 build/libvcomm_pool.so CUDA_HOME="${cur_cuda}"
       cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/lib/libvcomm_pool.so"
       cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pool.so"
+      mkdir -p "${vcomm_prefix}/.build_stamps" && printf '%s\n' "${pool_hash_cur}" > "${pool_hash_file}"
       local py_nccl_dir
       py_nccl_dir="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
       if [ -n "${py_nccl_dir}" ] && [ -d "${py_nccl_dir}" ]; then
@@ -399,9 +428,11 @@ ensure_node_built_and_loaded() {
       fi
     fi
 
+    local hook_hash_file="${vcomm_prefix}/.build_stamps/pyhook.sha256"
+    local hook_hash_cur=""
+    hook_hash_cur="$(_vcomm_content_hash "${REPO_ROOT}/python/vcomm/csrc")"
     if [ ! -f "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
-       find "${REPO_ROOT}/python/vcomm/csrc" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer "${vcomm_prefix}/lib/libvcomm_pg_hook.so" -print -quit 2>/dev/null | grep -q . || \
-       [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ]; then
+       [ "$(cat "${hook_hash_file}" 2>/dev/null || echo none)" != "${hook_hash_cur}" ]; then
       echo ">>> [FAST-BUILD] 检测到 python/vcomm C++ hook 更新，重编 libvcomm_pg_hook.so + libvcomm_symm_ep.so ..."
       mkdir -p "${REPO_ROOT}/python/vcomm/lib"
       make -C "${REPO_ROOT}/python/vcomm" clean CUDA_HOME="${cur_cuda}" >/dev/null 2>&1 || true
@@ -410,6 +441,7 @@ ensure_node_built_and_loaded() {
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_pg_hook.so"
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/lib/libvcomm_symm_ep.so" 2>/dev/null || true
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/python/vcomm/lib/libvcomm_symm_ep.so" 2>/dev/null || true
+      mkdir -p "${vcomm_prefix}/.build_stamps" && printf '%s\n' "${hook_hash_cur}" > "${hook_hash_file}"
     fi
 
     echo "${cur_stamp}" > "${stamp_file}"
@@ -605,13 +637,42 @@ if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || [ scripts/h20_32gpu/vcom
   "$CC_BIN" -x c -shared -fPIC -O2 -o /opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$ scripts/h20_32gpu/vcomm_hostname_shim.c -ldl
   mv -f /opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$ /opt/vcomm/lib/libvcomm_hostname_shim.so
 fi
-if [ "{force_rb}" = "1" ] || [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-   [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-   find vcomm_nccl/src -type f \\( -name '*.cc' -o -name '*.cu' -o -name '*.h' \\) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
-  SKIP_BASHRC=1 bash scripts/h20_32gpu/setup_tencent_h20_node.sh --no-slime --prefix=/opt/vcomm
+# CONTENT-hash gates (never mtime). A `git pull` / CRLF checkout rewrites mtimes on every node and used to
+# force a 40-90 min NVCC rebuild per node; hashing the bytes the compiler actually reads is mtime-proof.
+vhash() {
+  for q in "$@"; do
+    if [ -d "$q" ]; then
+      find "$q" -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cu' \) \
+        -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+          printf 'PATH %s\n' "${f#./}"; tr -d '\r' < "$f" 2>/dev/null || true
+        done
+    elif [ -f "$q" ]; then
+      printf 'PATH %s\n' "${q#./}"; tr -d '\r' < "$q" 2>/dev/null || true
+    fi
+  done | sha256sum | awk '{print $1}'
+}
+S=/opt/vcomm/.build_stamps
+mkdir -p "$S"
+H_NCCL="$(vhash vcomm_nccl/src)"
+H_POOL="$(vhash vcomm_pool/src vcomm_pool/include)"
+H_HOOK="$(vhash python/vcomm/csrc)"
+NEED_FULL=0
+if [ "{force_rb}" = "1" ]; then NEED_FULL=1; fi
+if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then NEED_FULL=1; fi
+if [ "$(cat "$S/nccl.sha256" 2>/dev/null || echo none)" != "$H_NCCL" ]; then NEED_FULL=1; fi
+if [ "$(cat "$S/pool.sha256" 2>/dev/null || echo none)" != "$H_POOL" ]; then NEED_FULL=1; fi
+if [ "$(cat "$S/hook.sha256" 2>/dev/null || echo none)" != "$H_HOOK" ]; then NEED_FULL=1; fi
+if [ "$NEED_FULL" = "1" ]; then
+  echo ">>> [PREFLIGHT] C++ content changed or artifacts missing -> full build (obj cache kept)"
+  SKIP_BASHRC=1 CLEAN_BUILD_OBJS=0 bash scripts/h20_32gpu/setup_tencent_h20_node.sh --no-slime --prefix=/opt/vcomm
+  printf '%s\n' "$H_NCCL" > "$S/nccl.sha256"
+  printf '%s\n' "$H_POOL" > "$S/pool.sha256"
+  printf '%s\n' "$H_HOOK" > "$S/hook.sha256"
+else
+  echo ">>> [PREFLIGHT] C++ content unchanged -> skip compile, restage Python/scripts only"
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-   find vcomm_pool -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q .; then
+   [ "$(cat "$S/pool.sha256" 2>/dev/null || echo none)" != "$H_POOL" ]; then
   make -C vcomm_pool -j 4 build/libvcomm_pool.so CUDA_HOME="$CUDA_H"
   cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/lib/libvcomm_pool.so
   cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
@@ -619,8 +680,7 @@ if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
   [ -n "$PY_NCCL_DIR" ] && [ -d "$PY_NCCL_DIR" ] && cp -f --remove-destination vcomm_pool/build/libvcomm_pool.so "$PY_NCCL_DIR/libvcomm_pool.so" || true
 fi
 if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-   find python/vcomm/csrc -type f \\( -name '*.cpp' -o -name '*.c' -o -name '*.h' \\) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
-   [ vcomm_pool/include/vcomm_pool.h -nt /opt/vcomm/lib/libvcomm_pg_hook.so ]; then
+   [ "$(cat "$S/hook.sha256" 2>/dev/null || echo none)" != "$H_HOOK" ]; then
   mkdir -p python/vcomm/lib
   make -C python/vcomm clean CUDA_HOME="$CUDA_H" >/dev/null 2>&1 || true
   make -C python/vcomm -j 2 all CUDA_HOME="$CUDA_H" NCCL_HOME=/opt/vcomm VCOMM_POOL_DIR="$PWD/vcomm_pool" EXTRA_LDFLAGS="-L/opt/vcomm/lib"
@@ -1061,7 +1121,7 @@ PY
     }
 
     case "${VCOMM_MODEL_NAME:-${MODEL_NAME:-}}" in
-      Qwen3-235B-A22B|Qwen3.5-122B-A10B|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
+      Qwen3-235B-A22B|Qwen3.5-397B-A17B|Qwen3.5-122B-A10B|gpt-oss-120b|GLM-4.5-Air|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
         CLEAN_MODEL_NAME="${VCOMM_MODEL_NAME:-${MODEL_NAME}}"
         ;;
       *)

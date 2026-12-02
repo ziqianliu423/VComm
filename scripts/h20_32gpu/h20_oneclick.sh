@@ -406,28 +406,93 @@ clean_stale_processes() {
 
 ensure_node_built_and_loaded() {
   local node_tag="${1:-0}"
+  local force_rebuild="${2:-${FORCE_REBUILD:-0}}"
   local vcomm_prefix="${PREFIX_DIR:-${VCOMM_HOME:-/opt/vcomm}}"
   local env_file="/etc/profile.d/vcomm.sh"
   if [ "${vcomm_prefix}" != "/opt/vcomm" ] || [ ! -f "${env_file}" ]; then
     [ -f "${vcomm_prefix}/env.sh" ] && env_file="${vcomm_prefix}/env.sh"
   fi
 
-  if [ ! -f "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
-     [ ! -f "${vcomm_prefix}/lib/libvcomm_pool.so" ] || \
-     [ ! -f "${env_file}" ] || \
-     [ "${REPO_ROOT}/vcomm_nccl/src/dev_runtime.cc" -nt "${vcomm_prefix}/lib/libnccl.so.2.32.7" ] || \
-     [ "${REPO_ROOT}/vcomm_pool/src/vcomm_pool.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pool.so" ]; then
-    echo ">>> [BUILD] 检测到首次安装或 NCCL/Pool C++ 源码已更新，执行完整一键编译安装 ..."
-    PREFIX_DIR="${vcomm_prefix}" bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
+  # ------------------------------------------------------------------------------------------------
+  # Rebuild decision is CONTENT-based, never mtime-based.
+  #
+  # A `git pull` (or a fresh `git clone` on a dev laptop, or a CRLF/`core.autocrlf` checkout) rewrites
+  # every file's mtime, so an `[ src -nt artifact ]` test fires on untouched C++ and silently triggers
+  # a 40-90 min full NVCC rebuild — the exact thing we must avoid after only touching Python/shell.
+  # Instead we compare the *content* stamp that `build_vcomm.sh` itself records (a sha256 over
+  # vcomm_pool/src+include, the vcomm_nccl host TUs, and python/vcomm/csrc). Identical content => skip.
+  # ------------------------------------------------------------------------------------------------
+  local stamps_dir="${vcomm_prefix}/.build_stamps"
+  local stamp_files_missing=0
+  mkdir -p "${stamps_dir}"
+
+  _vcomm_hash_tree() {  # content-only sha256 (names included, mtimes ignored) for one or more dirs/files
+    for p in "$@"; do
+      if [ -d "${p}" ]; then
+        find "${p}" -type f \( -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cu' \) \
+          -print0 2>/dev/null | LC_ALL=C sort -z | while IFS= read -r -d '' f; do
+            printf 'PATH %s\n' "${f#./}"
+            tr -d '\r' < "${f}" 2>/dev/null || true
+          done
+      elif [ -f "${p}" ]; then
+        printf 'PATH %s\n' "${p#./}"
+        tr -d '\r' < "${p}" 2>/dev/null || true
+      fi
+    done | sha256sum | awk '{print $1}'
+  }
+
+  local pool_hash nccl_hash pyhook_hash
+  pool_hash="$(_vcomm_hash_tree "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")"
+  nccl_hash="$(_vcomm_hash_tree "${REPO_ROOT}/vcomm_nccl/src")"
+  pyhook_hash="$(_vcomm_hash_tree "${REPO_ROOT}/python/vcomm/csrc")"
+  for s in pool nccl pyhook; do
+    [ -f "${stamps_dir}/${s}.sha256" ] || stamp_files_missing=1
+  done
+
+  local content_changed=0
+  [ "${stamp_files_missing}" = "1" ] && content_changed=1
+  [ "$(cat "${stamps_dir}/pool.sha256" 2>/dev/null || echo none)" != "${pool_hash}" ] && content_changed=1
+  [ "$(cat "${stamps_dir}/nccl.sha256" 2>/dev/null || echo none)" != "${nccl_hash}" ] && content_changed=1
+  [ "$(cat "${stamps_dir}/pyhook.sha256" 2>/dev/null || echo none)" != "${pyhook_hash}" ] && content_changed=1
+
+  local artifacts_missing=0
+  for f in lib/libnccl.so.2.32.7 lib/libvcomm_pool.so lib/libvcomm_pg_hook.so; do
+    [ -f "${vcomm_prefix}/${f}" ] || artifacts_missing=1
+  done
+
+  # `--check`: report and exit without touching a single byte (safe pre-flight before a long run).
+  if [ "${VCOMM_BUILD_CHECK_ONLY:-0}" = "1" ]; then
+    echo ">>> [BUILD-CHECK] prefix=${vcomm_prefix}"
+    echo "    artifacts     : $([ "${artifacts_missing}" = "1" ] && echo 'MISSING -> will build' || echo present)"
+    echo "    content stamps: $([ "${content_changed}" = "1" ] && echo 'changed/first-run -> will build' || echo 'unchanged -> SKIP compile')"
+    echo "    vcomm_nccl/build/obj: $(du -sh "${REPO_ROOT}/vcomm_nccl/build/obj" 2>/dev/null | awk '{print $1}' || echo absent)"
+    echo "    CLEAN_BUILD_OBJS   : ${CLEAN_BUILD_OBJS:-0} (0 = .o 缓存保留)"
+    # `--check` must be side-effect free: no env sourcing, no pip/DeepEP verification, no GPU touch.
+    return 0
+  fi
+
+  if [ "${force_rebuild}" = "1" ] || [ "${artifacts_missing}" = "1" ] || [ "${content_changed}" = "1" ]; then
+    if [ "${content_changed}" = "1" ] && [ "${artifacts_missing}" = "0" ]; then
+      echo ">>> [REBUILD] C++ 内容哈希变化（非 mtime），执行完整一键编译安装 ..."
+    elif [ "${artifacts_missing}" = "1" ]; then
+      echo ">>> [BUILD] 安装产物缺失（首次安装），执行完整一键编译安装 ..."
+    else
+      echo ">>> [BUILD] FORCE_REBUILD=${force_rebuild}，强制完整编译安装 ..."
+    fi
+    # CLEAN_BUILD_OBJS 显式传 0：即使外部环境把它设成 1，也不允许删掉 .o 缓存。
+    CLEAN_BUILD_OBJS="${CLEAN_BUILD_OBJS:-0}" PREFIX_DIR="${vcomm_prefix}" \
+      bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
+    printf '%s\n' "${pool_hash}"   > "${stamps_dir}/pool.sha256"
+    printf '%s\n' "${nccl_hash}"   > "${stamps_dir}/nccl.sha256"
+    printf '%s\n' "${pyhook_hash}" > "${stamps_dir}/pyhook.sha256"
     if [ "${vcomm_prefix}" = "/opt/vcomm" ] && [ -f /etc/profile.d/vcomm.sh ]; then
       env_file="/etc/profile.d/vcomm.sh"
     else
       env_file="${vcomm_prefix}/env.sh"
     fi
   elif [ ! -f "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
-       [ "${REPO_ROOT}/python/vcomm/csrc/vcomm_pg_hook.cpp" -nt "${vcomm_prefix}/lib/libvcomm_pg_hook.so" ] || \
        ! nm -D "${vcomm_prefix}/lib/libvcomm_pg_hook.so" 2>/dev/null | grep -q vcomm_tms_enter_disable; then
-    echo ">>> [FAST-BUILD] 仅 vcomm_pg_hook.cpp 更新，增量重编 libvcomm_pg_hook.so (~2s) ..."
+    echo ">>> [FAST-BUILD] libvcomm_pg_hook.so 缺失/符号不全，增量重编 (~2s) ..."
     local cur_cuda="${CUDA_HOME:-/usr/local/cuda}"
     [ -x "${cur_cuda}/bin/nvcc" ] || cur_cuda="$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvcc)")")"
     if make -C "${REPO_ROOT}/python/vcomm" all \
@@ -438,21 +503,27 @@ ensure_node_built_and_loaded() {
       mkdir -p "${vcomm_prefix}/python/vcomm/lib"
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" "${vcomm_prefix}/python/vcomm/lib/"
       cp -f "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" "${vcomm_prefix}/python/vcomm/lib/" 2>/dev/null || true
-      cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true
-      cp -f "${REPO_ROOT}/benchmarks/"*.py "${vcomm_prefix}/benchmarks/" 2>/dev/null || true
-      cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py "${vcomm_prefix}/benchmarks/h20_32gpu/" 2>/dev/null || true
-      cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${vcomm_prefix}/scripts/h20_32gpu/" 2>/dev/null || true
+      printf '%s\n' "${pyhook_hash}" > "${stamps_dir}/pyhook.sha256"
       echo "  [OK] libvcomm_pg_hook.so 增量更新完成"
     else
       echo "  [WARN] 增量编译失败，回退至完整编译安装 ..."
-      PREFIX_DIR="${vcomm_prefix}" bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
+      CLEAN_BUILD_OBJS=0 PREFIX_DIR="${vcomm_prefix}" \
+        bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --with-slime --node-rank="${node_tag}" --prefix="${vcomm_prefix}"
+      printf '%s\n' "${pool_hash}"   > "${stamps_dir}/pool.sha256"
+      printf '%s\n' "${nccl_hash}"   > "${stamps_dir}/nccl.sha256"
+      printf '%s\n' "${pyhook_hash}" > "${stamps_dir}/pyhook.sha256"
     fi
   else
+    echo ">>> [BUILD] C++ 内容与产物均未变化 -> 跳过编译（只同步 Python/脚本）"
+  fi
+
+  # Python / shell / benchmark 永远走纯拷贝同步：这一步不触发任何编译，也不碰 .o
+  {
     cp -f "${REPO_ROOT}/python/vcomm/"*.py "${vcomm_prefix}/python/vcomm/" 2>/dev/null || true
     cp -f "${REPO_ROOT}/benchmarks/"*.py "${vcomm_prefix}/benchmarks/" 2>/dev/null || true
     cp -f "${REPO_ROOT}/benchmarks/h20_32gpu/"*.py "${vcomm_prefix}/benchmarks/h20_32gpu/" 2>/dev/null || true
     cp -f "${REPO_ROOT}/scripts/h20_32gpu/"*.sh "${REPO_ROOT}/scripts/h20_32gpu/"*.py "${vcomm_prefix}/scripts/h20_32gpu/" 2>/dev/null || true
-  fi
+  }
 
   # Ensure THUDM/slime is registered & early-hooked
   local slime_rpg
@@ -570,11 +641,16 @@ ensure_unique_hostname() {
   so="${vcomm_prefix}/lib/libvcomm_hostname_shim.so"
   mkdir -p "${vcomm_prefix}/lib"
   cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
-  if [ ! -f "${so}" ] || [ "${src}" -nt "${so}" ]; then
+  # Content hash, not mtime: a `git pull` refreshes this .c's mtime and would recompile for nothing.
+  _shim_stamp="${vcomm_prefix}/.build_stamps/hostname_shim.sha256"
+  mkdir -p "$(dirname "${_shim_stamp}")"
+  _shim_hash="$(sha256sum "${src}" 2>/dev/null | awk '{print $1}')"
+  if [ ! -f "${so}" ] || [ "$(cat "${_shim_stamp}" 2>/dev/null || echo none)" != "${_shim_hash}" ]; then
     if ! "${cc_bin}" -x c -shared -fPIC -O2 -o "${so}" "${src}" -ldl; then
       echo "  [WARN] 编译 ${so} 失败；多机 DeepEP V1/NVSHMEM 可能因主机名相同 (${real_host}) 而崩溃" >&2
       return 0
     fi
+    printf '%s\n' "${_shim_hash}" > "${_shim_stamp}"
   fi
   export VCOMM_HOSTNAME_OVERRIDE="${VCOMM_HOSTNAME_OVERRIDE:-${real_host}-${my_ip//./-}}"
   case ":${LD_PRELOAD:-}:" in
@@ -585,6 +661,13 @@ ensure_unique_hostname() {
 }
 
 case "${CMD}" in
+  check|build-check)
+    # Pure pre-flight: reports whether a compile WOULD happen, touching nothing (no rm, no make).
+    VCOMM_BUILD_CHECK_ONLY=1 ensure_node_built_and_loaded "0"
+    echo ">>> [CHECK] 只读检查完成：未删除任何 .o、未触发任何编译、未安装任何依赖。"
+    exit 0
+    ;;
+
   setup)
     shift || true
     for sarg in "$@"; do
@@ -705,7 +788,7 @@ PY
     # Guard against container images pre-setting MODEL_NAME to an internal checkpoint string
     # (e.g. Tencent container's `MODEL_NAME=HY4P-R3-SFT0820-RL0823-...`)
     case "${VCOMM_MODEL_NAME:-${MODEL_NAME:-}}" in
-      Qwen3-235B-A22B|Qwen3.5-122B-A10B|GLM-4.5-Air|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
+      Qwen3-235B-A22B|Qwen3.5-397B-A17B|Qwen3.5-122B-A10B|gpt-oss-120b|GLM-4.5-Air|Qwen3-30B-A3B|Mixtral-8x22B|Qwen2.5-72B)
         CLEAN_MODEL_NAME="${VCOMM_MODEL_NAME:-${MODEL_NAME}}"
         ;;
       *)
@@ -720,6 +803,15 @@ PY
       case "${m}" in
         Qwen3-235B-A22B)
           echo "qwen3_235b_a22b|8|16384|64"
+          ;;
+        Qwen3.5-397B-A17B)
+          # 60L hybrid / 512E-Top10: Train TP16-PP2, Rollout TP16 x 2 replicas (738 GiB BF16 weights)
+          echo "qwen3_5_397b_a17b|16|32768|64"
+          ;;
+        gpt-oss-120b)
+          # 36L alt-sliding / 128E-Top4: Train TP2 within one NVLink node, Rollout TP4 x 8 replicas.
+          # 32K ctx keeps the KV-pressure ratio (289 MiB/seq) high, which is where VComm's gain lives.
+          echo "gpt_oss_120b|4|32768|128"
           ;;
         Qwen3.5-122B-A10B)
           echo "qwen3_5_122b_a10b|4|32768|128"
@@ -741,7 +833,12 @@ PY
           echo "qwen2_5_72b|2|16384|64"
           ;;
         *)
-          echo "qwen3_5_122b_a10b|4|32768|128"
+          # NEVER silently fall back to a different architecture: doing so launched 397B/gpt-oss runs
+          # under the 122B arch name, produced a misleading result filename, and then died inside
+          # `eval_e2e_slime_32gpu.py --model-name` (which validates against WORKLOAD_PROFILES).
+          # An unknown name is a hard error that names the supported set instead.
+          echo "ERR|unknown|${m}"
+          return 1
           ;;
       esac
     }
@@ -751,7 +848,14 @@ PY
     else
       MODEL_NAME="${CLEAN_MODEL_NAME:-Qwen3-30B-A3B}"
     fi
-    IFS='|' read -r DEF_ARCH DEF_RTP DEF_MAX_RESP DEF_PROMPTS <<< "$(resolve_model_defaults "${MODEL_NAME}" "${NUM_NODES}")"
+    DEF_LINE="$(resolve_model_defaults "${MODEL_NAME}" "${NUM_NODES}" || true)"
+    if [ "${DEF_LINE%%|*}" = "ERR" ] || [ -z "${DEF_LINE}" ]; then
+      echo "[FAIL] 不支持的 MODEL_NAME='${MODEL_NAME}'。" >&2
+      echo "       已支持: Qwen3-235B-A22B Qwen3.5-397B-A17B Qwen3.5-122B-A10B gpt-oss-120b GLM-4.5-Air Qwen3-30B-A3B Mixtral-8x22B Qwen2.5-72B" >&2
+      echo "       (若这是刚加的模型，请确认所有节点都已 git pull 到同一 commit)" >&2
+      exit 2
+    fi
+    IFS='|' read -r DEF_ARCH DEF_RTP DEF_MAX_RESP DEF_PROMPTS <<< "${DEF_LINE}"
     MODEL_ARCH="${MODEL_ARCH:-${DEF_ARCH}}"
     ROLLOUT_TP_SIZE="${ROLLOUT_TP_SIZE:-${DEF_RTP}}"
     ROLLOUT_CTX_LEN="${ROLLOUT_CTX_LEN:-32768}"
@@ -973,7 +1077,14 @@ PY
       TOTAL_MODELS="$(echo "${SCALE_MODELS}" | wc -w | tr -d ' ')"
       for CUR_MODEL in ${SCALE_MODELS}; do
         MODEL_IDX=$(( MODEL_IDX + 1 ))
-        IFS='|' read -r CUR_ARCH CUR_RTP CUR_MAX_RESP CUR_PROMPTS <<< "$(resolve_model_defaults "${CUR_MODEL}" "${NUM_NODES}")"
+        CUR_LINE="$(resolve_model_defaults "${CUR_MODEL}" "${NUM_NODES}" || true)"
+        if [ "${CUR_LINE%%|*}" = "ERR" ] || [ -z "${CUR_LINE}" ]; then
+          echo "[FAIL] SCALE_MODELS 里含不支持的模型 '${CUR_MODEL}'。" >&2
+          echo "       已支持: Qwen3-235B-A22B Qwen3.5-397B-A17B Qwen3.5-122B-A10B gpt-oss-120b GLM-4.5-Air Qwen3-30B-A3B Mixtral-8x22B Qwen2.5-72B" >&2
+          echo "       注意: 该分支说明脚本版本过旧 —— 请确认 4 台节点都已 pull 到同一 commit ('git log -1 --oneline')" >&2
+          exit 2
+        fi
+        IFS='|' read -r CUR_ARCH CUR_RTP CUR_MAX_RESP CUR_PROMPTS <<< "${CUR_LINE}"
         CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
         if [ "${RESET_E2E:-0}" = "1" ]; then
           rm -f "${CUR_E2E_LOG}"
@@ -1095,6 +1206,10 @@ model_specs = [
     ("GLM-4.5-Air", "glm_4_5_air", "106.3B/A12.1B (46L,128E+1S,TP2EP32<->TP4)"),
     ("Qwen3.5-122B-A10B", "qwen3_5_122b_a10b", "122.1B/A9.8B (48L-Hyb,256E+1S,TP2EP32<->TP4)"),
     ("Qwen3-235B-A22B", "qwen3_235b_a22b", "235.1B/A22.1B (94L,128E,TP4PP2EP32<->TP8)"),
+    ("Qwen3.5-397B-A17B", "qwen3_5_397b_a17b", "396.4B/A17.4B (60L-Hyb,512E-Top10,TP16PP2EP32<->TP16)"),
+    ("gpt-oss-120b", "gpt_oss_120b", "116.8B/A5.7B (36L-Slide/Full,128E-Top4,TP2EP32<->TP4)"),
+    ("Mixtral-8x22B", "mixtral_8x22b", "140.6B/A39.2B (56L,8E-Top2 EP8+ETP2,TP4PP2<->TP4)"),
+    ("Qwen2.5-72B", "qwen2_5_72b", "72B dense control (80L, GQA64/8, TP4PP2CP2<->TP2)"),
 ]
 scheme_order = ["No-Offload", "Upstream_NCCL_232", "Full_Teardown", "VCommPool_Full"]
 
@@ -1201,7 +1316,9 @@ PY
            bash scripts/h20_32gpu/h20_oneclick.sh master all
        - 4x8 H20 主模型 (精确 Qwen3.5-122B-A10B, TP=2+EP=32+DP=16 <-> Rollout TP=4):
            NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master e2e
-       - 4x8 H20 多 MoE 模型扩展评测 (Qwen3-30B-A3B + GLM-4.5-Air + Qwen3-235B-A22B，自动合并 Qwen3.5-122B-A10B 输出 4 模型总表):
+       - 只读构建预检（不删 .o / 不编译，秒级返回）:
+           bash scripts/h20_32gpu/h20_oneclick.sh check
+       - 4x8 H20 多 MoE 模型扩展评测 (Qwen3-30B-A3B + GLM-4.5-Air + Qwen3-235B-A22B + Qwen3.5-397B-A17B + gpt-oss-120b，自动合并 Qwen3.5-122B-A10B 输出多模型总表):
            REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
 
   3. 在其余从节点执行主节点打印的加入命令:

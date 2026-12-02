@@ -70,6 +70,39 @@ RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/h20_oneclick.sh worker 29.191.137.55
 
 ---
 
+### 3.1.1 `git pull` 之后如何避免误触发全量重编译（重要）
+
+`vcomm_nccl/build/obj` 是 **544 个 host/device TU 的 NVCC 产物，全量重编 40–90 分钟**。旧逻辑用 mtime 判断
+（`[ src -nt artifact ]`、`find -newer`），而 `git pull` 会刷新所有源码 mtime，于是"只改了 Python/脚本"的 pull
+也会误判成全量重建，并且 `CLEAN_BUILD_OBJS` 默认为 `1` 会顺手 `rm -rf build/obj` 把缓存删掉。现已修正：
+
+| 项 | 现在 | 说明 |
+| :--- | :--- | :--- |
+| `.o` 缓存 | **默认保留** | `CLEAN_BUILD_OBJS` 默认 `0`；只有 `--clean-objs` / `CLEAN_BUILD_OBJS=1` 才删 |
+| `vcomm_pool/build` | **不再整目录删** | 只 `rm -f` 过期的链接产物，`make` 自己判断增量 |
+| 重建判定 | **内容 sha256** | 哈希 `.cc/.cpp/.h/.cu` 实际字节，与 mtime / `git status` 脏化无关 |
+| 只读预检 | `check` 子命令 | 不删、不编、不装、不探测，秒级返回 |
+
+```bash
+# 1) pull 之后先做只读预检（推荐每次都跑，零副作用）
+bash scripts/h20_32gpu/h20_oneclick.sh check
+# 或直接看 setup 侧的判定
+bash scripts/h20_32gpu/setup_tencent_h20_node.sh --check
+
+# 2) 正常启动：内容未变时只会 cp Python/脚本，不会碰任何 C++/CUDA
+REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 3) 只有确实改了 C++ 才需要（也是唯一会走编译的路径）
+FORCE_REBUILD=1 REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 4) 断点回归：确认"pull 不删 .o、不重编"这条约束没被改坏
+bash tests/test_no_rebuild_guard.sh
+```
+
+> **注意**：`DeepEP`、`torch_memory_saver`、`Slime` 同样只在 `import deep_ep` 真失败时才重建（`deepep_ok`
+> 前置判定），正常 pull 不会重新 clone/编译。`pip` 侧只用 `--upgrade-strategy only-if-needed` 且 pin 住
+> 镜像自带的 torch/numpy，不会被动升级。
+
 ### 3.2 常用快捷重跑命令（在已建好 4 节点 Ray 集群时免重启 Worker）
 
 当 4 节点 Ray 集群已经在线（可在 Master 用 `ray status` 确认看到 `32.0 GPU`）时，直接加 `REUSE_RAY=1` 在 **Master（`29.191.137.55`）** 单点发起即可，**无需操作另外 3 台 Worker**：
@@ -95,7 +128,7 @@ bash scripts/h20_32gpu/h20_oneclick.sh clean
 
 ### 3.3 多 MoE 模型扩展评测（4 种真实 MoE 架构，极简端到端 Gain + 单轮耗时 + 单轮训练量）
 
-为验证 VComm 在不同参数规模（`30.5B` $\to$ `106.3B` $\to$ `122.1B` $\to$ `235.1B`）、不同注意力机制（标准 GQA + QK-Norm、高头数 GQA + Dense 首层替换、3:1 DeltaNet 混合注意力）及不同非对称推理并行度（`Rollout TP=1 / TP=4 / TP=8`）下的一致收益，已内置基于 HuggingFace 官方 `config.json` 精确维度的 **4-MoE 扩展套件**：
+为验证 VComm 在不同参数规模（`30.5B` $\to$ `106.3B` $\to$ `122.1B` $\to$ `235.1B` $\to$ `396.4B`）、不同注意力机制（标准 GQA + QK-Norm、高头数 GQA + Dense 首层替换、3:1 DeltaNet 混合注意力）及不同非对称推理并行度（`Rollout TP=1 / TP=4 / TP=8 / TP=16`）下的一致收益，已内置基于 HuggingFace 官方 `config.json` 精确维度的 **多 MoE 扩展套件**：
 
 | 模型 (`MODEL_NAME`) | 总参数 / 激活 | 精确官方结构维度 (`HF config.json`) | Train 并行 (`32 GPUs`) | Rollout 并行 (`util=0.70`) | 单轮训练量 (`Prompts×G`, `MaxResp`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -103,6 +136,8 @@ bash scripts/h20_32gpu/h20_oneclick.sh clean
 | **`GLM-4.5-Air`** | `106.27B` / `12.10B` | `46L` (`L0 Dense 10944` + `45 MoE`), `H=4096`, `96Q/8KV (hd=128)`, `128E Top-8 + 1 Shared (inter=1408)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`49.50 GiB/卡`, `46 KiB/tok`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
 | **`Qwen3.5-122B-A10B`** | `122.11B` / `9.77B` | `48L` (`36 DeltaNet + 12 GatedAttn hd=256`), `H=3072`, `256E Top-8 + 1 GatedShared (inter=1024)` | `TP=2, PP=1, EP=32` | `TP=4` × 8 副本 (`56.86 GiB/卡`, `12 KiB/tok + 36.6 MiB SSM`) | `128×8 = 1,024` 轨迹 (`~20.6M` tok, `32K`) |
 | **`Qwen3-235B-A22B`** | `235.09B` / `22.14B` | `94L`, `H=4096`, `64Q/4KV (hd=128, QK-Norm)`, `128E Top-8 (inter=1536)` | `TP=4, PP=2, EP=32` | `TP=8` × 4 副本 (`54.74 GiB/卡`, `1 KV head/卡 = 47 KiB/tok`) | `64×8 = 512` 轨迹 (`~5.3M` tok, `16K`) |
+| **`Qwen3.5-397B-A17B`** | `396.35B` / `17.35B` | `60L` (`45 DeltaNet + 15 GatedAttn hd=256`), `H=4096`, `512E Top-10 + 1 GatedShared (inter=1024)` | `TP=16, PP=2, EP=32` | `TP=16` × 2 副本 (`46.14 GiB/卡`, `15 KiB/tok + 48.8 MiB SSM`) | `64×8 = 512` 轨迹 (`~10.3M` tok, `32K`) |
+| **`gpt-oss-120b`** | `116.79B` / `5.71B` | `36L` 交替 `18 Slide(win=128) + 18 Full`, `H=2880`, `64Q/8KV (hd=64, attention sink)`, `128E Top-4 (inter=2880)` **无共享专家** | `TP=2, PP=1, EP=32`（TP 不跨机） | `TP=4` × 8 副本 (`54.38 GiB/卡`, `9 KiB/tok` only full layers) | `128×8 = 1,024` 轨迹 (`~10.3M` tok, `32K`) |
 
 ```bash
 # 1) 一键顺序跑完新增的 3 种 MoE 模型（Qwen3-30B-A3B / GLM-4.5-Air / Qwen3-235B-A22B）
@@ -113,13 +148,26 @@ REUSE_RAY=1 NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
 REUSE_RAY=1 SCALE_MODELS="GLM-4.5-Air" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
 REUSE_RAY=1 SCALE_MODELS="Qwen3-235B-A22B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
 
-# 3) 如需重跑全部 4 种模型（含 Qwen3.5-122B-A10B）并强制覆盖旧记录
-RESET_E2E=1 REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air Qwen3.5-122B-A10B Qwen3-235B-A22B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+# 3) 如需重跑全部 5 种模型（含 Qwen3.5-122B-A10B 与 397B）并强制覆盖旧记录
+RESET_E2E=1 REUSE_RAY=1 SCALE_MODELS="Qwen3-30B-A3B GLM-4.5-Air Qwen3.5-122B-A10B Qwen3-235B-A22B Qwen3.5-397B-A17B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 4) 只跑 100B+ 的新增档位 `Qwen3.5-397B-A17B`（增量合入既有总表）
+REUSE_RAY=1 SCALE_MODELS="Qwen3.5-397B-A17B" NUM_NODES=4 bash scripts/h20_32gpu/h20_oneclick.sh master scale
+
+# 5) 上真机前先做纯结构显存拟合自检（不需要 Ray / 不下载任何权重，秒级返回）
+python3 benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py --dry-run --model-name Qwen3.5-397B-A17B \
+  --num-nodes 4 --master-addr 127.0.0.1
+# 或批量校验仓库内全部 profile（含 estimator 与 HF 声明参数量的一致性断言）
+python3 tests/test_profile_dryrun.py
 ```
+
+> **`gpt-oss-120b` 为什么值得单独一档**：它的权重比 `122B` 还轻（单卡 `54.4 vs 56.9 GiB`），KV 也比 122B 便宜 25%（`324 vs 467 MiB/slot@32K`），但**共享 MLP 与 Token 路由的激活只 5.7B**，所以收益完全落在 Rollout KV 上、而不是训练侧。同时它是第四种独立架构（交替滑窗/全注意力 + 128E-Top4 + 无共享专家 + attention sink），能证明 VComm 不依赖某一种 MoE 内部布局。结构化投影见 `--dry-run` 的 `Gain@32K` 行（`~1.27×`，按 0.93 保守折减）。
+
+> **关于 `Qwen3.6`**：截至 2026-12-02，HuggingFace `Qwen/*` 官方仓库的 `Qwen3.6` 系列只有 `Qwen3.6-35B-A3B` 与 `Qwen3.6-27B`（无 100B+ 档位）。`Qwen3.6-35B-A3B` 的结构与 `Qwen3.5-35B-A3B` 同族（`40L`, `H=2048`, `linear_num_value_heads=32`, `256E Top-8`, `moe_inter=512`），比 122B 更小，因此 **100B+ 的 `Qwen3.6` 档位实际对应 `Qwen3.5-397B-A17B`**（同 `Qwen3_5MoeForConditionalGeneration` 架构：3:1 Gated DeltaNet 混合注意力 + 512 路由专家 Top-10 + Gated Shared Expert，可直接复用现有 DeepEP/Slime 代码路径，只需 profile 维度）。若确实要 `Qwen3.6` 家族本身，`Qwen3.6-35B-A3B` 也已可跑，但会落在 30B 档位而非 100B+。
 
 输出文件说明：
 - 各模型独立结果：`/root/workspace/vcomm_eval_out/results/h20_e2e_compare_<model_arch>_4x8.jsonl`
-- 4 模型合并总表数据：`/root/workspace/vcomm_eval_out/results/h20_moe_scale_summary_4x8.jsonl`
+- 多模型合并总表数据：`/root/workspace/vcomm_eval_out/results/h20_moe_scale_summary_4x8.jsonl`
 
 ---
 

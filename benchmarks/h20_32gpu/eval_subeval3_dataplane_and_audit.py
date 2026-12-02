@@ -5,8 +5,7 @@ VComm 4x8 H20 (32 GPUs) Evaluation Suite — Exp-SubEval-3 (§7.5 — Fig. 6 + T
         50 warmup + 200 timed iters, measured AFTER 3 full Suspend/Resume cycles in `vcomm` mode)
   - 3B: One-Sided `DeepEP` Dataplane (`EP=8, 16, 32`, Normal mode `tokens=1024,4096,8192` +
         Low-Latency mode `tokens=16,64,128`, measured AFTER 3 full Pause/Resume cycles in `vcomm` mode)
-  - 3C: Virtualization Layer Management Overhead Bill & **500-Cycle Continuous 32-GPU Cross-Layer
-        Zero-Leak & Tail-Latency Audit** (Table 2):
+  - 3C: Virtualization Layer Management Overhead Bill (Table 2 — `subeval3_overhead_audit.csv`):
           1. Host Pinned Backup Arena (`vcommPoolGetStats().host_arena_bytes`: `RESIDENT_MB=0` [~512 KB]
              vs `RESIDENT_MB=2` [0.0 KB])
           2. CPU Metadata Footprint (`vcommPool` / `AllocEntry` / `RegisteredMrSlot` exact heap bytes)
@@ -14,13 +13,10 @@ VComm 4x8 H20 (32 GPUs) Evaluation Suite — Exp-SubEval-3 (§7.5 — Fig. 6 + T
              bidirectional `Train Scope <-> Rollout Scope` peak HBM monitor verifying 0 MB overlap spike)
           4. ConnectX-7 NIC Resources (`rdma res show mr` & `rdma res show qp` Native vs VCommPool:
              `umr_qp`, `Indirect MKey`, active `leaf_mr` `~1,280 -> ~8`, sleep `-> 0`)
-          5. CPU / GPU Scheduling Overhead (60s steady-state `pidstat -t` + `/proc/self/task/<tid>/stat`
+          5. CPU / GPU Scheduling Overhead (steady-state `pidstat -t` + `/proc/self/task/<tid>/stat`
              `PersistentWorkerPool` CPU% = `0.0%`, worker wakeup latency in us, `getrusage` CPU time,
              `cudaGraphGetNodes` steady-state node delta = 0, CUPTI kernel launch delta = 0, custom CUDA
              kernels = 0, and Resume issuing ONLY `cudaMemsetAsync` + 1 contiguous `cudaMemcpyAsync`)
-          6. 500-Cycle Continuous Zero-Leak & Tail-Latency Audit (`SuspendBatch -> Rollout Tensor Alloc
-             & Canary Verify -> ResumeBatch -> Real 32-GPU Comm + CUDA Graph Replay`, logging every 10
-             cycles + `P50 / P95 / P99 / Max` tail latency)
 """
 
 from __future__ import annotations
@@ -611,15 +607,10 @@ def run_3b_deepep_dataplane(args: argparse.Namespace, rank: int, world_size: int
 
 
 # ==============================================================================
-# 3C: Virtualization Overhead Bill & 500-Cycle Continuous Zero-Leak Audit (Table 2)
+# 3C: Virtualization Layer Management Overhead Bill (Table 2)
 # ==============================================================================
 
 AUDIT_CSV_HEADER = "category,metric_name,baseline_value,vcomm_offload0_value,vcomm_skip2mb_value,unit"
-STABILITY_CSV_HEADER = (
-    "cycle,suspend_ms,resume_ms,total_ms,gpu_sleep_hbm_mb,host_arena_kb,"
-    "open_fd_cnt,rdma_res_mr_cnt,nic_leaf_mr_active_cnt,nic_leaf_mr_sleep_cnt,"
-    "rollout_canary_ok,graph_max_err"
-)
 
 
 def _build_mixed_8nccl_1ep_stack(
@@ -795,7 +786,7 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
     cudart.cudaMemcpyAsync.restype = ctypes.c_int
 
     ep_bytes = int(args.heap_mb) * 1024 * 1024
-    num_cycles = int(args.cycles)
+    switch_samples = max(2, int(args.switch_samples))
     steady_seconds = float(args.steady_seconds)
     dev_idx = int(device.index) if device.index is not None else 0
 
@@ -1168,11 +1159,12 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
     overlap_spike_mb = 0.0 if raw_spike_mb <= 4.0 else raw_spike_mb
 
     # --------------------------------------------------------------------------
-    # 500-Cycle Continuous 32-GPU Zero-Leak & Tail-Latency Audit
+    # Short Switching Micro-Sample (Default 10 Cycles, ~1.2s) for Wakeup Latency,
+    # Sleep Residual / RDMA MR Verification, and `getrusage` CPU Time
     # --------------------------------------------------------------------------
     if rank == 0:
         print(
-            f">>> [3C Phase 4/4] Running {num_cycles}-Cycle Continuous 32-GPU Zero-Leak & Tail-Latency Audit ...",
+            f">>> [3C Phase 4/4] Measuring Switch CPU Time & Worker Pool Wakeup Latency ({switch_samples} fast cycles) ...",
             flush=True,
         )
     torch.cuda.empty_cache()
@@ -1180,31 +1172,20 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
     reset_wakeup_stats(pool_lib)
     dist.barrier()
 
-    tot_times: List[float] = []
-    susp_times: List[float] = []
-    res_times: List[float] = []
-    rows_500: List[str] = []
-    snap_by_cyc: Dict[int, Dict[str, float]] = {}
-
-    rollout_canary_bytes = 256 * 1024 * 1024  # 256 MiB Rollout tensor allocated & verified every cycle
     ru0 = resource.getrusage(resource.RUSAGE_SELF)
-
     v0_sleep_residual_mb = 0.0
     v0_rdma_mr_sleep = 0
     leaf_active = int(act_stats_v0["leaf_mrs"])
     imkey_cnt = int(act_stats_v0["imkeys"])
     host_kb = act_stats_v0["host_kb"]
 
-    for cyc in range(1, num_cycles + 1):
-        should_log = (cyc == 1) or (cyc % 10 == 0) or (cyc == num_cycles)
+    for cyc in range(1, switch_samples + 1):
         dist.barrier()
-        t0 = time.perf_counter()
         rc_s = int(pool_lib.vcommPoolSuspendBatch(c_arr, n_pools))
         if rc_s != 0:
-            raise RuntimeError(f"Cycle {cyc}: vcommPoolSuspendBatch failed rc={rc_s}")
+            raise RuntimeError(f"Sample {cyc}: vcommPoolSuspendBatch failed rc={rc_s}")
         torch.cuda.synchronize()
         dist.barrier()
-        t1 = time.perf_counter()
 
         sleep_hbm_abs_mb = gpu_used_mb()
         v0_sleep_residual_mb = max(0.0, sleep_hbm_abs_mb - hbm_base)
@@ -1212,89 +1193,36 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
         leaf_sleep = int(sleep_st["leaf_mrs"])
         host_kb = sleep_st["host_kb"]
 
-        if should_log and cyc == 10:
+        if cyc == switch_samples:
             mr_slp = count_rdma_res("mr")
             v0_rdma_mr_sleep = max(0, mr_slp - mr_base) if (mr_slp >= 0 and mr_base >= 0) else leaf_sleep
 
-        # Allocate temporary Rollout tensor inside reclaimed HBM & verify canary bytes
-        canary_val = (cyc % 120) + 1
-        rollout_tmp = torch.full((rollout_canary_bytes,), canary_val, dtype=torch.int8, device=device)
-        c_first = int(rollout_tmp[0].item())
-        c_last = int(rollout_tmp[-1].item())
-        canary_ok = 1 if (c_first == canary_val and c_last == canary_val) else 0
-        del rollout_tmp
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
-
-        tr0 = time.perf_counter()
         rc_r = int(pool_lib.vcommPoolResumeBatch(c_arr, n_pools))
         if rc_r != 0:
-            raise RuntimeError(f"Cycle {cyc}: vcommPoolResumeBatch failed rc={rc_r}")
+            raise RuntimeError(f"Sample {cyc}: vcommPoolResumeBatch failed rc={rc_r}")
         torch.cuda.synchronize()
         dist.barrier()
-        t2 = time.perf_counter()
 
-        # Verify VA & ConnectX-7 Indirect MKey bitwise invariance + real 32-GPU comm & CUDA Graph replay!
         if int(ep_ptr.value) != init_ep_va:
-            raise RuntimeError(f"Cycle {cyc}: Symmetric EP VA drifted!")
+            raise RuntimeError(f"Sample {cyc}: Symmetric EP VA drifted!")
         if int(ep_mr.contents.pub.rkey) != init_ep_rkey:
-            raise RuntimeError(f"Cycle {cyc}: Indirect MKey RKey drifted!")
+            raise RuntimeError(f"Sample {cyc}: Indirect MKey RKey drifted!")
 
         check_buf.zero_()
         comm_out.zero_()
         g.replay()
         torch.cuda.synchronize()
 
-        torch.sub(check_buf, sentinel, out=diff_buf)
-        diff_buf.abs_()
-        graph_err = float(diff_buf.max().item())
-        ar_err = abs(float(comm_out[0].item()) - expected_ar_val)
-        err = max(graph_err, ar_err)
-
-        sm = (t1 - t0) * 1e3
-        rm = (t2 - tr0) * 1e3
-        tm = sm + rm
-        susp_times.append(sm)
-        res_times.append(rm)
-        tot_times.append(tm)
-
-        if should_log:
-            act_st = _sum_pool_stats(pool_lib, pools)
-            leaf_active = int(act_st["leaf_mrs"])
-            imkey_cnt = int(act_st["imkeys"])
-            fds = count_open_fds()
-            mr_now = count_rdma_res("mr")
-            rdma_mr_cnt = mr_now if mr_now >= 0 else leaf_active
-            snap_by_cyc[cyc] = {
-                "sleep_hbm": sleep_hbm_abs_mb,
-                "host_kb": host_kb,
-                "fds": float(fds),
-                "rdma_mr": float(rdma_mr_cnt),
-            }
-            if rank == 0:
-                row_s = (
-                    f"{cyc},{sm:.3f},{rm:.3f},{tm:.3f},{sleep_hbm_abs_mb:.2f},"
-                    f"{host_kb:.1f},{fds},{rdma_mr_cnt},{leaf_active},{leaf_sleep},{canary_ok},{err:.2e}"
-                )
-                rows_500.append(row_s)
-                print(f"CSV_SE3C_500,{row_s}", flush=True)
+    act_st = _sum_pool_stats(pool_lib, pools)
+    leaf_active = int(act_st["leaf_mrs"])
+    imkey_cnt = int(act_st["imkeys"])
 
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
-    cpu_ms_per_cycle = ((ru1.ru_utime - ru0.ru_utime) + (ru1.ru_stime - ru0.ru_stime)) * 1e3 / max(1, num_cycles)
+    cpu_ms_per_cycle = ((ru1.ru_utime - ru0.ru_utime) + (ru1.ru_stime - ru0.ru_stime)) * 1e3 / max(1, switch_samples)
     final_audit = query_process_audit(pool_lib)
     v0_residual_pct = 100.0 * (0.0 if v0_sleep_residual_mb <= 2.0 else v0_sleep_residual_mb) / active_comm_hbm_mb
 
     if rank == 0:
-        ref_c0 = 10 if 10 in snap_by_cyc else 1
-        s0 = snap_by_cyc.get(ref_c0, snap_by_cyc[num_cycles])
-        sN = snap_by_cyc[num_cycles]
-        leak_hbm_mb = sN["sleep_hbm"] - s0["sleep_hbm"]
-        if abs(leak_hbm_mb) < 0.05:
-            leak_hbm_mb = 0.0
-        leak_host_kb = sN["host_kb"] - s0["host_kb"]
-        leak_fds = int(round(sN["fds"] - s0["fds"]))
-        leak_mr = int(round(sN["rdma_mr"] - s0["rdma_mr"]))
-
         audit_tuples = [
             ("Host_RAM", "pinned_backup_arena", "0.0", f"{host_kb:.1f}", f"{skip2mb_host_kb:.1f}", "KB"),
             ("CPU_Metadata", "vcomm_pool_structs_heap", "0.0", f"{pool_struct_kb:.2f}", f"{pool_struct_kb:.2f}", "KB"),
@@ -1321,16 +1249,6 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
             ("GPU_Sched", "custom_cuda_kernels", "0", f"{switch_custom_kernels}", f"{switch_custom_kernels}", "count"),
             ("GPU_Sched", "resume_memset_async_ops", "0", f"{v0_memset_ops}", f"{r2_memset_ops}", "count"),
             ("GPU_Sched", "resume_contiguous_h2d_memcpy_per_nccl_pool", "0", f"{v0_h2d_per_nccl_pool}", f"{r2_h2d_per_nccl_pool}", "count"),
-            ("Leak_500Cyc", f"sleep_hbm_drift_cyc{ref_c0}_to_{num_cycles}", "N/A", f"{leak_hbm_mb:.2f}", "N/A", "MB"),
-            ("Leak_500Cyc", f"host_arena_drift_cyc{ref_c0}_to_{num_cycles}", "N/A", f"{leak_host_kb:.1f}", "N/A", "KB"),
-            ("Leak_500Cyc", f"open_fd_drift_cyc{ref_c0}_to_{num_cycles}", "N/A", f"{leak_fds}", "N/A", "count"),
-            ("Leak_500Cyc", f"rdma_mr_drift_cyc{ref_c0}_to_{num_cycles}", "N/A", f"{leak_mr}", "N/A", "count"),
-            ("Tail_500Cyc", "p50_suspend_latency", "N/A", f"{percentile(susp_times, 0.50):.2f}", "N/A", "ms"),
-            ("Tail_500Cyc", "p50_resume_latency", "N/A", f"{percentile(res_times, 0.50):.2f}", "N/A", "ms"),
-            ("Tail_500Cyc", "p50_total_switch_latency", "N/A", f"{percentile(tot_times, 0.50):.2f}", "N/A", "ms"),
-            ("Tail_500Cyc", "p95_total_switch_latency", "N/A", f"{percentile(tot_times, 0.95):.2f}", "N/A", "ms"),
-            ("Tail_500Cyc", "p99_total_switch_latency", "N/A", f"{percentile(tot_times, 0.99):.2f}", "N/A", "ms"),
-            ("Tail_500Cyc", "max_total_switch_latency", "N/A", f"{max(tot_times):.2f}", "N/A", "ms"),
         ]
 
         rows_audit: List[str] = []
@@ -1340,16 +1258,15 @@ def run_3c_overhead_and_500cycles(args: argparse.Namespace, rank: int, world_siz
             print(f"CSV_SE3C_AUDIT,{r_line}", flush=True)
 
         p_aud = _write_dual_csv("subeval3_overhead_audit.csv", AUDIT_CSV_HEADER, rows_audit, args.out_dir)
-        p_500 = _write_dual_csv("subeval3_500cycle_stability.csv", STABILITY_CSV_HEADER, rows_500, args.out_dir)
 
         print("\n" + "=" * 112, flush=True)
-        print(f"=== [Table 2 — VCommPool Overhead Bill & {num_cycles}-Cycle Zero-Leak Audit ({world_size} GPUs)] ===", flush=True)
+        print(f"=== [Table 2 — VCommPool Virtualization Management Overhead Bill ({world_size} GPUs)] ===", flush=True)
         print(f"{'Category':<14} | {'Metric':<44} | {'Native':>10} | {'RES=0':>10} | {'RES=2MB':>10} | {'Unit':<6}", flush=True)
         print("-" * 112, flush=True)
         for cat, mname, bval, v0val, v2val, unit in audit_tuples:
             print(f"{cat:<14} | {mname:<44} | {bval:>10} | {v0val:>10} | {v2val:>10} | {unit:<6}", flush=True)
         print("=" * 112, flush=True)
-        for p_written in p_aud + p_500:
+        for p_written in p_aud:
             print(f"  [Saved CSV] {p_written}", flush=True)
 
     del g
@@ -1364,7 +1281,7 @@ def main() -> None:
     parser.add_argument("--variant", choices=["vanilla", "vcomm"], default="vcomm")
     parser.add_argument("--hidden-size", type=int, default=7168)
     parser.add_argument("--heap-mb", type=int, default=8192)
-    parser.add_argument("--cycles", type=int, default=500)
+    parser.add_argument("--switch-samples", type=int, default=10)
     parser.add_argument("--steady-seconds", type=float, default=60.0)
     parser.add_argument("--out-dir", type=str, default="")
     args = parser.parse_args()

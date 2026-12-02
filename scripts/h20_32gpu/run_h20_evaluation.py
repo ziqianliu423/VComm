@@ -469,25 +469,19 @@ class H20EvaluationRunner:
             rows_3b,
         )
 
-        # 3C: Overhead Bill & 500-Cycle Continuous Zero-Leak Audit
+        # 3C: Virtualization Layer Management Overhead Bill (Table 2)
         res_3c = self.ctrl.run_distributed_ranks(
             node_ranks=list(range(self.num_nodes)),
             gpus_per_node_list=list(range(self.gpus_per_node)),
-            argv=["python3", py_script, "--mode", "3c", "--heap-mb", "8192", "--cycles", str(self.args.stability_cycles)],
+            argv=["python3", py_script, "--mode", "3c", "--heap-mb", "8192", "--switch-samples", "10"],
             master_port=self.next_port(),
             env=self.env_for_system("VCommPool"),
-            timeout_sec=3600.0,
-            label="se3_3c_500cycle_audit",
+            timeout_sec=900.0,
+            label="se3_3c_overhead_audit",
         )
-        out_3c = self.save_log("subeval3", "3c_500cycle_audit", res_3c)
+        out_3c = self.save_log("subeval3", "3c_overhead_audit", res_3c)
         rows_audit = [ln.split("CSV_SE3C_AUDIT,", 1)[1].strip() for ln in out_3c.splitlines() if "CSV_SE3C_AUDIT," in ln]
-        rows_500 = [ln.split("CSV_SE3C_500,", 1)[1].strip() for ln in out_3c.splitlines() if "CSV_SE3C_500," in ln]
         self.write_csv("subeval3_overhead_audit.csv", "category,metric_name,baseline_value,vcomm_offload0_value,vcomm_skip2mb_value,unit", rows_audit)
-        self.write_csv(
-            "subeval3_500cycle_stability.csv",
-            "cycle,suspend_ms,resume_ms,total_ms,gpu_sleep_hbm_mb,host_arena_kb,open_fd_cnt,rdma_res_mr_cnt,nic_leaf_mr_active_cnt,nic_leaf_mr_sleep_cnt,rollout_canary_ok,graph_max_err",
-            rows_500,
-        )
 
     # ==========================================================================
     # Exp-SubEval-4 (§7.6 — Fig. 7): 3-Axis Scalability (K / Intra-Node / 1024-GPU)

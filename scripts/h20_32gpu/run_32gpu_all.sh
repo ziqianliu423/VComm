@@ -795,8 +795,7 @@ FORWARD_ENV_KEYS = (
     "STEPS",
     "E2E_STEPS",
     "E2E_SCHEMES",
-    "AUDIT_CYCLES",
-    "CYCLES",
+    "SWITCH_SAMPLES",
     "STEADY_SECONDS",
     "EP_HEAP_MB",
     "AUDIT_TIMEOUT",
@@ -1297,12 +1296,12 @@ PY
     fi
 
     # --------------------------------------------------------------------------
-    # Optional Suite 7: 32-GPU Sub-Eval 3C Overhead Bill & 500-Cycle Zero-Leak Audit (Table 2)
+    # Optional Suite 7: 32-GPU Sub-Eval 3C Overhead Bill (Table 2)
     # --------------------------------------------------------------------------
     if want_suite "audit3c"; then
       echo ""
       echo "========================================================================"
-      echo ">>> [Suite 7: audit3c] 32卡虚拟化管理开销账单 & ${AUDIT_CYCLES:-500}轮零泄漏审计 (Table 2)"
+      echo ">>> [Suite 7: audit3c] 32卡虚拟化层管理开销账单 (Table 2)"
       echo "========================================================================"
       dispatch_ray_torchrun "audit3c" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
         "scripts/h20_32gpu/run_subeval3_3c.sh" "--torchrun"
@@ -1333,7 +1332,7 @@ PY
        - rl        : 32卡 THUDM/slime + Qwen3.5-122B-A10B (32K Long-CoT) + DeepEP + VComm
        - e2e       : 32卡 Qwen3.5-122B-A10B 双向共置 RL 四方案端到端吞吐对比
        - kscale    : 32卡 Resume 5阶段微秒拆解 + K=1,2,4,8 扩展性测试
-       - audit3c   : 32卡 虚拟化层管理开销账单 & 500轮跨层零泄漏审计 (Table 2)
+       - audit3c   : 32卡 虚拟化层管理开销账单 (Table 2)
 
   3. 在 3 台从节点 (Node 1..3) 粘贴主节点打印的一行命令 (全程只需执行一次):
        RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/run_32gpu_all.sh worker <MASTER_IP>

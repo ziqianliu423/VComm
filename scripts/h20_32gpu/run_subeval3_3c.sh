@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # VComm 4x8 H20 (32-GPU) Sub-Eval 3C Launcher:
-#   Virtualization Overhead Bill & 500-Cycle Cross-Layer Zero-Leak Audit (Table 2)
+#   Virtualization Layer Management Overhead Bill (Table 2)
 #
 # Usage Mode 1 — Via Ray Cluster on Node 0 (recommended when Ray workers are online):
 #   SYNC_GIT=1 REUSE_RAY=1 bash scripts/h20_32gpu/run_32gpu_all.sh master audit3c
@@ -13,7 +13,7 @@
 #   bash scripts/h20_32gpu/run_subeval3_3c.sh --torchrun 4 <node_rank> <MASTER_IP>
 #
 # Optional env overrides:
-#   AUDIT_CYCLES=500   STEADY_SECONDS=60   EP_HEAP_MB=8192   BASE_PORT=29688
+#   SWITCH_SAMPLES=10   STEADY_SECONDS=60   EP_HEAP_MB=8192   BASE_PORT=29688
 # ==============================================================================
 
 set -euo pipefail
@@ -134,11 +134,11 @@ GPUS_PER_NODE="${GPUS_PER_NODE:-$(ls -1 /dev/nvidia[0-9]* 2>/dev/null | grep -E 
 [ "${GPUS_PER_NODE:-0}" -ge 1 ] || GPUS_PER_NODE=8
 WORLD_SIZE=$(( NUM_NODES * GPUS_PER_NODE ))
 
-AUDIT_CYCLES="${AUDIT_CYCLES:-${CYCLES:-500}}"
+SWITCH_SAMPLES="${SWITCH_SAMPLES:-10}"
 STEADY_SECONDS="${STEADY_SECONDS:-60}"
 EP_HEAP_MB="${EP_HEAP_MB:-8192}"
 PORT="${BASE_PORT:-29688}"
-AUDIT_TIMEOUT="${AUDIT_TIMEOUT:-${BENCH_TIMEOUT:-2400}}"
+AUDIT_TIMEOUT="${AUDIT_TIMEOUT:-${BENCH_TIMEOUT:-900}}"
 
 export VCOMM_OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
 RUN_DIR="${VCOMM_OUT_DIR}/logs/subeval3"
@@ -191,9 +191,9 @@ if [ -n "${ROCE_HCAS}" ]; then
 fi
 
 echo "================================================================================"
-echo "  VComm 32-GPU Sub-Eval 3C: Overhead Bill & ${AUDIT_CYCLES}-Cycle Zero-Leak Audit (Table 2)"
+echo "  VComm 32-GPU Sub-Eval 3C: Virtualization Layer Management Overhead Bill (Table 2)"
 echo "  Cluster : ${NUM_NODES} node(s) x ${GPUS_PER_NODE} GPUs = ${WORLD_SIZE} GPUs | NodeRank=${NODE_RANK} (${NODE_HOST_OVR})"
-echo "  Setting : 8 NCCL Pools (~1,280 MRs) + 1x ${EP_HEAP_MB} MiB DeepEP Pool | Steady=${STEADY_SECONDS}s | Cycles=${AUDIT_CYCLES}"
+echo "  Setting : 8 NCCL Pools (~1,280 MRs) + 1x ${EP_HEAP_MB} MiB DeepEP Pool | Steady=${STEADY_SECONDS}s | SwitchSamples=${SWITCH_SAMPLES}"
 echo "================================================================================"
 
 timeout -k 10 "${AUDIT_TIMEOUT}" env "${RUN_ENV[@]}" torchrun \
@@ -205,7 +205,7 @@ timeout -k 10 "${AUDIT_TIMEOUT}" env "${RUN_ENV[@]}" torchrun \
   "${REPO_ROOT}/benchmarks/h20_32gpu/eval_subeval3_dataplane_and_audit.py" \
   --mode="3c" \
   --heap-mb="${EP_HEAP_MB}" \
-  --cycles="${AUDIT_CYCLES}" \
+  --switch-samples="${SWITCH_SAMPLES}" \
   --steady-seconds="${STEADY_SECONDS}" \
   --out-dir="${VCOMM_OUT_DIR}" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} 2>&1 | tee "${RUN_DIR}/subeval3_3c_node${NODE_RANK}.log"

@@ -1,5 +1,2 @@
-3) DeepEP V2 Dispatch+Combine (BF16, mode=v2_elastic_gin) — Best-of-N Uncongested
-Tokens | Native(ms) |  Nat TotBW |  VComm(ms) |   VC TotBW |    Delta | PostRes(ms) |   PR TotBW | PR Delta
-512 tok |     0.6989 |   48.01 GB |     0.7039 |   47.67 GB |   +0.72% |      0.7078 |   47.41 GB |   +1.27%
-2048 tok |     2.1350 |   62.87 GB |     2.1406 |   62.70 GB |   +0.26% |      2.1406 |   62.70 GB |   +0.26%
-4096 tok |     3.9639 |   67.72 GB |     3.9692 |   67.63 GB |   +0.13% |      3.9696 |   67.62 GB |   +0.14%
+n 2s...
+[Worker 1] Waiting for Master at 29

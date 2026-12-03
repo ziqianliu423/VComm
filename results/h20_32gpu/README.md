@@ -120,7 +120,7 @@
 
 **图 (b) Train HBM 用完全相同的四类划分**（自下而上）：`Weights+Opt (55.45, train_weights_opt_gib) → Active comm (4.9/4.7/4.7/4.9, train_active_comm_gib) → Activation (15.7/15.7/19.1/18.9, avail_act_gib) → Pinned inactive comm (3.6/3.6/0/0, leak_*_trn)`，柱顶约 `79.5 GiB`。这里被 pin 住的是 **rollout 侧 SymmEP/NCCL 池**（`leak_*_trn`），VCommPool 同样把它 `3.6 → 0`，转化进 train 激活池（`15.7 → 18.9 GiB`）。两图共享同一套图例，`Pinned inactive comm` 是两张图里唯一的冗余来源。
 
-图 (a)/(b) 各只在 Weights 段内画一条 `//` 断线（从 0 跳到 50/45），绿色段保持连续以突出其增长；y 轴上限压到柱顶附近（81.8 / 80）让柱子更高。不画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区。
+图 (a)/(b) 各只在 Weights 段内画一条 `//` 断线（从 0 跳到 50/45），绿色段保持连续以突出其增长。两图共享同一图例、同一颜色语义与**统一 y 轴刻度 `0/56/65/81.8`**（上限 83），训练态权重含 optimizer，仍归入同一 `Weights` 图例项。绘图区拉高让柱子更大，legend 四项排成一行并放大。不画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区。
 
 ---
 

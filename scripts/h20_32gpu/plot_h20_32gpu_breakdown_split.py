@@ -182,9 +182,10 @@ def plot_ab(d: dict) -> plt.Figure:
     C_PINNED = "#DC5353"       # opposite-side comm pool pinned during this phase (wasted)
 
     fig = plt.figure(figsize=(FIG_W, FIG_H_AB), facecolor="white")
+    # Taller plotting area (top up / bottom down) so the bars read bigger.
     gs = fig.add_gridspec(
         1, 2, width_ratios=[1.0, 1.0],
-        left=0.110, right=0.985, top=0.86, bottom=0.46, wspace=0.13,
+        left=0.110, right=0.985, top=0.91, bottom=0.40, wspace=0.13,
     )
     x = np.arange(4)
     bw = 0.60
@@ -222,9 +223,12 @@ def plot_ab(d: dict) -> plt.Figure:
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] + d["roll_pinned_comm"] / 2.0,
                    d["roll_pinned_comm"], d["roll_pinned_comm"], "white", fontsize=11.5,
                    fmt="{:.1f}")
-    ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 1.0)
-    ax1.set_yticks([y_base_a, 56, 65, d["rollout_peak_gib"]])
-    ax1.set_yticklabels(["0", "56", "65", "81.8"])
+    Y_TOP = 83.0
+    Y_TICKS = [y_base_a, 56, 65, d["rollout_peak_gib"]]
+    Y_LABELS = ["0", "56", "65", "81.8"]
+    ax1.set_ylim(y_base_a, Y_TOP)
+    ax1.set_yticks(Y_TICKS)
+    ax1.set_yticklabels(Y_LABELS)
     ax1.set_xticks(x)
     ax1.set_xticklabels(schemes_x)
     ax1.set_ylabel("HBM (GiB)")
@@ -240,7 +244,7 @@ def plot_ab(d: dict) -> plt.Figure:
     ax2 = fig.add_subplot(gs[0, 1])
     y_base_b, y_break_b = 45.0, 47.0  # break inside Weights+Opt (measured 55.45 GiB)
     ax2.bar(x, d["trn_wt_opt_grad"] - y_base_b, bw, bottom=y_base_b,
-            color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights+Opt")
+            color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights")
     t0 = d["trn_wt_opt_grad"].copy()
     ax2.bar(x, d["trn_active_comm"], bw, bottom=t0, color=C_ACTIVE_COMM,
             edgecolor="#3E5063", linewidth=1.0, label="Active comm")
@@ -261,16 +265,17 @@ def plot_ab(d: dict) -> plt.Figure:
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] + d["trn_pinned_comm"] / 2.0,
                    d["trn_pinned_comm"], d["trn_pinned_comm"], "white", fontsize=11.5,
                    fmt="{:.1f}")
-    ax2.set_ylim(y_base_b, 81.0)
-    ax2.set_yticks([y_base_b, 65, 75, 79.5])
-    ax2.set_yticklabels(["0", "65", "75", "80"])
+    # Same tick labels as (a) so the two panels read on one scale.
+    ax2.set_ylim(y_base_b, Y_TOP)
+    ax2.set_yticks([y_base_b, 56, 65, d["rollout_peak_gib"]])
+    ax2.set_yticklabels(Y_LABELS)
     ax2.set_xticks(x)
     ax2.set_xticklabels(schemes_x)
     ax2.set_title("(b) Train HBM", pad=8)
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # One shared legend across both panels. Both panels now use the same four
-    # bucket names, so de-duplicate and keep only the five distinct entries.
+    # One shared legend across both panels. Both panels use the same four bucket
+    # names, so de-duplicate to four entries and lay them out in a single row.
     handles, labels = ax1.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     seen = set(labels)
@@ -279,9 +284,9 @@ def plot_ab(d: dict) -> plt.Figure:
             handles.append(h)
             labels.append(lab)
             seen.add(lab)
-    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.005), ncol=3,
-               frameon=False, columnspacing=1.1, handlelength=1.05, handletextpad=0.4,
-               fontsize=9.6)
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.015), ncol=4,
+               frameon=False, columnspacing=1.6, handlelength=1.15, handletextpad=0.45,
+               fontsize=13.5)
     return fig
 
 

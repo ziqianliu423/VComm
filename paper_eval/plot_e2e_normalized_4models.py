@@ -126,6 +126,7 @@ fig.legend(
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 for ext in ("pdf", "png"):
     out_p = OUT_DIR / f"fig_e2e_normalized_4models.{ext}"
-    fig.savefig(out_p)
+    # Trim the surrounding whitespace; legend frame stays fully inside.
+    fig.savefig(out_p, bbox_inches="tight", pad_inches=0.03)
     print(f"Saved: {out_p}")
 plt.close(fig)

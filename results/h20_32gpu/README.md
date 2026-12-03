@@ -116,7 +116,11 @@
 | **Activation + KV cache** | `81.77 − weights − active − pinned`（残差） | 16.4 | 16.6 | 21.3 | 21.3 |
 | **Pinned inactive comm** | `leak_*_inf`，train 池被 pin 在 rollout（实测） | 4.89 | 4.74 | 0.00 | 0.00 |
 
-在这个视角下，**冗余只有 `Pinned inactive comm` 一类**：VCommPool/Teardown 把它从 `4.9 → 0`，显存原样转化为 `Activation + KV cache`（`16.4 → 21.3 GiB`，`+4.9G`），这就是 `MaxBS 8→19`、`Waves 16→7` 的直接来源。Active comm 是 rollout 解码必需的通信池，四方案基本一致，不该算作浪费。`Activation + KV cache` 吸收了 KV quota 和未被 E2E 逐项测量的运行时开销（激活、CUDA Graph、真实 KV tensor），是用外部参考峰值反推的残差，不要把它 `16.4/21.3` 的绝对值当逐项实测。图 (a) 在 Weights 和 Activation+KV 两段内各画一条 `//` 断线；不画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区。
+在这个视角下，**冗余只有 `Pinned inactive comm` 一类**：VCommPool/Teardown 把它从 `4.9 → 0`，显存原样转化为 `Activation + KV cache`（`16.4 → 21.3 GiB`，`+4.9G`），这就是 `MaxBS 8→19`、`Waves 16→7` 的直接来源。Active comm 是 rollout 解码必需的通信池，四方案基本一致，不该算作浪费。`Activation + KV cache` 吸收了 KV quota 和未被 E2E 逐项测量的运行时开销（激活、CUDA Graph、真实 KV tensor），是用外部参考峰值反推的残差，不要把它 `16.4/21.3` 的绝对值当逐项实测。
+
+**图 (b) Train HBM 用完全相同的四类划分**（自下而上）：`Weights+Opt (55.45, train_weights_opt_gib) → Active comm (4.9/4.7/4.7/4.9, train_active_comm_gib) → Activation (15.7/15.7/19.1/18.9, avail_act_gib) → Pinned inactive comm (3.6/3.6/0/0, leak_*_trn)`，柱顶约 `79.5 GiB`。这里被 pin 住的是 **rollout 侧 SymmEP/NCCL 池**（`leak_*_trn`），VCommPool 同样把它 `3.6 → 0`，转化进 train 激活池（`15.7 → 18.9 GiB`）。两图共享同一套图例，`Pinned inactive comm` 是两张图里唯一的冗余来源。
+
+图 (a)/(b) 各只在 Weights 段内画一条 `//` 断线（从 0 跳到 50/45），绿色段保持连续以突出其增长；y 轴上限压到柱顶附近（81.8 / 80）让柱子更高。不画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区。
 
 ---
 

@@ -139,9 +139,10 @@ def load_data(jsonl: Path) -> dict:
     # match the measured 55.45 GiB / 4.89 GiB and inflated the whole stack by ~13 GiB.
     trn_wt_opt_grad = np.array([float(r["mem_ref"]["train_weights_opt_gib"]) for r in rows])
     trn_active_comm = np.array([float(r["mem_ref"]["train_active_comm_gib"]) for r in rows])
-    trn_leak_roll = np.array([_mean_step(r, "leak_nccl_trn") + _mean_step(r, "leak_ep_trn") for r in rows])
-    trn_avail_act = np.array([_mean_step(r, "avail_act_gib") for r in rows])
-    trn_reserved = np.maximum(0.0, total_hbm - trn_wt_opt_grad - trn_active_comm - trn_leak_roll - trn_avail_act)
+    # Mirror the rollout four-bucket view: the wasted bucket here is the rollout
+    # comm pool still pinned during train (leak_*_trn, 3.6 -> 0 with VCommPool).
+    trn_pinned_comm = np.array([_mean_step(r, "leak_nccl_trn") + _mean_step(r, "leak_ep_trn") for r in rows])
+    trn_act = np.array([_mean_step(r, "avail_act_gib") for r in rows])
 
     t_rollout = np.array([float(r["t_rollout_s"]) for r in rows])
     t_train_ws = np.array([float(r["t_train_s"]) + float(r["t_weight_sync_s"]) for r in rows])
@@ -164,8 +165,8 @@ def load_data(jsonl: Path) -> dict:
         roll_pinned_comm=roll_pinned_comm, roll_act_kv=roll_act_kv,
         roll_avail_kv=roll_avail_kv, roll_runtime=roll_runtime,
         rollout_peak_gib=ROLLOUT_PEAK_GIB,
-        trn_wt_opt_grad=trn_wt_opt_grad, trn_avail_act=trn_avail_act,
-        trn_leak_roll=trn_leak_roll, trn_active_comm=trn_active_comm, trn_reserved=trn_reserved,
+        trn_wt_opt_grad=trn_wt_opt_grad, trn_active_comm=trn_active_comm,
+        trn_pinned_comm=trn_pinned_comm, trn_act=trn_act,
         t_rollout=t_rollout, t_train_ws=t_train_ws, t_sw_vmm=t_sw_vmm,
         t_td_destroy_boot=t_td_destroy_boot, t_td_qp_mr=t_td_qp_mr,
         t_graph_recap=t_graph_recap, t_total=t_total,
@@ -175,14 +176,10 @@ def load_data(jsonl: Path) -> dict:
 def plot_ab(d: dict) -> plt.Figure:
     """Figure 1: (a) Rollout Static Pool + (b) Train HBM, side by side."""
     schemes_x = ["No-\nOffload", "NCCL\n2.32", "Tear-\ndown", "VComm"]
-    C_WT, C_RT = "#DCE4EC", "#879BB0"
-    C_LEAK_A, C_LEAK_B = "#DC5353", "#E47E42"
-    C_KV_GOOD, C_ACT_HI = "#19967B", "#2F72B8"
-    C_ACTIVE_COMM = "#879BB0"  # rollout-side active NCCL+EP pool (needed during decode)
+    C_WT = "#DCE4EC"
+    C_ACTIVE_COMM = "#879BB0"  # active NCCL+EP pool on the current side
     C_ACTHI_KV = "#19967B"     # activations + KV cache (the working set that can grow)
-    C_PINNED = "#DC5353"       # train-side comm pool pinned in rollout (wasted)
-    C_RESID = "#B9C3CE"   # non-rollout resident state inside the 0.70 static pool
-    C_FREE = "#E8EDF2"    # unallocated / reserved HBM below the 95 GiB cap
+    C_PINNED = "#DC5353"       # opposite-side comm pool pinned during this phase (wasted)
 
     fig = plt.figure(figsize=(FIG_W, FIG_H_AB), facecolor="white")
     gs = fig.add_gridspec(
@@ -212,11 +209,9 @@ def plot_ab(d: dict) -> plt.Figure:
     b0 = b0 + d["roll_act_kv"]
     ax1.bar(x, d["roll_pinned_comm"], bw, bottom=b0, color=C_PINNED,
             edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned inactive comm")
-    # Two broken-axis marks on panel (a): one inside Weights (0 -> 50) and one
-    # inside Activation+KV, mirroring the way the weight segment is compressed.
-    y_break_akv = 70.0
+    # One broken-axis mark on panel (a), inside Weights (0 -> 50). The green
+    # Activation+KV bucket is shown continuous so its growth reads cleanly.
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
-    draw_broken_bars_and_axis(ax1, x, bw, y_break_akv, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] / 2.0,
@@ -227,7 +222,7 @@ def plot_ab(d: dict) -> plt.Figure:
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] + d["roll_pinned_comm"] / 2.0,
                    d["roll_pinned_comm"], d["roll_pinned_comm"], "white", fontsize=11.5,
                    fmt="{:.1f}")
-    ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 2.7)
+    ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 1.0)
     ax1.set_yticks([y_base_a, 56, 65, d["rollout_peak_gib"]])
     ax1.set_yticklabels(["0", "56", "65", "81.8"])
     ax1.set_xticks(x)
@@ -236,53 +231,54 @@ def plot_ab(d: dict) -> plt.Figure:
     ax1.set_title("(a) Rollout HBM (81.8 GiB peak)", pad=8)
     ax1.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # ---- (b) Train HBM ----
+    # ---- (b) Train HBM: the same four logical buckets as (a) ----
+    #   Weights+Opt          : train_weights_opt_gib (measured 55.45)
+    #   Active comm          : train_active_comm_gib, NCCL+EP used by train (measured)
+    #   Activation           : avail_act_gib, train activation pool (measured)
+    #   Pinned inactive comm : leak_*_trn, rollout comm pool pinned during train
+    # Again the red bucket is the only redundant one (3.6 -> 0 with VCommPool).
     ax2 = fig.add_subplot(gs[0, 1])
-    y_base_b, y_break_b = 45.0, 47.0  # break inside Weights+Opt (now measured 55.45 GiB)
+    y_base_b, y_break_b = 45.0, 47.0  # break inside Weights+Opt (measured 55.45 GiB)
     ax2.bar(x, d["trn_wt_opt_grad"] - y_base_b, bw, bottom=y_base_b,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights+Opt")
     t0 = d["trn_wt_opt_grad"].copy()
-    ax2.bar(x, d["trn_active_comm"], bw, bottom=t0, color=C_RT,
-            edgecolor="#3E5063", linewidth=1.0, label="Train comm pool (active)")
+    ax2.bar(x, d["trn_active_comm"], bw, bottom=t0, color=C_ACTIVE_COMM,
+            edgecolor="#3E5063", linewidth=1.0, label="Active comm")
     t0 = t0 + d["trn_active_comm"]
-    ax2.bar(x, d["trn_leak_roll"], bw, bottom=t0, color=C_LEAK_B,
-            edgecolor="#9A3412", linewidth=1.0, hatch="//", label="Roll comm pool (leaked in train)")
-    t0 = t0 + d["trn_leak_roll"]
-    ax2.bar(x, d["trn_avail_act"], bw, bottom=t0, color=C_ACT_HI,
-            edgecolor="#1E3A8A", linewidth=1.05, label="Act. Pool")
-    t0 = t0 + d["trn_avail_act"]
-    ax2.bar(x, d["trn_reserved"], bw, bottom=t0, color=C_FREE,
-            edgecolor="#9AA7B4", linewidth=0.9, label="Reserved")
+    ax2.bar(x, d["trn_act"], bw, bottom=t0, color=C_ACTHI_KV,
+            edgecolor="#0B5345", linewidth=1.05, label="Activation + KV cache")
+    t0 = t0 + d["trn_act"]
+    ax2.bar(x, d["trn_pinned_comm"], bw, bottom=t0, color=C_PINNED,
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned inactive comm")
     draw_broken_bars_and_axis(ax2, x, bw, y_break_b, gap_h=0.45, tilt=0.22)
-    # Weights+Opt is a short segment above the broken axis; place its label near the
-    # top of the segment so the slanted break marker never covers the number.
     annotate_stack(ax2, x, (y_base_b + d["trn_wt_opt_grad"]) / 2.0 + 1.2,
                    d["trn_wt_opt_grad"], d["trn_wt_opt_grad"] - y_base_b, "#334155", fontsize=12.5)
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] / 2.0,
-                   d["trn_active_comm"], d["trn_active_comm"], "white", fontsize=12.0)
-    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_leak_roll"] / 2.0,
-                   d["trn_leak_roll"], d["trn_leak_roll"], "white", fontsize=12.0)
-    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_leak_roll"] + d["trn_avail_act"] / 2.0,
-                   d["trn_avail_act"], d["trn_avail_act"], "white", fontsize=12.0)
-    annotate_stack(ax2, x, t0 + d["trn_reserved"] / 2.0,
-                   d["trn_reserved"], d["trn_reserved"], "#475569", fontsize=10.5, min_h=2.0,
+                   d["trn_active_comm"], d["trn_active_comm"], "#1F2937", fontsize=11.5,
                    fmt="{:.1f}")
-    ax2.axhline(d["total_hbm"], color="#C81E1E", linestyle="--", linewidth=1.3)
-    ax2.text(3.42, d["total_hbm"] + 0.35, "HBM Cap (95G)",
-             ha="right", va="bottom", fontsize=12.0, fontweight="bold", color="#C81E1E")
-    ax2.set_ylim(y_base_b, 98.8)
-    ax2.set_yticks([y_base_b, 65, 80, 95])
-    ax2.set_yticklabels(["0", "65", "80", "95"])
+    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] / 2.0,
+                   d["trn_act"], d["trn_act"], "white", fontsize=12.5)
+    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] + d["trn_pinned_comm"] / 2.0,
+                   d["trn_pinned_comm"], d["trn_pinned_comm"], "white", fontsize=11.5,
+                   fmt="{:.1f}")
+    ax2.set_ylim(y_base_b, 81.0)
+    ax2.set_yticks([y_base_b, 65, 75, 79.5])
+    ax2.set_yticklabels(["0", "65", "75", "80"])
     ax2.set_xticks(x)
     ax2.set_xticklabels(schemes_x)
     ax2.set_title("(b) Train HBM", pad=8)
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # One shared legend across both panels (10 entries) in three rows.
+    # One shared legend across both panels. Both panels now use the same four
+    # bucket names, so de-duplicate and keep only the five distinct entries.
     handles, labels = ax1.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    handles += h2
-    labels += l2
+    seen = set(labels)
+    for h, lab in zip(h2, l2):
+        if lab not in seen:
+            handles.append(h)
+            labels.append(lab)
+            seen.add(lab)
     fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.005), ncol=3,
                frameon=False, columnspacing=1.1, handlelength=1.05, handletextpad=0.4,
                fontsize=9.6)

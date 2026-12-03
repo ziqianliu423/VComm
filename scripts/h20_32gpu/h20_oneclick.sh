@@ -1103,7 +1103,9 @@ PY
         # different topologies never overwrite the baseline or each other.
         CUR_PAR_TAG=""
         if [ -n "${PARALLEL_OVERRIDE:-}" ]; then
-          CUR_PAR_TAG="_$(echo "${PARALLEL_OVERRIDE}" | tr ',' '_' | tr -d ' ')"
+          _OVR_CLEAN="$(echo "${PARALLEL_OVERRIDE}" | tr -d ' ')"
+          IFS=',' read -r _OVR_TP _OVR_PP _OVR_EP <<< "${_OVR_CLEAN}"
+          CUR_PAR_TAG="_tp${_OVR_TP}_pp${_OVR_PP}_ep${_OVR_EP}"
         fi
         CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}${CUR_CTX_TAG}${CUR_PAR_TAG}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
         if [ "${RESET_E2E:-0}" = "1" ]; then

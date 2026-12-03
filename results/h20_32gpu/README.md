@@ -107,7 +107,16 @@
 
 **关于上方 30%（28.5 GiB）与图中画法的诚实说明**：`mem_fraction_static=0.70` 静态池之上、以及静态池内的 `Resident`（`1.29/1.39G`，= `66.5 − weights − leak − KV`）都**没有 E2E 实测字段**——前者是未计量的显存余量（rollout 期间实际装着激活、临时 buffer、真正分配的 KV tensor `≈ avail_kv × 0.85`、CUDA Graph workspace 等），后者是反推残差。E2E JSONL 只记录 `weights / train-comm-leak / KV quota` 三项，合计约 `65 GiB`；但独立 slime 显存瀑布流（`h20_slime_...json`，同模型、不同 TP/PP 拓扑）实测 rollout 峰值 **`81.77 GiB`**，证明这段 runtime 占用确实存在。
 
-因此当前 **`fig_..._breakdown_ab` 的图 (a) 画到 `81.8 GiB` 峰值**：堆叠顺序为 `Weights (56.86) → Runtime → Train comm leak → KV quota`，其中 `Runtime` 取 `81.77 − weights − leak − KV quota`（No-Offload `16.6`、Upstream `16.6`、Teardown `17.5`、VCommPool `16.7 GiB`），并按 weights 的方式在段内加 `//` 断线。该段是用外部参考峰值反推的 residual，不是四个方案逐组 E2E 实测，读图时不要把它的微小组间差异解释为方案差异。图中不再画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区；方案的真实收益由红色 `train-comm-leak`（`4.89 → 0`）转为绿色 `KV quota`（`3.46 → 8.25 GiB`）体现。
+**当前 `fig_..._breakdown_ab` 的图 (a) 按四类划分并画到 `81.8 GiB` 峰值**（自下而上）：
+
+| 类别 | 数据来源 | No-Offload | Upstream | Teardown | VCommPool |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Weights** | `rollout_weights_gib`（实测） | 56.86 | 56.86 | 56.86 | 56.86 |
+| **Active comm** | `roll_active_comm_gib`，rollout 侧活跃 NCCL+EP（实测） | 3.58 | 3.58 | 3.58 | 3.63 |
+| **Activation + KV cache** | `81.77 − weights − active − pinned`（残差） | 16.4 | 16.6 | 21.3 | 21.3 |
+| **Pinned inactive comm** | `leak_*_inf`，train 池被 pin 在 rollout（实测） | 4.89 | 4.74 | 0.00 | 0.00 |
+
+在这个视角下，**冗余只有 `Pinned inactive comm` 一类**：VCommPool/Teardown 把它从 `4.9 → 0`，显存原样转化为 `Activation + KV cache`（`16.4 → 21.3 GiB`，`+4.9G`），这就是 `MaxBS 8→19`、`Waves 16→7` 的直接来源。Active comm 是 rollout 解码必需的通信池，四方案基本一致，不该算作浪费。`Activation + KV cache` 吸收了 KV quota 和未被 E2E 逐项测量的运行时开销（激活、CUDA Graph、真实 KV tensor），是用外部参考峰值反推的残差，不要把它 `16.4/21.3` 的绝对值当逐项实测。图 (a) 在 Weights 和 Activation+KV 两段内各画一条 `//` 断线；不画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区。
 
 ---
 

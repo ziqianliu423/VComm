@@ -117,7 +117,10 @@ def load_data(jsonl: Path) -> dict:
     # communication leak and other resident state into the Weights segment (58.2 GiB vs
     # the measured 56.86 GiB).
     roll_weights = np.array([float(r["mem_ref"]["rollout_weights_gib"]) for r in rows])
-    roll_leak = np.array([_mean_step(r, "leak_nccl_inf") + _mean_step(r, "leak_ep_inf") for r in rows])
+    roll_active_comm = np.array([_mean_step(r, "roll_active_comm_gib") for r in rows])
+    # "Pinned inactive comm" = the train-side NCCL+EP pool still resident during
+    # rollout (leak_*_inf). VCommPool removes it -> 0; that is the whole gain.
+    roll_pinned_comm = np.array([_mean_step(r, "leak_nccl_inf") + _mean_step(r, "leak_ep_inf") for r in rows])
     roll_avail_kv = np.array([_mean_step(r, "avail_kv_gib") for r in rows])
     # Rollout peak HBM is NOT recorded in the E2E JSONL. Use the measured peak from
     # the companion slime waterfall (h20_slime_qwen3_5_122b_a10b_4x8.json,
@@ -125,7 +128,11 @@ def load_data(jsonl: Path) -> dict:
     # The gap between that peak and the three measured components is labeled as
     # "Runtime (act/graph/etc.)" -- a reference-scale residual, not E2E-measured.
     ROLLOUT_PEAK_GIB = 81.77
-    roll_runtime = np.maximum(0.0, ROLLOUT_PEAK_GIB - roll_weights - roll_leak - roll_avail_kv)
+    # Activation + KV cache absorbs both the metered KV quota and the runtime
+    # residual (activations / CUDA Graph / real KV tensors). It is the only
+    # bucket that is a residual: peak - weights - active comm - pinned comm.
+    roll_act_kv = np.maximum(0.0, ROLLOUT_PEAK_GIB - roll_weights - roll_active_comm - roll_pinned_comm)
+    roll_runtime = roll_act_kv  # kept as an alias for the return dict / other callers
 
     # (b) Train: every segment must come from the JSONL measurements. The old hardcoded
     # 66.27 GiB weight+optimizer and the 95-GiB-residual "train comm" (7.3 GiB) did not
@@ -153,8 +160,10 @@ def load_data(jsonl: Path) -> dict:
 
     return dict(
         total_hbm=total_hbm, roll_static_cap=roll_static_cap,
-        roll_weights=roll_weights, roll_leak=roll_leak, roll_avail_kv=roll_avail_kv,
-        roll_runtime=roll_runtime, rollout_peak_gib=ROLLOUT_PEAK_GIB,
+        roll_weights=roll_weights, roll_active_comm=roll_active_comm,
+        roll_pinned_comm=roll_pinned_comm, roll_act_kv=roll_act_kv,
+        roll_avail_kv=roll_avail_kv, roll_runtime=roll_runtime,
+        rollout_peak_gib=ROLLOUT_PEAK_GIB,
         trn_wt_opt_grad=trn_wt_opt_grad, trn_avail_act=trn_avail_act,
         trn_leak_roll=trn_leak_roll, trn_active_comm=trn_active_comm, trn_reserved=trn_reserved,
         t_rollout=t_rollout, t_train_ws=t_train_ws, t_sw_vmm=t_sw_vmm,
@@ -169,7 +178,9 @@ def plot_ab(d: dict) -> plt.Figure:
     C_WT, C_RT = "#DCE4EC", "#879BB0"
     C_LEAK_A, C_LEAK_B = "#DC5353", "#E47E42"
     C_KV_GOOD, C_ACT_HI = "#19967B", "#2F72B8"
-    C_RUNTIME = "#7C6BA8"  # activations / CUDA Graph / transient buffers / real KV alloc
+    C_ACTIVE_COMM = "#879BB0"  # rollout-side active NCCL+EP pool (needed during decode)
+    C_ACTHI_KV = "#19967B"     # activations + KV cache (the working set that can grow)
+    C_PINNED = "#DC5353"       # train-side comm pool pinned in rollout (wasted)
     C_RESID = "#B9C3CE"   # non-rollout resident state inside the 0.70 static pool
     C_FREE = "#E8EDF2"    # unallocated / reserved HBM below the 95 GiB cap
 
@@ -181,40 +192,41 @@ def plot_ab(d: dict) -> plt.Figure:
     x = np.arange(4)
     bw = 0.60
 
-    # ---- (a) Rollout HBM: measured components + residual up to the 81.77 GiB peak ----
-    # The E2E JSONL records three rollout-side fields (weights, train-comm-pool leak,
-    # KV quota); their sum is only ~65 GiB. The independent slime waterfall on the
-    # same model measured avg_rollout_peak_hbm_gib=81.77, so activations, CUDA Graph
-    # workspace, transient buffers and the *actually allocated* KV tensors must
-    # occupy the remaining ~16-17 GiB. We stack that residual explicitly instead of
-    # leaving the bars at 65 GiB. It is a reference-scale residual, NOT four
-    # per-scheme E2E measurements -- the label says so.
+    # ---- (a) Rollout HBM: four logical buckets up to the 81.77 GiB peak ----
+    #   Weights              : rollout_weights_gib (measured)
+    #   Active comm          : roll_active_comm_gib, NCCL+EP used by rollout (measured)
+    #   Activation + KV cache: residual = peak - weights - active - pinned
+    #   Pinned inactive comm : leak_*_inf, train comm pool pinned during rollout
+    # VCommPool's gain is visible as the red pinned bucket disappearing (4.89->0)
+    # and reappearing as green activation+KV headroom.
     ax1 = fig.add_subplot(gs[0, 0])
     y_base_a, y_break_a = 50.0, 51.2
     ax1.bar(x, d["roll_weights"] - y_base_a, bw, bottom=y_base_a,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights")
     b0 = d["roll_weights"].copy()
-    ax1.bar(x, d["roll_runtime"], bw, bottom=b0, color=C_RUNTIME,
-            edgecolor="#4C3D78", linewidth=1.05, label="Runtime")
-    b0 = b0 + d["roll_runtime"]
-    ax1.bar(x, d["roll_leak"], bw, bottom=b0, color=C_LEAK_A,
-            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Train comm pool (leaked in rollout)")
-    b0 = b0 + d["roll_leak"]
-    ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
-            edgecolor="#0B5345", linewidth=1.05, label="KV quota")
+    ax1.bar(x, d["roll_active_comm"], bw, bottom=b0, color=C_ACTIVE_COMM,
+            edgecolor="#3E5063", linewidth=1.0, label="Active comm")
+    b0 = b0 + d["roll_active_comm"]
+    ax1.bar(x, d["roll_act_kv"], bw, bottom=b0, color=C_ACTHI_KV,
+            edgecolor="#0B5345", linewidth=1.05, label="Activation + KV cache")
+    b0 = b0 + d["roll_act_kv"]
+    ax1.bar(x, d["roll_pinned_comm"], bw, bottom=b0, color=C_PINNED,
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned inactive comm")
     # Two broken-axis marks on panel (a): one inside Weights (0 -> 50) and one
-    # inside Runtime, mirroring the way the weight segment is compressed.
-    y_break_rt = 62.0
+    # inside Activation+KV, mirroring the way the weight segment is compressed.
+    y_break_akv = 70.0
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
-    draw_broken_bars_and_axis(ax1, x, bw, y_break_rt, gap_h=0.46, tilt=0.22)
+    draw_broken_bars_and_axis(ax1, x, bw, y_break_akv, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] * 0.72,
-                   d["roll_runtime"], d["roll_runtime"], "white", fontsize=13.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] + d["roll_leak"] / 2.0,
-                   d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
-                   d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] / 2.0,
+                   d["roll_active_comm"], d["roll_active_comm"], "#1F2937", fontsize=11.5,
+                   fmt="{:.1f}")
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] * 0.42,
+                   d["roll_act_kv"], d["roll_act_kv"], "white", fontsize=13.0)
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] + d["roll_pinned_comm"] / 2.0,
+                   d["roll_pinned_comm"], d["roll_pinned_comm"], "white", fontsize=11.5,
+                   fmt="{:.1f}")
     ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 2.7)
     ax1.set_yticks([y_base_a, 56, 65, d["rollout_peak_gib"]])
     ax1.set_yticklabels(["0", "56", "65", "81.8"])

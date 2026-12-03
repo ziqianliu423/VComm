@@ -122,7 +122,7 @@ legend_handles = [
 ax.legend(
     handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
     ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-    columnspacing=0.65, handlelength=1.1, borderpad=0.22, fontsize=8.6,
+    columnspacing=0.65, handlelength=1.1, borderpad=0.22, fontsize=10.6,
 )
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)

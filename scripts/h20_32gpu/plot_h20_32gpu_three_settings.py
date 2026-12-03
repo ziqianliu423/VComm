@@ -122,7 +122,7 @@ def main() -> None:
     ax.legend(
         handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
         ncol=4, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-        columnspacing=0.9, handlelength=1.1, borderpad=0.22, fontsize=9.6,
+        columnspacing=0.9, handlelength=1.1, borderpad=0.22, fontsize=11.5,
     )
 
     for ext in ("pdf", "png"):

@@ -832,6 +832,9 @@ FORWARD_ENV_KEYS = (
     "STEADY_SECONDS",
     "EP_HEAP_MB",
     "AUDIT_TIMEOUT",
+    "FENCE_TRIALS",
+    "FENCE_HEAP_MB",
+    "FENCE_PORT",
 )
 fwd_env = {k: os.environ[k] for k in FORWARD_ENV_KEYS if k in os.environ}
 
@@ -1201,10 +1204,13 @@ PY
       local item
       IFS=',' read -r -a _slist <<< "${SUITES_RAW,,}"
       for item in "${_slist[@]}"; do
-        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ] && [ "${target}" != "dataplane_v2" ]; then
+        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ] && [ "${target}" != "dataplane_v2" ] && [ "${target}" != "fencing" ]; then
           return 0
         fi
         if [ "${item}" = "full" ] && [ "${target}" != "dataplane_v2" ]; then
+          return 0
+        fi
+        if [ "${target}" = "fencing" ] && { [ "${item}" = "fencing" ] || [ "${item}" = "hw_fencing" ] || [ "${item}" = "fence" ]; }; then
           return 0
         fi
         if [ "${target}" = "dataplane_v2" ] && { [ "${item}" = "dataplane_v2" ] || [ "${item}" = "deepep_v2" ] || [ "${item}" = "ep_v2" ]; }; then
@@ -1436,6 +1442,18 @@ PY
       done
     fi
 
+    # --------------------------------------------------------------------------
+    # Optional Suite 9: ConnectX-7 Microsecond Hardware Sleep Fencing (`fencing`)
+    # --------------------------------------------------------------------------
+    if want_suite "fencing"; then
+      echo ""
+      echo "========================================================================"
+      echo ">>> [Suite 9: fencing] ConnectX-7 微秒级硬件休眠隔离实验 (软件改表 vs ibv_dereg_mr vs Indirect MKey Local_Inv)"
+      echo "========================================================================"
+      dispatch_ray_torchrun "fencing" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+        "scripts/h20_32gpu/run_hw_fencing.sh" "--torchrun"
+    fi
+
     echo ""
     echo "========================================================================"
     echo ">>> [DONE] 32卡 (${NUM_NODES}x${GPUS_PER_NODE} H20) 实验已完成！结果文件目录: ${OUT_DIR}/results"
@@ -1463,6 +1481,7 @@ PY
        - kscale    : 32卡 Resume 5阶段微秒拆解 + K=1,2,4,8 同构全局组扩展性测试
        - audit3c   : 32卡 虚拟化层管理开销账单 (Table 2)
        - nccl_k    : 32卡 纯 NCCL Buffer 异构 5D 并行 K=1,2,4,8,16 可扩展性实验
+       - fencing   : ConnectX-7 微秒级硬件休眠隔离实验 (在途/误发单边写拦截 + 时间线 + 8卡并发扩展)
 
   3. 在 3 台从节点 (Node 1..3) 粘贴主节点打印的一行命令 (全程只需执行一次):
        RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/run_32gpu_all.sh worker <MASTER_IP>

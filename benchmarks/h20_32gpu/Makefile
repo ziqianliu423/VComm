@@ -19,13 +19,17 @@ LDFLAGS   := -L$(POOL_LIB) -L$(CUDA_HOME)/lib64 -L$(CUDA_HOME)/lib64/stubs \
              -Xlinker -rpath,$(POOL_LIB) -lvcomm_pool -lcuda -lcudart -libverbs -lmlx5 -lpthread -ldl
 
 OUT_BIN ?= /tmp/eval_sec6_checks
+FENCE_BIN ?= /tmp/eval_hw_fencing
 
-all: $(OUT_BIN)
+all: $(OUT_BIN) $(FENCE_BIN)
 
 $(OUT_BIN): eval_sec6_checks.cu
 	$(NVCC) $(NVCCFLAGS) $< $(LDFLAGS) -o $@
 
+$(FENCE_BIN): eval_hw_fencing.cu
+	$(NVCC) $(NVCCFLAGS) $< $(LDFLAGS) -o $@
+
 clean:
-	rm -f $(OUT_BIN) eval_sec6_checks
+	rm -f $(OUT_BIN) $(FENCE_BIN) eval_sec6_checks eval_hw_fencing
 
 .PHONY: all clean

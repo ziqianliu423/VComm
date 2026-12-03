@@ -1069,6 +1069,11 @@ case "${CMD}" in
     MASTER_IP="${2:?用法: bash scripts/h20_32gpu/run_32gpu_all.sh worker <MASTER_IP>}"
     RAY_PORT="${RAY_HEAD_PORT:-6389}"
     MY_IP="$(detect_local_ip)"
+    if [ "${MY_IP}" = "${MASTER_IP}" ]; then
+      echo ">>> [SKIP-SELF] 当前节点 (${MY_IP}) 就是 Ray Master 主节点！已自动拦截 worker 命令，防止误杀本机 Ray Head (gcs_server)。"
+      echo ">>> 请去另外 3 台非 ${MASTER_IP} 的机器上粘贴执行该 worker 命令。"
+      exit 0
+    fi
     SOCK_IF="$(detect_sock_if "${MY_IP}")"
     GPUS_PER_NODE="${GPUS_PER_NODE:-$(detect_gpu_count)}"
 

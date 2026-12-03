@@ -1,0 +1,555 @@
+{
+  "setting": {
+    "nccl_channels": 8,
+    "nvls_enable": 0,
+    "nvl_mb": 512,
+    "rdma_mb": 1024,
+    "deepep_backend": "deepep_v1_hybrid"
+  },
+  "results": [
+    {
+      "config": "vcomm-base-bilateral",
+      "label": "VComm-Base (Bilateral Only)",
+      "opt1_compact": 0,
+      "opt2_superslab": 0,
+      "opt3_umbrella": 0,
+      "opt4_batch": 0,
+      "ep_final_barrier": 1,
+      "deepep_offload": 0,
+      "opts": {
+        "opt1": 0,
+        "opt2": 0,
+        "opt3": 0,
+        "opt4": 0
+      },
+      "world_size": 32,
+      "num_nodes": 4,
+      "local_world_size": 8,
+      "nccl_groups": 10,
+      "nccl_group_specs": [
+        {
+          "name": "world_global",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "allreduce_ring_p2p",
+          "size": 32
+        },
+        {
+          "name": "tp_intra4",
+          "role": "pure_p2p",
+          "pattern": "p2p_tp_a2a",
+          "size": 4
+        },
+        {
+          "name": "tp_intra8_nvl",
+          "role": "pure_p2p",
+          "pattern": "p2p_nvl_multihop",
+          "size": 8
+        },
+        {
+          "name": "cp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ag",
+          "size": 2
+        },
+        {
+          "name": "etp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ar",
+          "size": 2
+        },
+        {
+          "name": "pp_rdma_rail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "edp_rdma_xrail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "dp_attn_rdma",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "fsdp_rs_ag_ar",
+          "size": 8
+        },
+        {
+          "name": "ep_moe_hybrid",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "moe_alltoall_ar",
+          "size": 8
+        },
+        {
+          "name": "rl_wsync_bcast",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "wsync_bcast_ar",
+          "size": 32
+        }
+      ],
+      "tracked_comms": 10,
+      "deepep_backend": "deepep_v1_hybrid",
+      "nvl_mb": 512,
+      "rdma_mb": 1024,
+      "active_hbm_mb": 6593.9,
+      "nccl_hbm_mb": 3602.0,
+      "deepep_hbm_mb": 2991.9,
+      "reclaimed_mb": 3254.0,
+      "reclaim_pct": 49.35,
+      "residual_mb": 3339.9,
+      "host_backup_kb": 2177024.0,
+      "nccl_susp_ms": 1136.5,
+      "nccl_res_ms": 5552.14,
+      "deepep_susp_ms": 0.0,
+      "deepep_res_ms": 0.0,
+      "ep_local_ms": 0.0,
+      "ep_barrier1_ms": 0.0,
+      "ep_peers_ms": 0.0,
+      "ep_barrier2_ms": 0.0,
+      "suspend_ms": 1137.69,
+      "resume_ms": 5553.36,
+      "total_ms": 6691.05,
+      "p99_total_ms": 6698.68,
+      "eff_bw_gibs": 0.47,
+      "graph_pass": 1,
+      "nccl_ok": 1,
+      "deepep_ok": 1,
+      "va_invariant": 1,
+      "rkey_invariant": 1,
+      "status": "PASS",
+      "csv_row": "vcomm-base-bilateral,VComm-Base (Bilateral Only),0,0,0,0,32,4,10,deepep_v1_hybrid,512,1024,6593.9,3602.0,2991.9,3254.0,49.35,3339.9,2177024.0,1136.50,5552.14,0.00,0.00,0.00,0.00,0.00,0.00,1137.69,5553.36,6691.05,6698.68,0.47,1,1,1,1,1,PASS,1,0",
+      "r1_ms": 1211.936,
+      "r2_3_ms": 789.058,
+      "r4a_ms": 605.619,
+      "r4b_ms": 2015.551,
+      "r4b_cnt": 271.0,
+      "r5_ms": 928.618,
+      "r_tot_prof_ms": 5550.867,
+      "pool_vmm_ms": 579.548,
+      "pool_mr_ms": 586.885,
+      "superslabs": 271.0,
+      "leaf_mrs": 253.0,
+      "ipc_exp_chunks": 271.0,
+      "ipc_imp_slabs": 15.0,
+      "pool_sync_ms": 0.009,
+      "ctrl_payload_kb": 2926.72,
+      "nccl_total_ms": 6688.64,
+      "deepep_total_ms": 0.0,
+      "speedup_vs_base": 1.32,
+      "nccl_speedup_vs_base": 1.12,
+      "deepep_speedup_vs_base": 0.0,
+      "step_speedup": 1.0,
+      "nccl_step_speedup": 1.0,
+      "active_hbm_saved_mb": 0.0
+    },
+    {
+      "config": "vcomm-base",
+      "label": "VComm-Base (Layer-1 Only)",
+      "opt1_compact": 0,
+      "opt2_superslab": 0,
+      "opt3_umbrella": 0,
+      "opt4_batch": 0,
+      "ep_final_barrier": 1,
+      "opts": {
+        "opt1": 0,
+        "opt2": 0,
+        "opt3": 0,
+        "opt4": 0
+      },
+      "world_size": 32,
+      "num_nodes": 4,
+      "local_world_size": 8,
+      "nccl_groups": 10,
+      "nccl_group_specs": [
+        {
+          "name": "world_global",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "allreduce_ring_p2p",
+          "size": 32
+        },
+        {
+          "name": "tp_intra4",
+          "role": "pure_p2p",
+          "pattern": "p2p_tp_a2a",
+          "size": 4
+        },
+        {
+          "name": "tp_intra8_nvl",
+          "role": "pure_p2p",
+          "pattern": "p2p_nvl_multihop",
+          "size": 8
+        },
+        {
+          "name": "cp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ag",
+          "size": 2
+        },
+        {
+          "name": "etp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ar",
+          "size": 2
+        },
+        {
+          "name": "pp_rdma_rail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "edp_rdma_xrail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "dp_attn_rdma",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "fsdp_rs_ag_ar",
+          "size": 8
+        },
+        {
+          "name": "ep_moe_hybrid",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "moe_alltoall_ar",
+          "size": 8
+        },
+        {
+          "name": "rl_wsync_bcast",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "wsync_bcast_ar",
+          "size": 32
+        }
+      ],
+      "tracked_comms": 10,
+      "deepep_backend": "deepep_v1_hybrid",
+      "nvl_mb": 512,
+      "rdma_mb": 1024,
+      "active_hbm_mb": 6587.9,
+      "nccl_hbm_mb": 3601.9,
+      "deepep_hbm_mb": 2986.0,
+      "reclaimed_mb": 5848.0,
+      "reclaim_pct": 88.77,
+      "residual_mb": 739.9,
+      "host_backup_kb": 2177024.0,
+      "nccl_susp_ms": 1087.02,
+      "nccl_res_ms": 6405.6,
+      "deepep_susp_ms": 198.5,
+      "deepep_res_ms": 1142.38,
+      "ep_local_ms": 258.56,
+      "ep_barrier1_ms": 37.83,
+      "ep_peers_ms": 778.63,
+      "ep_barrier2_ms": 67.21,
+      "suspend_ms": 1288.63,
+      "resume_ms": 7549.48,
+      "total_ms": 8838.11,
+      "p99_total_ms": 9046.8,
+      "eff_bw_gibs": 0.65,
+      "graph_pass": 1,
+      "nccl_ok": 1,
+      "deepep_ok": 1,
+      "va_invariant": 1,
+      "rkey_invariant": 1,
+      "status": "PASS",
+      "csv_row": "vcomm-base,VComm-Base (Layer-1 Only),0,0,0,0,32,4,10,deepep_v1_hybrid,512,1024,6587.9,3601.9,2986.0,5848.0,88.77,739.9,2177024.0,1087.02,6405.60,198.50,1142.38,258.56,37.83,778.63,67.21,1288.63,7549.48,8838.11,9046.80,0.65,1,1,1,1,1,PASS",
+      "deepep_offload": 1,
+      "r1_ms": 1255.6,
+      "r2_3_ms": 650.893,
+      "r4a_ms": 1012.535,
+      "r4b_ms": 2229.14,
+      "r4b_cnt": 271.0,
+      "r5_ms": 1256.11,
+      "r_tot_prof_ms": 6404.367,
+      "pool_vmm_ms": 483.936,
+      "pool_mr_ms": 725.567,
+      "superslabs": 271.0,
+      "leaf_mrs": 253.0,
+      "ipc_exp_chunks": 271.0,
+      "ipc_imp_slabs": 15.0,
+      "pool_sync_ms": 0.009,
+      "ctrl_payload_kb": 2926.72,
+      "nccl_total_ms": 7492.62,
+      "deepep_total_ms": 1340.88,
+      "speedup_vs_base": 1.0,
+      "nccl_speedup_vs_base": 1.0,
+      "deepep_speedup_vs_base": 1.0,
+      "step_speedup": 0.76,
+      "nccl_step_speedup": 0.89,
+      "active_hbm_saved_mb": 0.0
+    },
+    {
+      "config": "vcomm-opt123",
+      "label": "+Opt1+2+3 (Intra-Pool Coalesce)",
+      "opt1_compact": 1,
+      "opt2_superslab": 1,
+      "opt3_umbrella": 1,
+      "opt4_batch": 0,
+      "ep_final_barrier": 1,
+      "opts": {
+        "opt1": 1,
+        "opt2": 1,
+        "opt3": 1,
+        "opt4": 0
+      },
+      "world_size": 32,
+      "num_nodes": 4,
+      "local_world_size": 8,
+      "nccl_groups": 10,
+      "nccl_group_specs": [
+        {
+          "name": "world_global",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "allreduce_ring_p2p",
+          "size": 32
+        },
+        {
+          "name": "tp_intra4",
+          "role": "pure_p2p",
+          "pattern": "p2p_tp_a2a",
+          "size": 4
+        },
+        {
+          "name": "tp_intra8_nvl",
+          "role": "pure_p2p",
+          "pattern": "p2p_nvl_multihop",
+          "size": 8
+        },
+        {
+          "name": "cp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ag",
+          "size": 2
+        },
+        {
+          "name": "etp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ar",
+          "size": 2
+        },
+        {
+          "name": "pp_rdma_rail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "edp_rdma_xrail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "dp_attn_rdma",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "fsdp_rs_ag_ar",
+          "size": 8
+        },
+        {
+          "name": "ep_moe_hybrid",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "moe_alltoall_ar",
+          "size": 8
+        },
+        {
+          "name": "rl_wsync_bcast",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "wsync_bcast_ar",
+          "size": 32
+        }
+      ],
+      "tracked_comms": 10,
+      "deepep_backend": "deepep_v1_hybrid",
+      "nvl_mb": 512,
+      "rdma_mb": 1024,
+      "active_hbm_mb": 5845.9,
+      "nccl_hbm_mb": 3162.0,
+      "deepep_hbm_mb": 2683.9,
+      "reclaimed_mb": 5380.0,
+      "reclaim_pct": 92.03,
+      "residual_mb": 465.9,
+      "host_backup_kb": 2304.0,
+      "nccl_susp_ms": 154.21,
+      "nccl_res_ms": 749.05,
+      "deepep_susp_ms": 161.12,
+      "deepep_res_ms": 1142.11,
+      "ep_local_ms": 223.88,
+      "ep_barrier1_ms": 106.88,
+      "ep_peers_ms": 723.93,
+      "ep_barrier2_ms": 111.65,
+      "suspend_ms": 330.5,
+      "resume_ms": 1909.7,
+      "total_ms": 2277.14,
+      "p99_total_ms": 2305.0,
+      "eff_bw_gibs": 2.31,
+      "graph_pass": 1,
+      "nccl_ok": 1,
+      "deepep_ok": 1,
+      "va_invariant": 1,
+      "rkey_invariant": 1,
+      "status": "PASS",
+      "csv_row": "vcomm-opt123,+Opt1+2+3 (Intra-Pool Coalesce),1,1,1,0,32,4,10,deepep_v1_hybrid,512,1024,5845.9,3162.0,2683.9,5380.0,92.03,465.9,2304.0,154.21,749.05,161.12,1142.11,223.88,106.88,723.93,111.65,330.50,1909.70,2277.14,2305.00,2.31,1,1,1,1,1,PASS",
+      "deepep_offload": 1,
+      "r1_ms": 128.923,
+      "r2_3_ms": 42.285,
+      "r4a_ms": 138.488,
+      "r4b_ms": 172.584,
+      "r4b_cnt": 15.0,
+      "r5_ms": 204.59,
+      "r_tot_prof_ms": 748.115,
+      "pool_vmm_ms": 55.236,
+      "pool_mr_ms": 64.183,
+      "superslabs": 24.0,
+      "leaf_mrs": 10.0,
+      "ipc_exp_chunks": 8.0,
+      "ipc_imp_slabs": 15.0,
+      "pool_sync_ms": 0.328,
+      "ctrl_payload_kb": 2926.1,
+      "nccl_total_ms": 903.26,
+      "deepep_total_ms": 1303.23,
+      "speedup_vs_base": 3.88,
+      "nccl_speedup_vs_base": 8.3,
+      "deepep_speedup_vs_base": 1.03,
+      "step_speedup": 3.88,
+      "nccl_step_speedup": 8.3,
+      "active_hbm_saved_mb": 742.0
+    },
+    {
+      "config": "vcomm-fast",
+      "label": "+Opt1+2+3+4 (VComm-Fast Batch)",
+      "opt1_compact": 1,
+      "opt2_superslab": 1,
+      "opt3_umbrella": 1,
+      "opt4_batch": 1,
+      "ep_final_barrier": 0,
+      "opts": {
+        "opt1": 1,
+        "opt2": 1,
+        "opt3": 1,
+        "opt4": 1
+      },
+      "world_size": 32,
+      "num_nodes": 4,
+      "local_world_size": 8,
+      "nccl_groups": 10,
+      "nccl_group_specs": [
+        {
+          "name": "world_global",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "allreduce_ring_p2p",
+          "size": 32
+        },
+        {
+          "name": "tp_intra4",
+          "role": "pure_p2p",
+          "pattern": "p2p_tp_a2a",
+          "size": 4
+        },
+        {
+          "name": "tp_intra8_nvl",
+          "role": "pure_p2p",
+          "pattern": "p2p_nvl_multihop",
+          "size": 8
+        },
+        {
+          "name": "cp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ag",
+          "size": 2
+        },
+        {
+          "name": "etp_intra2_p2p",
+          "role": "pure_p2p",
+          "pattern": "p2p_pair_ar",
+          "size": 2
+        },
+        {
+          "name": "pp_rdma_rail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "edp_rdma_xrail",
+          "role": "pure_rdma",
+          "pattern": "rdma_pp_a2a",
+          "size": 4
+        },
+        {
+          "name": "dp_attn_rdma",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "fsdp_rs_ag_ar",
+          "size": 8
+        },
+        {
+          "name": "ep_moe_hybrid",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "moe_alltoall_ar",
+          "size": 8
+        },
+        {
+          "name": "rl_wsync_bcast",
+          "role": "hybrid_rdma_p2p",
+          "pattern": "wsync_bcast_ar",
+          "size": 32
+        }
+      ],
+      "tracked_comms": 10,
+      "deepep_backend": "deepep_v1_hybrid",
+      "nvl_mb": 512,
+      "rdma_mb": 1024,
+      "active_hbm_mb": 5306.4,
+      "nccl_hbm_mb": 2622.4,
+      "deepep_hbm_mb": 2683.9,
+      "reclaimed_mb": 5306.4,
+      "reclaim_pct": 100.0,
+      "residual_mb": 0.0,
+      "host_backup_kb": 2304.0,
+      "nccl_susp_ms": 99.98,
+      "nccl_res_ms": 484.32,
+      "deepep_susp_ms": 148.76,
+      "deepep_res_ms": 1013.19,
+      "ep_local_ms": 240.3,
+      "ep_barrier1_ms": 42.22,
+      "ep_peers_ms": 728.55,
+      "ep_barrier2_ms": 0.02,
+      "suspend_ms": 263.65,
+      "resume_ms": 1669.28,
+      "total_ms": 1937.45,
+      "p99_total_ms": 2088.57,
+      "eff_bw_gibs": 2.67,
+      "graph_pass": 1,
+      "nccl_ok": 1,
+      "deepep_ok": 1,
+      "va_invariant": 1,
+      "rkey_invariant": 1,
+      "status": "PASS",
+      "csv_row": "vcomm-fast,+Opt1+2+3+4 (VComm-Fast Batch),1,1,1,1,32,4,10,deepep_v1_hybrid,512,1024,5306.4,2622.4,2683.9,5306.4,100.00,0.0,2304.0,99.98,484.32,148.76,1013.19,240.30,42.22,728.55,0.02,263.65,1669.28,1937.45,2088.57,2.67,1,1,1,1,1,PASS",
+      "deepep_offload": 1,
+      "r1_ms": 61.633,
+      "r2_3_ms": 1.458,
+      "r4a_ms": 31.107,
+      "r4b_ms": 220.937,
+      "r4b_cnt": 15.0,
+      "r5_ms": 146.869,
+      "r_tot_prof_ms": 483.976,
+      "pool_vmm_ms": 16.58,
+      "pool_mr_ms": 43.675,
+      "superslabs": 24.0,
+      "leaf_mrs": 10.0,
+      "ipc_exp_chunks": 8.0,
+      "ipc_imp_slabs": 15.0,
+      "pool_sync_ms": 0.238,
+      "ctrl_payload_kb": 2926.09,
+      "nccl_total_ms": 584.3,
+      "deepep_total_ms": 1161.95,
+      "speedup_vs_base": 4.56,
+      "nccl_speedup_vs_base": 12.82,
+      "deepep_speedup_vs_base": 1.15,
+      "step_speedup": 1.18,
+      "nccl_step_speedup": 1.55,
+      "active_hbm_saved_mb": 1281.5
+    }
+  ]
+}

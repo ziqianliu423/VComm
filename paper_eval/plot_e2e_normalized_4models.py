@@ -118,7 +118,7 @@ legend_handles = [
     Line2D([0], [0], color="#7F8C8D", linestyle="--", lw=1.1, label="1.0× baseline"),
 ]
 fig.legend(
-    handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.96),
+    handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.68),
     ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
     columnspacing=0.65, handlelength=1.1, borderpad=0.22,
 )

@@ -117,7 +117,7 @@ def main() -> None:
         for i in range(len(SCHEMES))
     ]
     fig.legend(
-        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.83),
+        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.78),
         ncol=4, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
         columnspacing=0.9, handlelength=1.1, borderpad=0.18,
     )

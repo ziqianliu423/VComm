@@ -656,8 +656,14 @@ def _patch_v2_buffer_class(cls: Any, lib: ctypes.CDLL) -> None:
     cls._vcomm_patched = True
 
 
+def is_deepep_offload_enabled() -> bool:
+    return os.environ.get("VCOMM_ENABLE_DEEPEP_OFFLOAD", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
 def patch_deepep_module(deep_ep_module: Any = None) -> Dict[str, Any]:
     """Patch real `deep_ep` classes (`Buffer`, `ElasticBuffer`, `EPBuffer`, `BucketBuffer`) in-place."""
+    if not is_deepep_offload_enabled():
+        return {"patched_classes": [], "module_file": None}
     if deep_ep_module is None:
         deep_ep_module = sys.modules.get("deep_ep")
         if deep_ep_module is None:
@@ -702,6 +708,9 @@ def enable_deepep_hook() -> Dict[str, Any]:
     """Enable automatic VComm virtualization for real `deep_ep` (works before OR after `import deep_ep`)."""
     import builtins
 
+    if not is_deepep_offload_enabled():
+        return {"patched_classes": [], "module_file": None}
+
     if "deep_ep" in sys.modules:
         res = patch_deepep_module(sys.modules["deep_ep"])
         if res["patched_classes"]:
@@ -716,7 +725,7 @@ def enable_deepep_hook() -> Dict[str, Any]:
 
         def _maybe_patch_ep() -> None:
             nonlocal in_hook
-            if in_hook:
+            if in_hook or not is_deepep_offload_enabled():
                 return
             ep_mod = sys.modules.get("deep_ep")
             if ep_mod is not None:

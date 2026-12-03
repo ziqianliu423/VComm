@@ -1207,12 +1207,12 @@ PY
     fi
 
     # --------------------------------------------------------------------------
-    # Suite 2: 32-GPU 3-Group Ablation (vcomm-base -> vcomm-opt123 -> vcomm-fast)
+    # Suite 2: 32-GPU 4-Group Ablation (vcomm-base-bilateral -> vcomm-base -> vcomm-opt123 -> vcomm-fast)
     # --------------------------------------------------------------------------
     if want_suite "ablation"; then
       echo ""
       echo "========================================================================"
-      echo ">>> [Suite 2/5: ablation] 32卡 5D并行(10正交PG + DeepEP V1) 三组消融实验"
+      echo ">>> [Suite 2/5: ablation] 32卡 5D并行(10正交PG + DeepEP V1) 四组消融实验"
       echo "========================================================================"
       dispatch_ray_torchrun "ablation" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
         "scripts/h20_32gpu/run_vcomm_ablation.sh" "--torchrun"

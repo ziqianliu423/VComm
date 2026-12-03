@@ -25,17 +25,24 @@ exercising EVERY communication buffer type and transport path simultaneously on 
           workspace, clamped <= 2040 MiB per DeepEP INT_MAX limit) transparently virtualized via
           `libvcomm_pg_hook.so` + ConnectX-7 VA-based Indirect MKey, verified with real `dispatch + combine`.
 
-3-Group Progressive Ablation Matrix (Opt 1+2+3 merged as Intra-Pool Optimization, Opt 4 as Cross-Pool Batching):
-  1. `vcomm-base`   (0,0,0,0) : Pure Layer-1 mechanism (~100% HBM reclaim, 0 Graph re-capture; serial per-comm,
-                                no STATEFUL packing, no SuperSlab, no Umbrella MR, no GPU/CPU overlap,
-                                serial DeepEP peer UDS + Barrier #2).
-  2. `vcomm-opt123` (1,1,1,0) : + Opt 1+2+3 (Intra-Pool Memory & Metadata Coalescing):
+4-Group Progressive Ablation Matrix (Bilateral-Only -> +One-Sided -> +Opt1+2+3 Coalescing -> +Opt4 Batching):
+  0. `vcomm-base-bilateral` (0,0,0,0, ep_offload=0) :
+                                  VComm-Base supporting ONLY bilateral communication libraries (NCCL RDMA buffers +
+                                  intra-node NVLink P2P); one-sided DeepEP V1 is NOT virtualized/offloaded and stays
+                                  pinned in HBM during sleep.
+  1. `vcomm-base`           (0,0,0,0, ep_offload=1) :
+                                  Full Layer-1 mechanism (+One-Sided DeepEP V1 Indirect MKey + UMR + VMM/IPC; ~89%+
+                                  HBM reclaim, 0 Graph re-capture; serial per-comm, no STATEFUL packing, no SuperSlab,
+                                  no Umbrella MR, no GPU/CPU overlap, serial DeepEP peer UDS + Barrier #2).
+  2. `vcomm-opt123`         (1,1,1,0, ep_offload=1) :
+                                  + Opt 1+2+3 (`VComm-Base +opt1` Intra-Pool Memory & Metadata Coalescing):
                                   - Opt 1: Whole-pool 256B packed STATEFUL slab + P2P <=4 KiB header-only backup
                                   - Opt 2: Contiguous VA SuperSlab VMM + IPC SuperSlab coalescing
                                   - Opt 3: Single Umbrella DMA-BUF MR + async GPU scrub/H2D overlapped with CPU MR/UMR
                                            (+ DeepEP batched cuMemSetAccess & async rStream overlap)
                                   - Opt 4 OFF: NCCL groups still suspended/resumed serially + DeepEP serial UDS & Barrier #2.
-  3. `vcomm-fast`   (1,1,1,1) : + Opt 1+2+3+4 (Cross-Pool Batching, WithWorld Barrier & Parallel UDS):
+  3. `vcomm-fast`           (1,1,1,1, ep_offload=1) :
+                                  + Opt 1+2+3+4 (`VComm-Fast` Cross-Pool Batching, WithWorld Barrier & Parallel UDS):
                                   - Opt 4: Unified multi-pool batch VMM/MR + single WithWorld barrier + fused
                                            GatherDomainSlabs AllGather + parallel per-peer-PID UDS GetFd
                                            (+ DeepEP parallel multi-thread UDS FD prefetch & skip redundant Barrier #2).
@@ -71,24 +78,29 @@ for _p in ("/opt/vcomm/python", str(REPO_ROOT / "python"), str(Path(__file__).re
 
 
 # Ablation matrix:
-#   config_id -> (display_label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
-#
-# Rows 0-5 are the progressive serial ladder (Fig. 5a cumulative staircase).
-# Rows 6-9 are leave-one-out (LOO) peers: every LOO row keeps `ep_final_barrier=1` so the
-# only varying axis vs `opt123_umbrella` is WHICH single Opt is missing (Opt4's barrier
-# skip is isolated separately by `full_epbar2`), giving orthogonal per-Opt attribution.
-ABLATION_MATRIX: Dict[str, Tuple[str, int, int, int, int, int]] = {
-    # The three reported configurations on ONE fixed mixed setting. Opt1+2+3 always flip
-    # together (merged Intra-Pool Coalescing factor); Opt4 + the DeepEP barrier skip form
-    # the Cross-Pool Batching step.
-    "vcomm-base":     ("VComm-Base (Layer-1 Only)",          0, 0, 0, 0, 1),
-    "vcomm-opt123":   ("+Opt1+2+3 (Intra-Pool Coalesce)",    1, 1, 1, 0, 1),
-    "vcomm-fast":     ("+Opt1+2+3+4 (VComm-Fast Batch)",     1, 1, 1, 1, 0),
+#   config_id -> (display_label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier, deepep_offload)
+ABLATION_MATRIX: Dict[str, Tuple[str, int, int, int, int, int, int]] = {
+    # Four progressive configurations on ONE fixed mixed setting (10 NCCL PG + 1 DeepEP V1 Hybrid):
+    #   0. vcomm-base-bilateral : VComm-Base with bilateral NCCL (RDMA + P2P) ONLY; one-sided DeepEP stays pinned
+    #   1. vcomm-base           : + One-sided DeepEP virtualization (full Layer-1 VComm-Base)
+    #   2. vcomm-opt123         : + Intra-pool SuperSlab & Umbrella MR coalescing (`VComm-Base +opt1`)
+    #   3. vcomm-fast           : + Cross-pool batching & scheduling (`VComm-Fast`)
+    "vcomm-base-bilateral": ("VComm-Base (Bilateral Only)",       0, 0, 0, 0, 1, 0),
+    "vcomm-base":           ("VComm-Base (Full Layer-1)",         0, 0, 0, 0, 1, 1),
+    "vcomm-opt123":         ("+Opt1+2+3 (Intra-Pool Coalesce)",   1, 1, 1, 0, 1, 1),
+    "vcomm-fast":           ("+Opt1+2+3+4 (VComm-Fast Batch)",    1, 1, 1, 1, 0, 1),
 }
 
 CONFIG_ALIASES: Dict[str, str] = {
+    "bilateral": "vcomm-base-bilateral",
+    "base-bilateral": "vcomm-base-bilateral",
+    "vcomm-bilateral": "vcomm-base-bilateral",
+    "vcomm-base-bilateral": "vcomm-base-bilateral",
+    "vcomm-base-nccl": "vcomm-base-bilateral",
     "base": "vcomm-base",
     "vcomm-base": "vcomm-base",
+    "opt1": "vcomm-opt123",
+    "vcomm-base+opt1": "vcomm-opt123",
     "opt123": "vcomm-opt123",
     "vcomm-opt123": "vcomm-opt123",
     "opt1234": "vcomm-fast",
@@ -105,8 +117,8 @@ CSV_HEADER = (
     "ep_local_ms,ep_barrier1_ms,ep_peers_ms,ep_barrier2_ms,"
     "suspend_ms,resume_ms,total_ms,p99_total_ms,eff_bw_gibs,"
     "graph_pass,nccl_ok,deepep_ok,va_invariant,rkey_invariant,status,"
-    # --- Mechanism counters (appended; old 37-column logs still parse) ---
-    "ep_final_barrier"
+    # --- Mechanism flags (appended; old 37/38-column logs still parse) ---
+    "ep_final_barrier,deepep_offload"
 )
 
 
@@ -443,6 +455,7 @@ class DeepEPWrapper:
         nvl_mb: int,
         rdma_mb: int,
         device: Any,
+        enable_offload: bool = True,
     ) -> None:
         self.backend = "none"
         self.ep_buf: Any = None
@@ -450,6 +463,7 @@ class DeepEPWrapper:
         self.rank = rank
         self.world_size = world_size
         self.num_nodes = num_nodes
+        self.enable_offload = bool(enable_offload)
         # Clamp <= 2040 MiB to respect DeepEP V1 Normal INT_MAX signed 32-bit byte-count limit
         self.nvl_mb = min(int(nvl_mb), 2040)
         self.rdma_mb = min(int(rdma_mb), 2040) if num_nodes > 1 else 0
@@ -475,6 +489,11 @@ class DeepEPWrapper:
         self.ep_mr: Any = None
         self.init_rkey: int = 0
 
+        if backend_req == "none":
+            self.nvl_mb = 0
+            self.rdma_mb = 0
+            return
+
         use_real_deepep = False
         if backend_req in ("auto", "v1_hybrid"):
             try:
@@ -495,8 +514,10 @@ class DeepEPWrapper:
             self._init_symmep_fallback(local_rank, rdma_mb)
 
     def _init_real_deepep_v1(self, world_nccl_pg: Any) -> None:
+        from contextlib import nullcontext
         import deep_ep
         import torch
+        from vcomm.nccl_hook import exclude_new_comms_scope
 
         align_b = 2 * 1024 * 1024
         num_nvl_bytes = ((self.nvl_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b if self.nvl_mb > 0 else 0
@@ -504,16 +525,23 @@ class DeepEPWrapper:
         self.backend = "deepep_v1_hybrid" if num_rdma_bytes > 0 else "deepep_v1_nvl"
         self.topk_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
 
-        self.ep_buf = deep_ep.Buffer(
-            world_nccl_pg,
-            num_nvl_bytes=num_nvl_bytes,
-            num_rdma_bytes=num_rdma_bytes,
-            low_latency_mode=False,
-            explicitly_destroy=True,
-        )
-        assert hasattr(self.ep_buf, "_vcomm_adapter"), (
-            "Real deep_ep.Buffer was NOT hooked by VComm! Ensure enable_deepep_hook() ran before importing deep_ep."
-        )
+        init_ctx = nullcontext() if self.enable_offload else exclude_new_comms_scope(max_nchannels=None)
+        with init_ctx:
+            self.ep_buf = deep_ep.Buffer(
+                world_nccl_pg,
+                num_nvl_bytes=num_nvl_bytes,
+                num_rdma_bytes=num_rdma_bytes,
+                low_latency_mode=False,
+                explicitly_destroy=True,
+            )
+        if self.enable_offload:
+            assert hasattr(self.ep_buf, "_vcomm_adapter"), (
+                "Real deep_ep.Buffer was NOT hooked by VComm! Ensure enable_deepep_hook() ran before importing deep_ep."
+            )
+        else:
+            assert not hasattr(self.ep_buf, "_vcomm_adapter"), (
+                "Bilateral-only mode expected unhooked native deep_ep.Buffer! Check VCOMM_ENABLE_DEEPEP_OFFLOAD=0."
+            )
         rt = getattr(self.ep_buf, "runtime", None)
         if rt is not None and hasattr(rt, "get_local_buffer_tensor"):
             if num_nvl_bytes > 0:
@@ -546,7 +574,7 @@ class DeepEPWrapper:
         self.pool_lib.vcommPoolDefaultConfig(ctypes.byref(cfg), local_rank)
         cfg.va_slab_cap_bytes = max(ep_bytes + (64 << 20), 2 << 30)
         cfg.max_superslab_bytes = max(ep_bytes, 2 << 30)
-        cfg.enable_offload = 1
+        cfg.enable_offload = 1 if self.enable_offload else 0
 
         self.ep_pool = ctypes.c_void_p()
         rc = self.pool_lib.vcommPoolCreate(ctypes.byref(cfg), ctypes.byref(self.ep_pool))
@@ -557,8 +585,9 @@ class DeepEPWrapper:
         if rc != 0:
             raise RuntimeError(f"vcommPoolAlloc(symmep) failed rc={rc}")
         self.ep_mr = ctypes.POINTER(VCommStableMrC)()
+        mr_mode = 2 if self.enable_offload else 1
         rc = self.pool_lib.vcommPoolRegMr(
-            self.ep_pool, self.ibv_pd, self.ep_ptr, ep_bytes, 1 | 2 | 4, 2, ctypes.byref(self.ep_mr)
+            self.ep_pool, self.ibv_pd, self.ep_ptr, ep_bytes, 1 | 2 | 4, mr_mode, ctypes.byref(self.ep_mr)
         )
         if rc != 0:
             raise RuntimeError(f"vcommPoolRegMr(symmep) failed rc={rc}")
@@ -571,6 +600,8 @@ class DeepEPWrapper:
         return self.orig_nvl_va
 
     def pause(self) -> float:
+        if not self.enable_offload:
+            return 0.0
         t0 = time.perf_counter()
         if self.ep_buf is not None:
             self.ep_buf.vcomm_pause()
@@ -583,15 +614,17 @@ class DeepEPWrapper:
     def resume(self) -> Tuple[float, bool, bool, Dict[str, float]]:
         import torch
 
-        t0 = time.perf_counter()
-        va_ok = True
-        rkey_ok = True
         detail: Dict[str, float] = {
             "local_resume_ms": 0.0,
             "barrier1_ms": 0.0,
             "peers_ms": 0.0,
             "barrier2_ms": 0.0,
         }
+        if not self.enable_offload:
+            return 0.0, True, True, detail
+        t0 = time.perf_counter()
+        va_ok = True
+        rkey_ok = True
         if self.ep_buf is not None:
             res = self.ep_buf.vcomm_resume()
             va_ok = bool(res.get("va_invariant", True))
@@ -801,20 +834,20 @@ def main() -> None:
     _ensure_per_node_hostname_env()
 
     ap = argparse.ArgumentParser(
-        description="VComm 3-Group Ablation Worker: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4 (10 NCCL + 1 Real DeepEP V1 Hybrid)"
+        description="VComm 4-Group Ablation Worker: Bilateral-Only -> VComm-Base -> +Opt1+2+3 -> VComm-Fast (10 NCCL + 1 Real DeepEP V1 Hybrid)"
     )
     ap.add_argument("--config", default="", help="Config id (see ABLATION_MATRIX); omit when using --opt-spec")
     ap.add_argument(
         "--opt-spec",
         default="",
-        help="Arbitrary config as 'label:opt1:opt2:opt3:opt4:ep_final_barrier' (for extra LOO rows without editing code)",
+        help="Arbitrary config as 'label:opt1:opt2:opt3:opt4:ep_final_barrier[:ep_offload]'",
     )
     ap.add_argument("--iters", type=int, default=5, help="Total cycles (iter 0 = cold warmup, iters 1..N-1 = steady)")
     ap.add_argument("--nvl-mb", type=int, default=512, help="DeepEP V1 intra-node NVLink IPC buffer size (MB, <=2040)")
     ap.add_argument("--rdma-mb", type=int, default=1024, help="DeepEP V1 cross-node RDMA symmetric heap size (MB, <=2040)")
     ap.add_argument(
         "--deepep-backend",
-        choices=["v1_hybrid", "auto", "symmep"],
+        choices=["v1_hybrid", "auto", "symmep", "none"],
         default="v1_hybrid",
         help="Default v1_hybrid enforces 1 real deep_ep.Buffer V1 Hybrid instance",
     )
@@ -824,20 +857,22 @@ def main() -> None:
 
     if args.opt_spec:
         parts = args.opt_spec.split(":")
-        if len(parts) != 6:
-            raise SystemExit(f"--opt-spec expects label:o1:o2:o3:o4:ep_bar2, got {args.opt_spec!r}")
+        if len(parts) not in (6, 7):
+            raise SystemExit(f"--opt-spec expects label:o1:o2:o3:o4:ep_bar2[:ep_offload], got {args.opt_spec!r}")
         canon_cfg = parts[0].strip()
         label = canon_cfg
-        opt1, opt2, opt3, opt4, ep_final_bar = (int(p) for p in parts[1:])
+        opt1, opt2, opt3, opt4, ep_final_bar = (int(p) for p in parts[1:6])
+        ep_offload = int(parts[6]) if len(parts) == 7 else 1
     else:
         if not args.config:
             raise SystemExit("one of --config / --opt-spec is required")
         canon_cfg = CONFIG_ALIASES[args.config]
-        label, opt1, opt2, opt3, opt4, ep_final_bar = ABLATION_MATRIX[canon_cfg]
+        label, opt1, opt2, opt3, opt4, ep_final_bar, ep_offload = ABLATION_MATRIX[canon_cfg]
 
-    # Enforce the exact Layer-2 env switches BEFORE initializing CUDA/NCCL/DeepEP!
+    # Enforce the exact Layer-1/2 env switches BEFORE initializing CUDA/NCCL/DeepEP!
     os.environ["VCOMM_ENABLE_OFFLOAD"] = "1"
     os.environ["VCOMM_POOL_ENABLE_OFFLOAD"] = "1"
+    os.environ["VCOMM_ENABLE_DEEPEP_OFFLOAD"] = str(ep_offload)
     os.environ["VCOMM_POOL_OPT_CTRL_COMPACT"] = str(opt1)
     os.environ["VCOMM_POOL_OPT_SUPERSLAB"] = str(opt2)
     os.environ["VCOMM_POOL_OPT_UMBRELLA"] = str(opt3)
@@ -847,11 +882,12 @@ def main() -> None:
     os.environ.setdefault("EP_SUPPRESS_NCCL_CHECK", "1")
     os.environ.setdefault("NCCL_PXN_DISABLE", "1")
 
-    # Install DeepEP hook BEFORE importing deep_ep
+    # Install DeepEP hook BEFORE importing deep_ep ONLY when one-sided DeepEP offload is enabled
     from vcomm.deepep_hook import enable_deepep_hook
     from vcomm.nccl_hook import VCommProcessGroupHook
 
-    enable_deepep_hook()
+    if ep_offload:
+        enable_deepep_hook()
 
     import torch
     import torch.distributed as dist
@@ -901,6 +937,7 @@ def main() -> None:
         nvl_mb=args.nvl_mb,
         rdma_mb=args.rdma_mb,
         device=device,
+        enable_offload=bool(ep_offload),
     )
 
     torch.cuda.empty_cache()
@@ -950,12 +987,13 @@ def main() -> None:
         rdma_cnt = sum(1 for g in nccl_groups if g.role == "pure_rdma")
         hyb_cnt = sum(1 for g in nccl_groups if g.role == "hybrid_rdma_p2p")
         grp_summary = ", ".join(f"{g.name}({len(g.ranks)}g:{g.role})" for g in nccl_groups)
+        ep_mode_str = "VComm-Offloaded" if ep_offload else "Pinned-Native (Bilateral-Only Mode)"
         print(
-            f"\n=== [{canon_cfg}] {label} | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} | "
+            f"\n=== [{canon_cfg}] {label} | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} ep_offload={ep_offload} | "
             f"{num_nodes}x{local_world_size}={world_size} GPUs ===\n"
             f"  Complex Topology ({len(nccl_groups)} NCCL groups: {p2p_cnt} P2P + {rdma_cnt} RDMA + {hyb_cnt} Hybrid, tracked={len(comm_handles)}):\n"
             f"    {grp_summary}\n"
-            f"  DeepEP Buffer    : 1x {ep_wrap.backend} (NVL={ep_wrap.nvl_mb} MB, RDMA={ep_wrap.rdma_mb} MB)\n"
+            f"  DeepEP Buffer    : 1x {ep_wrap.backend} [{ep_mode_str}] (NVL={ep_wrap.nvl_mb} MB, RDMA={ep_wrap.rdma_mb} MB)\n"
             f"  Active Comm HBM  : {active_hbm_mb:.1f} MB/GPU (NCCL={nccl_hbm_mb:.1f} MB + DeepEP={deepep_hbm_mb:.1f} MB)",
             flush=True,
         )
@@ -1091,7 +1129,7 @@ def main() -> None:
         f"{med_ep_loc:.2f},{med_ep_b1:.2f},{med_ep_peers:.2f},{med_ep_b2:.2f},"
         f"{med_s:.2f},{med_r:.2f},{med_tot:.2f},{p99_tot:.2f},{eff_bw:.2f},"
         f"{graph_pass},{nccl_ok},{deepep_ok},{va_inv_ok},{rkey_inv_ok},{status},"
-        f"{ep_final_bar}"
+        f"{ep_final_bar},{ep_offload}"
     )
 
     if rank == 0:
@@ -1105,6 +1143,7 @@ def main() -> None:
                 "opt3_umbrella": opt3,
                 "opt4_batch": opt4,
                 "ep_final_barrier": ep_final_bar,
+                "deepep_offload": ep_offload,
                 "opts": {"opt1": opt1, "opt2": opt2, "opt3": opt3, "opt4": opt4},
                 "world_size": world_size,
                 "num_nodes": num_nodes,

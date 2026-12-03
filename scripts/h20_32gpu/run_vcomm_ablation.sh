@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# One-Command VComm 3-Group Ablation Study Launcher (`VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4`)
+# One-Command VComm 4-Group Ablation Study Launcher
+# (`VComm-Base (Bilateral Only)` -> `VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4 / VComm-Fast`)
 #
 # Runs ONE fixed complex 5D-Parallel + Colocated RL multi-buffer setting covering
 # ALL GPU communication buffer types simultaneously:
@@ -16,12 +17,14 @@
 #   - 1 Real DeepEP V1 Hybrid Buffer (`deep_ep.Buffer`: NVLink CUDA IPC + NVSHMEM IBGDA RDMA,
 #     default 512 MB NVL + 1024 MB RDMA, clamped <= 2040 MB)
 #
-# 3-Group Ablation Matrix (Opt 1+2+3 merged as Intra-Pool Optimization, Opt 4 as Cross-Pool Batching):
-#   1. vcomm-base   (0,0,0,0) : Layer-1 offload mechanism only (~100% HBM reclaim, serial per-comm, no Layer-2 opts)
-#   2. vcomm-opt123 (1,1,1,0) : + Opt 1+2+3 (Packed STATEFUL + 4KB P2P + SuperSlab VMM/IPC + Umbrella MR + GPU/CPU
-#                               Overlap + DeepEP Batched Access & Async rStream Overlap; serial per-comm)
-#   3. vcomm-fast   (1,1,1,1) : + Opt 1+2+3+4 (Unified Multi-Pool Batch + WithWorld Barrier + Fused AllGather +
-#                               Parallel UDS + DeepEP Parallel Peer UDS & Skip Redundant Barrier #2)
+# 4-Group Ablation Matrix:
+#   0. vcomm-base-bilateral (0,0,0,0, ep_offload=0) : VComm-Base supporting ONLY bilateral NCCL (RDMA + P2P);
+#                                                     one-sided DeepEP V1 stays pinned in HBM during sleep
+#   1. vcomm-base           (0,0,0,0, ep_offload=1) : Full Layer-1 offload mechanism (+One-Sided DeepEP V1)
+#   2. vcomm-opt123         (1,1,1,0, ep_offload=1) : + Opt 1+2+3 (Packed STATEFUL + 4KB P2P + SuperSlab VMM/IPC +
+#                                                     Umbrella MR + GPU/CPU Overlap + DeepEP Batched Access; serial)
+#   3. vcomm-fast           (1,1,1,1, ep_offload=1) : + Opt 1+2+3+4 (Unified Multi-Pool Batch + WithWorld Barrier +
+#                                                     Fused AllGather + Parallel UDS + Skip Redundant EP Barrier #2)
 #
 # Usage Mode 1 — Zero-SSH Master (recommended when workers run `start_worker.sh`):
 #   # 2x8 H20 (16 GPUs, default):
@@ -76,8 +79,19 @@ detect_roce_bond_list() {
   done | sort -V
 }
 
+_vcomm_src_hash() {
+  for p in "$@"; do
+    find "${p}" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -print0 2>/dev/null \
+      | LC_ALL=C sort -z \
+      | while IFS= read -r -d '' f; do
+          printf 'PATH %s\n' "${f}"
+          tr -d '\r' < "${f}"
+        done
+  done | sha256sum | awk '{print $1}'
+}
+
 rebuild_vcomm_libs_if_needed() {
-  mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm
+  mkdir -p /opt/vcomm/lib /opt/vcomm/python/vcomm/lib /opt/vcomm/python/vcomm /opt/vcomm/.build_stamps
   local cc_bin
   cc_bin="$(command -v gcc 2>/dev/null || command -v g++ 2>/dev/null || echo gcc)"
   if [ ! -f /opt/vcomm/lib/libvcomm_hostname_shim.so ] || \
@@ -87,11 +101,17 @@ rebuild_vcomm_libs_if_needed() {
     mv -f "/opt/vcomm/lib/libvcomm_hostname_shim.so.tmp.$$" /opt/vcomm/lib/libvcomm_hostname_shim.so
   fi
 
+  local nccl_stamp_file="/opt/vcomm/.build_stamps/abl_nccl.sha256"
+  local nccl_hash_cur
+  nccl_hash_cur="$(_vcomm_src_hash "${REPO_ROOT}/vcomm_nccl/src" "${REPO_ROOT}/vcomm_pool/include")"
+  if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ] && [ ! -f "${nccl_stamp_file}" ]; then
+    printf '%s\n' "${nccl_hash_cur}" > "${nccl_stamp_file}"
+  fi
   if [ ! -f /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-     [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libnccl.so.2.32.7 ] || \
-     find "${REPO_ROOT}/vcomm_nccl/src" -type f \( -name '*.cc' -o -name '*.cu' -o -name '*.h' \) -newer /opt/vcomm/lib/libnccl.so.2.32.7 -print -quit 2>/dev/null | grep -q .; then
+     [ "$(cat "${nccl_stamp_file}" 2>/dev/null || echo none)" != "${nccl_hash_cur}" ]; then
     echo ">>> [REBUILD] Detected missing or updated vcomm_nccl C++/CUDA sources; rebuilding VComm stack ..."
     SKIP_BASHRC=1 bash "${SCRIPT_DIR}/setup_tencent_h20_node.sh" --no-slime --prefix=/opt/vcomm
+    printf '%s\n' "${nccl_hash_cur}" > "${nccl_stamp_file}"
   fi
 
   if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
@@ -102,13 +122,20 @@ rebuild_vcomm_libs_if_needed() {
       done
     fi
 
+    local pool_stamp_file="/opt/vcomm/.build_stamps/abl_pool.sha256"
+    local pool_hash_cur
+    pool_hash_cur="$(_vcomm_src_hash "${REPO_ROOT}/vcomm_pool/src" "${REPO_ROOT}/vcomm_pool/include")"
+    if [ -f /opt/vcomm/lib/libvcomm_pool.so ] && [ ! -f "${pool_stamp_file}" ]; then
+      printf '%s\n' "${pool_hash_cur}" > "${pool_stamp_file}"
+    fi
     if [ ! -f /opt/vcomm/lib/libvcomm_pool.so ] || \
-       find "${REPO_ROOT}/vcomm_pool" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pool.so -print -quit 2>/dev/null | grep -q . || \
+       [ "$(cat "${pool_stamp_file}" 2>/dev/null || echo none)" != "${pool_hash_cur}" ] || \
        ! strings /opt/vcomm/lib/libvcomm_pool.so 2>/dev/null | grep -q "UMR CQE error"; then
       echo ">>> [REBUILD] Updating libvcomm_pool.so ..."
       make -C "${REPO_ROOT}/vcomm_pool" build/libvcomm_pool.so CUDA_HOME="${cuda_home_cur}"
       cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/lib/libvcomm_pool.so
       cp -f --remove-destination "${REPO_ROOT}/vcomm_pool/build/libvcomm_pool.so" /opt/vcomm/python/vcomm/lib/libvcomm_pool.so
+      printf '%s\n' "${pool_hash_cur}" > "${pool_stamp_file}"
       local py_nccl_dir
       py_nccl_dir="$(VCOMM_AUTOLOAD=0 python3 -c 'import os, nvidia.nccl as n; print(os.path.join(os.path.dirname(n.__file__), "lib"))' 2>/dev/null || true)"
       if [ -n "${py_nccl_dir}" ] && [ -d "${py_nccl_dir}" ]; then
@@ -116,9 +143,14 @@ rebuild_vcomm_libs_if_needed() {
       fi
     fi
 
+    local hook_stamp_file="/opt/vcomm/.build_stamps/abl_pyhook.sha256"
+    local hook_hash_cur
+    hook_hash_cur="$(_vcomm_src_hash "${REPO_ROOT}/python/vcomm/csrc" "${REPO_ROOT}/vcomm_pool/include")"
+    if [ -f /opt/vcomm/lib/libvcomm_pg_hook.so ] && [ ! -f "${hook_stamp_file}" ]; then
+      printf '%s\n' "${hook_hash_cur}" > "${hook_stamp_file}"
+    fi
     if [ ! -f /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
-       find "${REPO_ROOT}/python/vcomm/csrc" -type f \( -name '*.cpp' -o -name '*.c' -o -name '*.h' \) -newer /opt/vcomm/lib/libvcomm_pg_hook.so -print -quit 2>/dev/null | grep -q . || \
-       [ "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" -nt /opt/vcomm/lib/libvcomm_pg_hook.so ] || \
+       [ "$(cat "${hook_stamp_file}" 2>/dev/null || echo none)" != "${hook_hash_cur}" ] || \
        ! nm -D /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q vcomm_deepep_tag_local_chunks || \
        ! strings /opt/vcomm/lib/libvcomm_pg_hook.so 2>/dev/null | grep -q "VCOMM_POOL_OPT_UMBRELLA"; then
       echo ">>> [REBUILD] Updating libvcomm_pg_hook.so ..."
@@ -129,6 +161,7 @@ rebuild_vcomm_libs_if_needed() {
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_pg_hook.so" /opt/vcomm/python/vcomm/lib/libvcomm_pg_hook.so
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
       cp -f --remove-destination "${REPO_ROOT}/python/vcomm/lib/libvcomm_symm_ep.so" /opt/vcomm/python/vcomm/lib/libvcomm_symm_ep.so 2>/dev/null || true
+      printf '%s\n' "${hook_hash_cur}" > "${hook_stamp_file}"
     fi
     cp -f "${REPO_ROOT}/python/vcomm/"*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
   fi
@@ -237,16 +270,18 @@ if [ "${1:-}" = "--torchrun" ]; then
     COMMON_ENV+=("NVSHMEM_HCA_LIST=${NVSHMEM_HCA_LIST:-${NVSHMEM_HCAS}}" "NVSHMEM_IB_HCA=${NVSHMEM_IB_HCA:-${NVSHMEM_HCAS}}")
   fi
 
-  # 3-Group Ablation: config:opt1:opt2:opt3:opt4:ep_final_barrier:iters
-  # Opt1+2+3 are flipped together (merged Intra-Pool factor); Opt4 = cross-pool batch.
+  # 4-Group Ablation: config:opt1:opt2:opt3:opt4:ep_final_barrier:ep_offload:iters
+  # Group 0 isolates bilateral-only VComm-Base (NCCL RDMA + P2P); Group 1 adds one-sided DeepEP;
+  # Group 2 adds Intra-Pool Opt1+2+3; Group 3 adds Cross-Pool Opt4.
   CONFIG_SPECS=(
-    "vcomm-base:0:0:0:0:1:${BASE_ITERS}"
-    "vcomm-opt123:1:1:1:0:1:${ITERS}"
-    "vcomm-fast:1:1:1:1:0:${ITERS}"
+    "vcomm-base-bilateral:0:0:0:0:1:0:${BASE_ITERS}"
+    "vcomm-base:0:0:0:0:1:1:${BASE_ITERS}"
+    "vcomm-opt123:1:1:1:0:1:1:${ITERS}"
+    "vcomm-fast:1:1:1:1:0:1:${ITERS}"
   )
 
   echo "================================================================================"
-  echo "  VComm 3-Group Ablation Study (torchrun): VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4"
+  echo "  VComm 4-Group Ablation Study (torchrun): Bilateral-Only -> VComm-Base -> +Opt1+2+3 -> VComm-Fast"
   echo "  Cluster : ${NUM_NODES} node(s) x ${GPUS_PER_NODE} GPUs = ${WORLD_SIZE} GPUs | NodeRank=${NODE_RANK} (${NODE_HOST_OVR}) | Master=${MASTER_ADDR}"
   echo "  Setting : 10 Orthogonal NCCL Groups (P2P + RDMA + Hybrid, ${NCCL_CHANNELS}ch) + 1x Real DeepEP V1 Hybrid (NVL=${DEEPEP_NVL_MB}MB, RDMA=${DEEPEP_RDMA_MB}MB)"
   echo "================================================================================"
@@ -257,16 +292,35 @@ if [ "${1:-}" = "--torchrun" ]; then
   for spec in "${CONFIG_SPECS[@]}"; do
     PORT=$(( BASE_PORT + CFG_IDX ))
     CFG_IDX=$(( CFG_IDX + 1 ))
-    IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 N_IT <<< "${spec}"
-    if [ "${ABLATION_CONFIGS_FILTER}" != "all" ] && [[ ",${ABLATION_CONFIGS_FILTER}," != *",${CFG},"* ]]; then
-      continue
+    IFS=':' read -r CFG OPT1 OPT2 OPT3 OPT4 EP_BAR2 EP_OFFLOAD N_IT <<< "${spec}"
+    if [ "${ABLATION_CONFIGS_FILTER}" != "all" ]; then
+      MATCH_CFG=0
+      IFS=',' read -r -a _want_list <<< "${ABLATION_CONFIGS_FILTER}"
+      for _w in "${_want_list[@]}"; do
+        _w_trim="${_w//[[:space:]]/}"
+        case "${_w_trim}" in
+          bilateral|base-bilateral|vcomm-bilateral|vcomm-base-bilateral|vcomm-base-nccl) _w_canon="vcomm-base-bilateral" ;;
+          base|vcomm-base) _w_canon="vcomm-base" ;;
+          opt1|vcomm-base+opt1|opt123|vcomm-opt123) _w_canon="vcomm-opt123" ;;
+          opt1234|vcomm-opt1234|fast|vcomm-fast) _w_canon="vcomm-fast" ;;
+          *) _w_canon="${_w_trim}" ;;
+        esac
+        if [ "${_w_canon}" = "${CFG}" ]; then
+          MATCH_CFG=1
+          break
+        fi
+      done
+      if [ "${MATCH_CFG}" = "0" ]; then
+        continue
+      fi
     fi
     bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
     rm -rf /dev/shm/nccl-* /dev/shm/gmm* /tmp/gmm* "${RUN_DIR}/${CFG}.json" "${RUN_DIR}/${CFG}.status" 2>/dev/null || true
     echo ""
-    echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) ep_bar2=${EP_BAR2} iters=${N_IT} port=${PORT} timeout=${ABLATION_TIMEOUT}s ..."
+    echo ">>> [${CFG}] opts=(${OPT1},${OPT2},${OPT3},${OPT4}) ep_bar2=${EP_BAR2} ep_offload=${EP_OFFLOAD} iters=${N_IT} port=${PORT} timeout=${ABLATION_TIMEOUT}s ..."
     CFG_ENV=(
       "${COMMON_ENV[@]}"
+      "VCOMM_ENABLE_DEEPEP_OFFLOAD=${EP_OFFLOAD}"
       "VCOMM_POOL_OPT_CTRL_COMPACT=${OPT1}"
       "VCOMM_POOL_OPT_SUPERSLAB=${OPT2}"
       "VCOMM_POOL_OPT_UMBRELLA=${OPT3}"
@@ -392,7 +446,7 @@ bash "${SCRIPT_DIR}/clean_gpu.sh" >/dev/null 2>&1 || true
 sleep 1
 
 echo "========================================================================"
-echo ">>> VComm 3-Group Ablation Study: VComm-Base -> +Opt1+2+3 -> +Opt1+2+3+4"
+echo ">>> VComm 4-Group Ablation Study: Bilateral-Only -> VComm-Base -> +Opt1+2+3 -> VComm-Fast"
 echo ">>> Cluster: NUM_NODES=${NUM_NODES}, MASTER_IP=${MASTER_IP}"
 echo ">>> Setting: 10 Orthogonal NCCL Groups (P2P + RDMA + Hybrid) + 1x Real DeepEP V1 Hybrid Buffer"
 if [ "${NUM_NODES}" -gt 1 ]; then
@@ -435,7 +489,7 @@ PY
   sleep 2
 fi
 
-echo "=== [2/2] Running 3-Group Ablation (vcomm-base -> vcomm-opt123 -> vcomm-fast [+Opt1+2+3+4]) ==="
+echo "=== [2/2] Running 4-Group Ablation (vcomm-base-bilateral -> vcomm-base -> vcomm-opt123 -> vcomm-fast) ==="
 exec python3 "${SCRIPT_DIR}/run_vcomm_ablation.py" \
   --master-ip "${MASTER_IP}" \
   --num-nodes "${NUM_NODES}" \

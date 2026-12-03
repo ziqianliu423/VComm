@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """
-Zero-SSH Multi-Node VComm 3-Group Ablation Study Orchestrator (`VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4`).
+Zero-SSH Multi-Node VComm 4-Group Ablation Study Orchestrator
+(`VComm-Base (Bilateral Only)` -> `VComm-Base` -> `+Opt1+2+3` -> `+Opt1+2+3+4 / VComm-Fast`).
 
-Runs ALL 3 progressive ablation configurations on ONE fixed complex multi-buffer MoE RL setting
+Runs ALL 4 progressive ablation configurations on ONE fixed complex multi-buffer MoE RL setting
 containing 10 orthogonal NCCL ProcessGroups (Pure NVLink P2P + Pure GPUDirect RDMA/PXN + Hybrid RDMA+P2P)
 plus 1 Real DeepEP V1 Hybrid Buffer (`deep_ep.Buffer`: NVLink CUDA IPC + NVSHMEM IBGDA RDMA):
 
-  1. `vcomm-base`   (0,0,0,0) : Pure Layer-1 offload mechanism (~100% HBM reclaim, serial per-comm, no Layer-2 opts)
-  2. `vcomm-opt123` (1,1,1,0) : + Opt 1+2+3 (Intra-Pool: Packed STATEFUL + 4KB P2P + SuperSlab VMM/IPC + Umbrella MR
-                                + GPU/CPU Stream Overlap + DeepEP Batched Access & Async rStream Overlap)
-  3. `vcomm-fast`   (1,1,1,1) : + Opt 1+2+3+4 (Cross-Pool: Unified Multi-Pool Batch + WithWorld Barrier + Fused
-                                AllGather + Parallel UDS + DeepEP Parallel Peer UDS & Skip Redundant Barrier #2)
+  0. `vcomm-base-bilateral` (0,0,0,0, ep_offload=0) :
+                            VComm-Base supporting ONLY bilateral communication libraries (NCCL RDMA buffers +
+                            intra-node NVLink P2P); one-sided DeepEP V1 stays pinned in HBM during sleep.
+  1. `vcomm-base`           (0,0,0,0, ep_offload=1) :
+                            Full Layer-1 offload mechanism (+One-Sided DeepEP V1 Indirect MKey + UMR + VMM/IPC;
+                            serial per-comm, no Layer-2 opts)
+  2. `vcomm-opt123`         (1,1,1,0, ep_offload=1) :
+                            + Opt 1+2+3 (Intra-Pool: Packed STATEFUL + 4KB P2P + SuperSlab VMM/IPC + Umbrella MR
+                            + GPU/CPU Stream Overlap + DeepEP Batched Access & Async rStream Overlap)
+  3. `vcomm-fast`           (1,1,1,1, ep_offload=1) :
+                            + Opt 1+2+3+4 (Cross-Pool: Unified Multi-Pool Batch + WithWorld Barrier + Fused
+                            AllGather + Parallel UDS + DeepEP Parallel Peer UDS & Skip Redundant Barrier #2)
 
 Outputs:
   - `${VCOMM_OUT_DIR}/results/vcomm_ablation_<N>n<G>g.csv` (and `vcomm_ablation.csv`)
@@ -42,21 +50,30 @@ if str(SCRIPT_DIR) not in sys.path:
 from zero_ssh_coordinator import ClusterController, collect_node_hardware_profile
 
 
-# (config_id, label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier)
+# (config_id, label, opt1_compact, opt2_superslab, opt3_umbrella, opt4_batch, ep_final_barrier, deepep_offload)
 #
-# THREE configurations on ONE fixed mixed setting (10 orthogonal NCCL PG + 1x DeepEP V1 Hybrid):
-#   vcomm-base   -> pure Layer-1 offload mechanism
-#   vcomm-opt123 -> + merged Intra-Pool optimization (Opt1+2+3 always flip together)
-#   vcomm-fast   -> + Opt4 cross-pool unified batch, and skip the redundant DeepEP final barrier
-ABLATION_ORDER: List[Tuple[str, str, int, int, int, int, int]] = [
-    ("vcomm-base",   "VComm-Base (Layer-1 Only)",       0, 0, 0, 0, 1),
-    ("vcomm-opt123", "+Opt1+2+3 (Intra-Pool Coalesce)", 1, 1, 1, 0, 1),
-    ("vcomm-fast",   "+Opt1+2+3+4 (VComm-Fast Batch)",  1, 1, 1, 1, 0),
+# FOUR progressive configurations on ONE fixed mixed setting (10 orthogonal NCCL PG + 1x DeepEP V1 Hybrid):
+#   vcomm-base-bilateral -> VComm-Base with bilateral NCCL (RDMA + P2P) ONLY; DeepEP stays pinned
+#   vcomm-base           -> + One-sided DeepEP virtualization (full Layer-1 VComm-Base)
+#   vcomm-opt123         -> + merged Intra-Pool optimization (Opt1+2+3 always flip together)
+#   vcomm-fast           -> + Opt4 cross-pool unified batch, and skip the redundant DeepEP final barrier
+ABLATION_ORDER: List[Tuple[str, str, int, int, int, int, int, int]] = [
+    ("vcomm-base-bilateral", "VComm-Base (Bilateral Only)",       0, 0, 0, 0, 1, 0),
+    ("vcomm-base",           "VComm-Base (Full Layer-1)",         0, 0, 0, 0, 1, 1),
+    ("vcomm-opt123",         "+Opt1+2+3 (Intra-Pool Coalesce)",   1, 1, 1, 0, 1, 1),
+    ("vcomm-fast",           "+Opt1+2+3+4 (VComm-Fast Batch)",    1, 1, 1, 1, 0, 1),
 ]
 
 CONFIG_ALIASES: Dict[str, str] = {
+    "bilateral": "vcomm-base-bilateral",
+    "base-bilateral": "vcomm-base-bilateral",
+    "vcomm-bilateral": "vcomm-base-bilateral",
+    "vcomm-base-bilateral": "vcomm-base-bilateral",
+    "vcomm-base-nccl": "vcomm-base-bilateral",
     "base": "vcomm-base",
     "vcomm-base": "vcomm-base",
+    "opt1": "vcomm-opt123",
+    "vcomm-base+opt1": "vcomm-opt123",
     "opt123": "vcomm-opt123",
     "vcomm-opt123": "vcomm-opt123",
     "opt1234": "vcomm-fast",
@@ -128,20 +145,24 @@ def aggregate_prof_steady(
 ) -> Dict[str, float]:
     """Aggregate [VCOMM_RESUME_PROF] Rank-0 samples across steady iterations (dropping iter 0 cold).
 
-    `n_comms` = number of tracked NCCL communicators (hook.list_comms()), NOT the NCCL
-    group count: with Opt4 OFF one prof line is emitted per communicator per iteration.
+    `n_comms` = number of tracked NCCL communicators (hook.list_comms()):
+    with Opt4 OFF, one prof line (`nComms=1`) is emitted per communicator per iteration;
+    with Opt4 ON, one batched prof line (`nComms=K`) is emitted per iteration.
     """
     if not samples:
         return {}
-    # Prefer the tracked-communicator count stamped on the prof line itself: with Opt4 OFF the
-    # hook resumes handles one-by-one, so calls/iter == tracked comms (not group count).
-    n_comms = max(1, int(samples[0].get("nComms", n_comms) or n_comms))
-    calls_per_iter = 1 if opt4_batch else max(1, n_comms)
+    line_ncomms = int(samples[0].get("nComms", 1) or 1)
+    if opt4_batch or line_ncomms > 1:
+        calls_per_iter = 1
+    elif n_iters > 0 and len(samples) >= n_iters and (len(samples) % n_iters) == 0:
+        calls_per_iter = max(1, len(samples) // n_iters)
+    else:
+        calls_per_iter = max(1, n_comms)
     if len(samples) < calls_per_iter:
         return {}
 
     iter_aggs: List[Dict[str, float]] = []
-    max_iters = min(n_iters, len(samples) // calls_per_iter)
+    max_iters = min(max(1, n_iters), len(samples) // calls_per_iter) if n_iters > 0 else (len(samples) // calls_per_iter)
     for it in range(max_iters):
         chunk = samples[it * calls_per_iter : (it + 1) * calls_per_iter]
         agg: Dict[str, float] = {
@@ -173,18 +194,17 @@ def aggregate_prof_steady(
             # `vcommPoolResumeBatch` stamps batch-total vmm/mr latency onto each pool; divide by nComms
             agg["pool_vmm_ms"] += s.get("pool_vmm_ms", 0.0) / nc
             agg["pool_mr_ms"] += s.get("pool_mr_ms", 0.0) / nc
+            # Each prof line sums pool stats over `nc` pools (`nc=1` per-comm when Opt4=0, `nc=K` when Opt4=1),
+            # so summing across `chunk` produces the exact total across all K tracked pools on Rank 0.
             agg["superslabs"] += s.get("superslabs", 0.0)
             agg["leaf_mrs"] += s.get("leaf_mrs", 0.0)
             agg["ipc_exp_chunks"] += s.get("ipc_exp_chunks", 0.0)
             agg["ipc_imp_slabs"] += s.get("ipc_imp_slabs", 0.0)
             agg["pool_sync_ms"] += s.get("pool_sync_ms", 0.0)
             agg["ctrl_payload_kb"] += s.get("ctrl_payload_kb", 0.0)
-        # Mechanism counters are per-call pool snapshots; average them over the chunk so that
-        # Opt4 OFF (one prof line per communicator) does not multiply the count by nComms.
-        n_chunk = float(max(1, len(chunk)))
         for key in ("superslabs", "leaf_mrs", "ipc_exp_chunks", "ipc_imp_slabs",
                     "pool_sync_ms", "ctrl_payload_kb"):
-            agg[key] = round(max(agg[key] / n_chunk, 0.0), 3)
+            agg[key] = round(max(agg[key], 0.0), 3)
         iter_aggs.append(agg)
 
     steady = iter_aggs[1:] if len(iter_aggs) >= 2 else iter_aggs
@@ -205,12 +225,12 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant", "status",
     ]
     # Optional trailing fields appended after `status` by newer workers; older lines lack them.
-    tail_cols = ["ep_final_barrier"]
+    tail_cols = ["ep_final_barrier", "deepep_offload"]
     int_cols = {
         "opt1_compact", "opt2_superslab", "opt3_umbrella", "opt4_batch",
         "world_size", "num_nodes", "nccl_groups", "nvl_mb", "rdma_mb",
         "graph_pass", "nccl_ok", "deepep_ok", "va_invariant", "rkey_invariant",
-        "ep_final_barrier",
+        "ep_final_barrier", "deepep_offload",
     }
     str_cols = {"config", "label", "deepep_backend", "status"}
 
@@ -231,6 +251,8 @@ def parse_csv_abl_line(stdout_text: str) -> Optional[Dict[str, Any]]:
                 for idx, c in enumerate(tail_cols):
                     if idx < len(extra) and extra[idx] != "":
                         row[c] = int(float(extra[idx]))
+                    elif c == "deepep_offload":
+                        row[c] = 0 if row.get("config") == "vcomm-base-bilateral" else 1
                     else:
                         row[c] = 1  # legacy default: DeepEP final barrier was ON
                 return row
@@ -315,16 +337,55 @@ def finalize_and_report(
     world_size: int,
     setting_meta: Dict[str, Any],
 ) -> None:
-    """Compute cumulative & step speedups, write CSV + JSON, and print the formatted 3-group ablation tables."""
+    """Compute cumulative & step speedups, write CSV + JSON, and print the formatted 4-group ablation tables."""
     res_dir = out_dir / "results"
     res_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = res_dir / f"vcomm_ablation_{num_nodes}n{world_size}g_meta.json"
+
+    # Preserve previously completed rows from `vcomm_ablation_<N>n<G>g_meta.json` on partial reruns
+    # (e.g. when running ONLY `vcomm-base-bilateral` via either `--torchrun` or Zero-SSH `--configs`).
+    if os.environ.get("OVERWRITE_ABLATION_CSV", "0") != "1" and meta_path.is_file():
+        try:
+            old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            old_by_cfg = {
+                str(r.get("config")): r
+                for r in old_meta.get("results", [])
+                if isinstance(r, dict) and r.get("config") and float(r.get("total_ms", -1.0)) > 0
+            }
+            new_by_cfg = {str(r.get("config")): r for r in records if r.get("config")}
+            if old_by_cfg and set(old_by_cfg.keys()) - set(new_by_cfg.keys()):
+                merged_map = {**old_by_cfg, **new_by_cfg}
+                canon_keys = [c[0] for c in ABLATION_ORDER]
+                extra_keys = [k for k in merged_map.keys() if k not in canon_keys]
+                records = [merged_map[k] for k in canon_keys + extra_keys if k in merged_map]
+        except Exception:
+            pass
 
     base_total: Optional[float] = None
     base_nccl: Optional[float] = None
     base_ep: Optional[float] = None
+    base_active_hbm: Optional[float] = None
+
+    # Anchor `vsBase` speedups to full-stack `vcomm-base` when present (since `vcomm-base-bilateral`
+    # leaves DeepEP un-offloaded with 0 ms EP latency); fall back to first valid record otherwise.
+    for cand in records:
+        if cand.get("config") == "vcomm-base" and float(cand.get("total_ms", -1.0)) > 0:
+            base_total = float(cand["total_ms"])
+            base_nccl = float(cand.get("nccl_susp_ms", 0.0)) + float(cand.get("nccl_res_ms", 0.0))
+            base_ep = float(cand.get("deepep_susp_ms", 0.0)) + float(cand.get("deepep_res_ms", 0.0))
+            base_active_hbm = float(cand.get("active_hbm_mb", 0.0))
+            break
+    if base_total is None:
+        for cand in records:
+            if float(cand.get("total_ms", -1.0)) > 0:
+                base_total = float(cand["total_ms"])
+                base_nccl = float(cand.get("nccl_susp_ms", 0.0)) + float(cand.get("nccl_res_ms", 0.0))
+                base_ep = float(cand.get("deepep_susp_ms", 0.0)) + float(cand.get("deepep_res_ms", 0.0))
+                base_active_hbm = float(cand.get("active_hbm_mb", 0.0))
+                break
+
     prev_total: Optional[float] = None
     prev_nccl: Optional[float] = None
-    base_active_hbm: Optional[float] = None
 
     enriched: List[Dict[str, Any]] = []
     for rec in records:
@@ -332,19 +393,18 @@ def finalize_and_report(
         tot = float(r.get("total_ms", -1.0))
         nccl_tot = float(r.get("nccl_susp_ms", 0.0)) + float(r.get("nccl_res_ms", 0.0))
         ep_tot = float(r.get("deepep_susp_ms", 0.0)) + float(r.get("deepep_res_ms", 0.0))
+        ep_off = int(r.get("deepep_offload", 0 if r.get("config") == "vcomm-base-bilateral" else 1))
+        r["deepep_offload"] = ep_off
         r["nccl_total_ms"] = round(nccl_tot, 2) if tot > 0 else -1.0
         r["deepep_total_ms"] = round(ep_tot, 2) if tot > 0 else -1.0
-
-        if tot > 0 and base_total is None:
-            base_total = tot
-            base_nccl = nccl_tot
-            base_ep = ep_tot
-            base_active_hbm = float(r.get("active_hbm_mb", 0.0))
 
         if tot > 0 and base_total:
             r["speedup_vs_base"] = round(base_total / tot, 2)
             r["nccl_speedup_vs_base"] = round(base_nccl / max(nccl_tot, 1e-6), 2) if base_nccl else 1.0
-            r["deepep_speedup_vs_base"] = round(base_ep / max(ep_tot, 1e-6), 2) if base_ep else 1.0
+            if ep_off and ep_tot > 0 and base_ep and base_ep > 0:
+                r["deepep_speedup_vs_base"] = round(base_ep / ep_tot, 2)
+            else:
+                r["deepep_speedup_vs_base"] = 0.0
             r["step_speedup"] = round(prev_total / tot, 2) if prev_total else 1.0
             r["nccl_step_speedup"] = round(prev_nccl / max(nccl_tot, 1e-6), 2) if prev_nccl else 1.0
             r["active_hbm_saved_mb"] = round(max(0.0, (base_active_hbm or 0.0) - float(r.get("active_hbm_mb", 0.0))), 1)
@@ -370,7 +430,7 @@ def finalize_and_report(
 
     fieldnames = [
         "config", "label", "opt1_compact", "opt2_superslab", "opt3_umbrella", "opt4_batch",
-        "ep_final_barrier",
+        "ep_final_barrier", "deepep_offload",
         "world_size", "num_nodes", "nccl_groups", "deepep_backend", "nvl_mb", "rdma_mb",
         "active_hbm_mb", "active_hbm_saved_mb", "nccl_hbm_mb", "deepep_hbm_mb",
         "reclaimed_mb", "reclaim_pct", "residual_mb", "host_backup_kb",
@@ -393,40 +453,39 @@ def finalize_and_report(
             w.writeheader()
             w.writerows(enriched)
 
-    meta_path = res_dir / f"vcomm_ablation_{num_nodes}n{world_size}g_meta.json"
     meta_path.write_text(
         json.dumps({"setting": setting_meta, "results": enriched}, indent=2), encoding="utf-8"
     )
 
     n_grps_disp = next((r.get("nccl_groups", 0) for r in enriched if r.get("nccl_groups", 0) > 0), 10)
-    print("\n" + "=" * 148)
+    print("\n" + "=" * 158)
     print(
-        f" [VCOMM LAYER-1/2 ABLATION SUMMARY: progressive ladder + leave-one-out] "
+        f" [VCOMM 4-GROUP ABLATION SUMMARY: Bilateral-Only -> VComm-Base -> +Opt1+2+3 -> VComm-Fast] "
         f"{num_nodes} nodes x {world_size // max(num_nodes, 1)} GPUs = {world_size} GPUs\n"
         f" Setting: {n_grps_disp} Orthogonal NCCL Groups (P2P + RDMA + Hybrid AlltoAll) + "
         f"1x Real DeepEP V1 Hybrid ({setting_meta.get('deepep_backend', 'v1_hybrid')}, "
         f"NVL={setting_meta.get('nvl_mb', 512)}MB, RDMA={setting_meta.get('rdma_mb', 1024)}MB)"
     )
-    print("=" * 148)
+    print("=" * 158)
     print(
-        f"{'Config':<17} | {'Opts':<7} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
+        f"{'Config':<21} | {'Opts':<7} | {'EPOff':>5} | {'ActiveMB':>8} | {'Recl(MB/%)':>15} | {'HostKB':>8} | "
         f"{'LeafMR':>6} | {'R4bCnt':>6} | {'Susp(ms)':>9} | {'Res(ms)':>9} | "
         f"{'Total(ms)':>9} | {'vsBase':>7} | {'Step':>6} | {'NCCL(ms)':>9} | {'EP(ms)':>8} | {'St':>4}"
     )
-    print("-" * 148)
+    print("-" * 158)
     for r in enriched:
         opts_s = f"{r['opt1_compact']},{r['opt2_superslab']},{r['opt3_umbrella']},{r['opt4_batch']}"
         recl_s = f"{r['reclaimed_mb']:.0f}/{r['reclaim_pct']:.1f}%" if r["total_ms"] > 0 else "ERR"
         lm_s = f"{int(round(r['leaf_mrs']))}" if r["leaf_mrs"] != "" else "-"
         r4_s = f"{int(round(r['r4b_cnt']))}" if r["r4b_cnt"] != "" else "-"
         print(
-            f"{r['config']:<17} | {opts_s:<7} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
+            f"{r['config']:<21} | {opts_s:<7} | {r.get('deepep_offload', 1):>5} | {r['active_hbm_mb']:>8.1f} | {recl_s:>15} | "
             f"{r['host_backup_kb']:>8.1f} | {lm_s:>6} | {r4_s:>6} | "
             f"{r['suspend_ms']:>9.2f} | {r['resume_ms']:>9.2f} | {r['total_ms']:>9.2f} | "
             f"{r['speedup_vs_base']:>6.2f}x | {r['step_speedup']:>5.2f}x | "
             f"{r['nccl_total_ms']:>9.2f} | {r['deepep_total_ms']:>8.2f} | {r['status']:>4}"
         )
-    print("=" * 148)
+    print("=" * 158)
 
     def _fmt_f(v: Any) -> str:
         return f"{float(v):8.2f}" if v != "" and v is not None else f"{'-':>8}"
@@ -435,51 +494,51 @@ def finalize_and_report(
         return f"{int(round(float(v))):>9}" if v != "" and v is not None else f"{'-':>9}"
 
     print(
-        f"{'Config':<17} | {'Opts':<7} | {'Bar2':>4} | {'LeafMR':>9} | {'SuperSlab':>9} | "
+        f"{'Config':<21} | {'Opts':<7} | {'EPOff':>5} | {'Bar2':>4} | {'LeafMR':>9} | {'SuperSlab':>9} | "
         f"{'IPCExpChk':>9} | {'IPCImpSlb':>9} | {'CtrlKB':>9} | {'AvgSavedMB':>10}"
     )
-    print("-" * 112)
+    print("-" * 124)
     for r in enriched:
         opts_s = f"{r['opt1_compact']},{r['opt2_superslab']},{r['opt3_umbrella']},{r['opt4_batch']}"
         print(
-            f"{r['config']:<17} | {opts_s:<7} | {r.get('ep_final_barrier', 1):>4} | "
+            f"{r['config']:<21} | {opts_s:<7} | {r.get('deepep_offload', 1):>5} | {r.get('ep_final_barrier', 1):>4} | "
             f"{_fmt_i(r['leaf_mrs'])} | {_fmt_i(r['superslabs'])} | "
             f"{_fmt_i(r['ipc_exp_chunks'])} | {_fmt_i(r['ipc_imp_slabs'])} | "
             f"{_fmt_f(r['ctrl_payload_kb'])} | {float(r.get('active_hbm_saved_mb', 0) or 0):>10.1f}"
         )
-    print("=" * 112)
+    print("=" * 124)
 
     print(
-        f"{'Config':<17} | {'NCCL_R1':>8} | {'NCCL_R23':>8} | {'NCCL_R4a':>8} | {'NCCL_R4b':>8} | "
+        f"{'Config':<21} | {'NCCL_R1':>8} | {'NCCL_R23':>8} | {'NCCL_R4a':>8} | {'NCCL_R4b':>8} | "
         f"{'NCCL_R5':>8} | {'EP_Loc':>8} | {'EP_Bar1':>8} | {'EP_Peers':>8} | {'EP_Bar2':>8}"
     )
-    print("-" * 112)
+    print("-" * 116)
     for r in enriched:
         print(
-            f"{r['config']:<17} | {_fmt_f(r['r1_ms'])} | {_fmt_f(r['r2_3_ms'])} | {_fmt_f(r['r4a_ms'])} | "
+            f"{r['config']:<21} | {_fmt_f(r['r1_ms'])} | {_fmt_f(r['r2_3_ms'])} | {_fmt_f(r['r4a_ms'])} | "
             f"{_fmt_f(r['r4b_ms'])} | {_fmt_f(r['r5_ms'])} | {_fmt_f(r['ep_local_ms'])} | "
             f"{_fmt_f(r['ep_barrier1_ms'])} | {_fmt_f(r['ep_peers_ms'])} | {_fmt_f(r['ep_barrier2_ms'])}"
         )
-    print("=" * 112)
+    print("=" * 116)
     print(f"Saved CSV  : {csv_specific}")
     print(f"Latest CSV : {csv_latest}")
     print(f"Saved JSON : {meta_path}\n", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Zero-SSH VComm 3-Group Ablation Orchestrator (Base -> +Opt123 -> +Opt1234)")
+    ap = argparse.ArgumentParser(description="Zero-SSH VComm 4-Group Ablation Orchestrator (Bilateral-Only -> Base -> +Opt123 -> +Opt1234)")
     ap.add_argument("--master-ip", default=_default_master_ip())
     ap.add_argument("--ctrl-port", type=int, default=int(os.environ.get("MASTER_CTRL_PORT", "29600")))
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29640")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "2")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
     ap.add_argument("--iters", type=int, default=int(os.environ.get("ITERS", "5")), help="Cycles for opt123/fast (1 cold + N-1 steady)")
-    ap.add_argument("--base-iters", type=int, default=int(os.environ.get("BASE_ITERS", "3")), help="Cycles for vcomm-base (1 cold + N-1 steady)")
+    ap.add_argument("--base-iters", type=int, default=int(os.environ.get("BASE_ITERS", "3")), help="Cycles for vcomm-base/bilateral (1 cold + N-1 steady)")
     ap.add_argument("--nccl-channels", type=int, default=int(os.environ.get("NCCL_CHANNELS", "8")))
     ap.add_argument("--nvls-enable", type=int, default=int(os.environ.get("NVLS_ENABLE", "0")), choices=[0, 1])
     ap.add_argument("--nvl-mb", type=int, default=int(os.environ.get("DEEPEP_NVL_MB", "512")))
     ap.add_argument("--rdma-mb", type=int, default=int(os.environ.get("DEEPEP_RDMA_MB", "1024")))
-    ap.add_argument("--deepep-backend", choices=["v1_hybrid", "auto", "symmep"], default=os.environ.get("DEEPEP_BACKEND", "v1_hybrid"))
+    ap.add_argument("--deepep-backend", choices=["v1_hybrid", "auto", "symmep", "none"], default=os.environ.get("DEEPEP_BACKEND", "v1_hybrid"))
     ap.add_argument("--configs", default=",".join(c[0] for c in ABLATION_ORDER), help="Comma-separated config subset")
     ap.add_argument("--timeout", type=float, default=1800.0, help="Per-config timeout in seconds")
     ap.add_argument("--out-dir", default=os.environ.get("VCOMM_OUT_DIR", str(REPO_ROOT.parent / "vcomm_eval_out")))
@@ -505,11 +564,13 @@ def main() -> None:
         ws_seen = args.num_nodes * args.gpus_per_node
         nn_seen = args.num_nodes
         backend_seen = args.deepep_backend
-        for cfg_id, lbl, opt1, opt2, opt3, opt4, _ in selected:
+        for cfg_id, lbl, opt1, opt2, opt3, opt4, ep_final_bar, ep_offload in selected:
             jp = jdir / f"{cfg_id}.json"
             stp = jdir / f"{cfg_id}.status"
             if jp.is_file():
                 rec = json.loads(jp.read_text(encoding="utf-8"))
+                rec.setdefault("ep_final_barrier", ep_final_bar)
+                rec.setdefault("deepep_offload", ep_offload)
                 ws_seen = int(rec.get("world_size", ws_seen))
                 nn_seen = int(rec.get("num_nodes", nn_seen))
                 backend_seen = str(rec.get("deepep_backend", backend_seen))
@@ -530,6 +591,8 @@ def main() -> None:
                         "opt2_superslab": opt2,
                         "opt3_umbrella": opt3,
                         "opt4_batch": opt4,
+                        "ep_final_barrier": ep_final_bar,
+                        "deepep_offload": ep_offload,
                         "world_size": ws_seen,
                         "num_nodes": nn_seen,
                         "nccl_groups": 0,
@@ -664,7 +727,7 @@ def main() -> None:
         port = args.dist_port
         backend_seen = args.deepep_backend
 
-        for cfg_id, label, opt1, opt2, opt3, opt4, ep_final_bar in selected:
+        for cfg_id, label, opt1, opt2, opt3, opt4, ep_final_bar, ep_offload in selected:
             ctrl.run_single_per_node(
                 node_list,
                 [
@@ -678,6 +741,7 @@ def main() -> None:
             port += 1
             n_it = args.base_iters if opt2 == 0 else args.iters
             env_cfg = dict(base_env)
+            env_cfg["VCOMM_ENABLE_DEEPEP_OFFLOAD"] = str(ep_offload)
             env_cfg["VCOMM_POOL_OPT_CTRL_COMPACT"] = str(opt1)
             env_cfg["VCOMM_POOL_OPT_SUPERSLAB"] = str(opt2)
             env_cfg["VCOMM_POOL_OPT_UMBRELLA"] = str(opt3)
@@ -685,7 +749,7 @@ def main() -> None:
             env_cfg["VCOMM_DEEPEP_RESUME_FINAL_BARRIER"] = str(ep_final_bar)
 
             print(
-                f"\n>>> Running [{cfg_id}] ({label}) | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} | "
+                f"\n>>> Running [{cfg_id}] ({label}) | opts=({opt1},{opt2},{opt3},{opt4}) ep_bar2={ep_final_bar} ep_offload={ep_offload} | "
                 f"{args.num_nodes}x{args.gpus_per_node}={world_size} GPUs | iters={n_it} ...",
                 flush=True,
             )
@@ -762,6 +826,8 @@ def main() -> None:
                         "opt2_superslab": opt2,
                         "opt3_umbrella": opt3,
                         "opt4_batch": opt4,
+                        "ep_final_barrier": ep_final_bar,
+                        "deepep_offload": ep_offload,
                         "world_size": world_size,
                         "num_nodes": args.num_nodes,
                         "nccl_groups": 0,

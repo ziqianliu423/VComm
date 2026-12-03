@@ -86,6 +86,25 @@
 | **`Full_Teardown`** | `44.28s` | `21.98s` | `6.35s` | `0.51s` | `10.692s` | `4.743s` | `7.39 GiB` (`0.00G` Leak, `BS=17` / `8w`) | `19.09 GiB` (`35%` attn only) | `465,094.0` (`23.12`) | `0.82×` |
 | **`VCommPool_Full` (Ours)** | **`27.51s`** | **`18.94s`** | `7.16s` | `0.48s` | **`0.927s`** | **`0.000s`** | **`8.25 GiB` (`+138%`, `BS=19` / `7w`)** | **`18.91 GiB` (`35%` attn only)** | **`748,564.6` (`37.22`)** | **`1.33×`** |
 
+#### 3.2.1 显存归属与 `mem_fraction_static=0.70` 的精确语义（`fig_..._breakdown_ab` 的读图依据）
+
+共置 RL 单卡 `95.00 GiB` 上同时驻留两套**静态**通信池，所谓 "leak" 并非内存泄漏，而是**对侧通信池未释放、白占显存**（`eval_e2e_slime_32gpu.py:1661-1673`）：
+
+- **train 通信池** = `train_nccl (~0.19) + train_ep (DeepEP ~4.7)` ≈ **`4.9 GiB`**；在 rollout 阶段若未释放 → `leak_*_inf`（No-Offload `4.89G`、Upstream `4.74G`、Teardown/VComm `0`）。
+- **rollout 通信池** = `roll_nccl + roll_ep (SymmEP)` ≈ **`3.6 GiB`**；在 train 阶段若未释放 → `leak_*_trn`。
+
+`mem_fraction_static=0.70` 只圈住 SGLang **静态池**（代码 `:1499-1501`）：
+`static_kv = 0.70×95 − rollout_weights − non_rollout_resident`，其中 `non_rollout_resident`（`:1482`）**含未释放的 train 通信池** → **train 通信池泄漏算在 0.70 静态池内部**，不在上方 30% 动态区。静态池实测闭合到 `66.50 GiB`：
+
+| Scheme | Weights | Train comm leak (in roll) | KV Cache | Resident | 合计 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| No-Offload | 56.86 | 4.89 | 3.46 | 1.29 | 66.50 |
+| Upstream 2.32 | 56.86 | 4.74 | 3.59 | 1.32 | 66.50 |
+| Full_Teardown | 56.86 | 0.00 | 7.39 | 2.25 | 66.50 |
+| VCommPool | 56.86 | 0.00 | 8.25 | 1.39 | 66.50 |
+
+**Gain 机制铁证**：Teardown/VComm 把 train 通信池 `4.9G` pause/destroy 掉（`leak→0`），KV 从 `3.46 → 7.39/8.25 GiB`（`+4~4.8G`，与释放量一一对应），`MaxBS 8→17/19`、`Waves 16→8/7`，rollout 大幅缩短。上方约 30% 动态区只承载 **activations / 临时 buffer**，与通信池无关。
+
 ---
 
 ## 4. 继续补齐其余 MoE 模型（`Qwen3-30B-A3B` / `GLM-4.5-Air` / `Qwen3.5-397B-A17B`）命令

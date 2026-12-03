@@ -169,17 +169,19 @@ def plot_ab(d: dict) -> plt.Figure:
     fig = plt.figure(figsize=(FIG_W, FIG_H_AB), facecolor="white")
     gs = fig.add_gridspec(
         1, 2, width_ratios=[1.0, 1.0],
-        left=0.110, right=0.985, top=0.86, bottom=0.40, wspace=0.13,
+        left=0.110, right=0.985, top=0.86, bottom=0.46, wspace=0.13,
     )
     x = np.arange(4)
     bw = 0.60
 
     # ---- (a) Rollout HBM: show the FULL 95 GiB ----
     # The 0.70 line is ONLY the SGLang *static-pool* cap (weights + resident +
-    # comm leak + KV cache).  Above it sits an uncapped DYNAMIC region
-    # (activations / temporary buffers / NCCL-DeepEP comm) that may consume up to
-    # the remaining ~30%.  Ending the axis at 66.5 GiB wrongly implies that
-    # "rollout uses 0.70 x HBM in total" -- hence the explicit full-HBM view.
+    # TRAIN comm-pool leak + KV cache).  The comm-pool leak (red) IS INSIDE the
+    # static pool: it is the train-side NCCL/DeepEP buffer (~4.9 GiB) that
+    # No-Offload fails to release, stealing KV. VCommPool pauses it -> leak=0
+    # -> KV grows by the same amount. That is the entire gain mechanism.
+    # Only activations / temporary buffers live in the uncapped ~30% above.
+    # Ending the axis at 66.5 GiB wrongly implies "rollout uses only 0.70 x HBM".
     ax1 = fig.add_subplot(gs[0, 0])
     y_base_a, y_break_a = 50.0, 51.2
     # static pool: capped at 0.70 x HBM
@@ -190,16 +192,17 @@ def plot_ab(d: dict) -> plt.Figure:
             edgecolor="#52657A", linewidth=0.9, label="Resident")
     b0 = b0 + d["roll_resident"]
     ax1.bar(x, d["roll_leak"], bw, bottom=b0, color=C_LEAK_A,
-            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Comm Leak (inf)")
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Train comm pool (leaked in rollout)")
     b0 = b0 + d["roll_leak"]
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
             edgecolor="#0B5345", linewidth=1.05, label="KV Cache")
     b0 = b0 + d["roll_avail_kv"]          # == roll_static_cap (0.70 x HBM)
-    # dynamic region: NOT covered by 0.70, can use up to the remaining ~30%
+    # dynamic region: NOT covered by 0.70 -- activations / temporary buffers only.
+    # The comm pools are STATIC (they live in the red/orange leak segments), NOT here.
     dyn_h = d["total_hbm"] - d["roll_static_cap"]
     ax1.bar(x, dyn_h, bw, bottom=b0, color="#E3EAF1",
             edgecolor="#7C8DA0", linewidth=0.9, linestyle="--", hatch="///",
-            label="Dynamic <=30% (act/tmp/comm)")
+            label="Dynamic <=30% (activations/temp)")
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
@@ -234,10 +237,10 @@ def plot_ab(d: dict) -> plt.Figure:
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights+Opt")
     t0 = d["trn_wt_opt_grad"].copy()
     ax2.bar(x, d["trn_active_comm"], bw, bottom=t0, color=C_RT,
-            edgecolor="#3E5063", linewidth=1.0, label="Train Comm")
+            edgecolor="#3E5063", linewidth=1.0, label="Train comm pool (active)")
     t0 = t0 + d["trn_active_comm"]
     ax2.bar(x, d["trn_leak_roll"], bw, bottom=t0, color=C_LEAK_B,
-            edgecolor="#9A3412", linewidth=1.0, hatch="//", label="Comm Leak (trn)")
+            edgecolor="#9A3412", linewidth=1.0, hatch="//", label="Roll comm pool (leaked in train)")
     t0 = t0 + d["trn_leak_roll"]
     ax2.bar(x, d["trn_avail_act"], bw, bottom=t0, color=C_ACT_HI,
             edgecolor="#1E3A8A", linewidth=1.05, label="Act. Pool")
@@ -269,14 +272,14 @@ def plot_ab(d: dict) -> plt.Figure:
     ax2.set_title("(b) Train HBM", pad=8)
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
 
-    # One shared legend across both panels (10 entries) in two rows so nothing overlaps.
+    # One shared legend across both panels (10 entries) in three rows.
     handles, labels = ax1.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     handles += h2
     labels += l2
-    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.005), ncol=5,
-               frameon=False, columnspacing=0.9, handlelength=1.05, handletextpad=0.35,
-               fontsize=10.6)
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.005), ncol=3,
+               frameon=False, columnspacing=1.1, handlelength=1.05, handletextpad=0.4,
+               fontsize=9.6)
     return fig
 
 

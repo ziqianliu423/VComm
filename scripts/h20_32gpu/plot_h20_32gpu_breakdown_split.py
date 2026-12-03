@@ -112,15 +112,23 @@ def load_data(jsonl: Path) -> dict:
     def _mean_step(r, field: str) -> float:
         return float(statistics.mean(s[field] for s in r["raw_steps"]))
 
+    # (a) Rollout: use the REAL per-GPU weight copy recorded in mem_ref. The old code
+    # back-computed "weights" as roll_static_cap - leak - kv, which silently folded the
+    # communication leak and other resident state into the Weights segment (58.2 GiB vs
+    # the measured 56.86 GiB).
+    roll_weights = np.array([float(r["mem_ref"]["rollout_weights_gib"]) for r in rows])
     roll_leak = np.array([_mean_step(r, "leak_nccl_inf") + _mean_step(r, "leak_ep_inf") for r in rows])
     roll_avail_kv = np.array([_mean_step(r, "avail_kv_gib") for r in rows])
-    roll_wt_plus_ctx = roll_static_cap - roll_leak - roll_avail_kv
+    roll_resident = np.maximum(0.0, roll_static_cap - roll_weights - roll_leak - roll_avail_kv)
 
-    trn_wt_opt_grad = np.array([66.27, 66.27, 66.27, 66.27])
+    # (b) Train: every segment must come from the JSONL measurements. The old hardcoded
+    # 66.27 GiB weight+optimizer and the 95-GiB-residual "train comm" (7.3 GiB) did not
+    # match the measured 55.45 GiB / 4.89 GiB and inflated the whole stack by ~13 GiB.
+    trn_wt_opt_grad = np.array([float(r["mem_ref"]["train_weights_opt_gib"]) for r in rows])
+    trn_active_comm = np.array([float(r["mem_ref"]["train_active_comm_gib"]) for r in rows])
     trn_leak_roll = np.array([_mean_step(r, "leak_nccl_trn") + _mean_step(r, "leak_ep_trn") for r in rows])
     trn_avail_act = np.array([_mean_step(r, "avail_act_gib") for r in rows])
-    trn_frag_res = trn_avail_act * (0.12 / 0.88)
-    trn_active_comm = np.maximum(4.5, total_hbm - trn_wt_opt_grad - trn_leak_roll - trn_avail_act - trn_frag_res)
+    trn_reserved = np.maximum(0.0, total_hbm - trn_wt_opt_grad - trn_active_comm - trn_leak_roll - trn_avail_act)
 
     t_rollout = np.array([float(r["t_rollout_s"]) for r in rows])
     t_train_ws = np.array([float(r["t_train_s"]) + float(r["t_weight_sync_s"]) for r in rows])
@@ -139,9 +147,10 @@ def load_data(jsonl: Path) -> dict:
 
     return dict(
         total_hbm=total_hbm, roll_static_cap=roll_static_cap,
-        roll_leak=roll_leak, roll_avail_kv=roll_avail_kv, roll_wt_plus_ctx=roll_wt_plus_ctx,
+        roll_weights=roll_weights, roll_leak=roll_leak, roll_avail_kv=roll_avail_kv,
+        roll_resident=roll_resident,
         trn_wt_opt_grad=trn_wt_opt_grad, trn_avail_act=trn_avail_act,
-        trn_leak_roll=trn_leak_roll, trn_active_comm=trn_active_comm,
+        trn_leak_roll=trn_leak_roll, trn_active_comm=trn_active_comm, trn_reserved=trn_reserved,
         t_rollout=t_rollout, t_train_ws=t_train_ws, t_sw_vmm=t_sw_vmm,
         t_td_destroy_boot=t_td_destroy_boot, t_td_qp_mr=t_td_qp_mr,
         t_graph_recap=t_graph_recap, t_total=t_total,
@@ -154,50 +163,73 @@ def plot_ab(d: dict) -> plt.Figure:
     C_WT, C_RT = "#DCE4EC", "#879BB0"
     C_LEAK_A, C_LEAK_B = "#DC5353", "#E47E42"
     C_KV_GOOD, C_ACT_HI = "#19967B", "#2F72B8"
+    C_RESID = "#B9C3CE"   # non-rollout resident state inside the 0.70 static pool
+    C_FREE = "#E8EDF2"    # unallocated / reserved HBM below the 95 GiB cap
 
     fig = plt.figure(figsize=(FIG_W, FIG_H_AB), facecolor="white")
     gs = fig.add_gridspec(
         1, 2, width_ratios=[1.0, 1.0],
-        left=0.110, right=0.985, top=0.86, bottom=0.34, wspace=0.13,
+        left=0.110, right=0.985, top=0.86, bottom=0.40, wspace=0.13,
     )
     x = np.arange(4)
     bw = 0.60
 
-    # ---- (a) Rollout Static Pool ----
+    # ---- (a) Rollout HBM: show the FULL 95 GiB ----
+    # The 0.70 line is ONLY the SGLang *static-pool* cap (weights + resident +
+    # comm leak + KV cache).  Above it sits an uncapped DYNAMIC region
+    # (activations / temporary buffers / NCCL-DeepEP comm) that may consume up to
+    # the remaining ~30%.  Ending the axis at 66.5 GiB wrongly implies that
+    # "rollout uses 0.70 x HBM in total" -- hence the explicit full-HBM view.
     ax1 = fig.add_subplot(gs[0, 0])
-    y_base_a, y_break_a = 51.8, 53.3
-    ax1.bar(x, d["roll_wt_plus_ctx"] - y_base_a, bw, bottom=y_base_a,
+    y_base_a, y_break_a = 50.0, 51.2
+    # static pool: capped at 0.70 x HBM
+    ax1.bar(x, d["roll_weights"] - y_base_a, bw, bottom=y_base_a,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights")
-    b0 = d["roll_wt_plus_ctx"].copy()
+    b0 = d["roll_weights"].copy()
+    ax1.bar(x, d["roll_resident"], bw, bottom=b0, color=C_RESID,
+            edgecolor="#52657A", linewidth=0.9, label="Resident")
+    b0 = b0 + d["roll_resident"]
     ax1.bar(x, d["roll_leak"], bw, bottom=b0, color=C_LEAK_A,
-            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Comm Leak")
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Comm Leak (inf)")
     b0 = b0 + d["roll_leak"]
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
             edgecolor="#0B5345", linewidth=1.05, label="KV Cache")
+    b0 = b0 + d["roll_avail_kv"]          # == roll_static_cap (0.70 x HBM)
+    # dynamic region: NOT covered by 0.70, can use up to the remaining ~30%
+    dyn_h = d["total_hbm"] - d["roll_static_cap"]
+    ax1.bar(x, dyn_h, bw, bottom=b0, color="#E3EAF1",
+            edgecolor="#7C8DA0", linewidth=0.9, linestyle="--", hatch="///",
+            label="Dynamic <=30% (act/tmp/comm)")
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
-    annotate_stack(ax1, x, y_base_a + (d["roll_wt_plus_ctx"] - y_base_a) / 2.0,
-                   d["roll_wt_plus_ctx"], d["roll_wt_plus_ctx"] - y_base_a, "#334155", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_wt_plus_ctx"] + d["roll_leak"] / 2.0,
+    annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
+                   d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] / 2.0,
+                   d["roll_resident"], d["roll_resident"], "#334155", fontsize=10.5, min_h=1.0,
+                   fmt="{:.1f}")
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] + d["roll_leak"] / 2.0,
                    d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_wt_plus_ctx"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
                    d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
+    for xi in x:
+        ax1.text(xi, d["roll_static_cap"] + dyn_h * 0.50, "<=30%",
+                 ha="center", va="center", fontsize=11.5, fontweight="bold",
+                 color="#64748B", zorder=10)
     ax1.axhline(d["roll_static_cap"], color="#C81E1E", linestyle="--", linewidth=1.3)
-    ax1.text(3.42, d["roll_static_cap"] + 0.25, "0.7×HBM (66.5G)",
-             ha="right", va="bottom", fontsize=12.0, fontweight="bold", color="#C81E1E")
-    ax1.set_ylim(y_base_a, 68.3)
-    ax1.set_yticks([y_base_a, 56, 61, 66.5])
-    ax1.set_yticklabels(["0", "56", "61", "66.5"])
+    ax1.axhline(d["total_hbm"], color="#C81E1E", linestyle="--", linewidth=1.3)
+    ax1.text(3.44, d["total_hbm"] + 0.35, "HBM Cap (95G)",
+             ha="right", va="bottom", fontsize=11.5, fontweight="bold", color="#C81E1E")
+    ax1.set_ylim(y_base_a, 98.8)
+    ax1.set_yticks([y_base_a, 56, 66.5, 95])
+    ax1.set_yticklabels(["0", "56", "66.5", "95"])
     ax1.set_xticks(x)
     ax1.set_xticklabels(schemes_x)
     ax1.set_ylabel("HBM (GiB)")
-    ax1.set_title("(a) Rollout Static Pool", pad=8)
-    ax1.legend(loc="upper center", bbox_to_anchor=(0.50, -0.28), ncol=3, frameon=False,
-               columnspacing=0.75, handlelength=1.15, handletextpad=0.3)
+    ax1.set_title("(a) Rollout: 0.70 = static only", pad=8)
     ax1.grid(axis="y", linestyle=":", alpha=0.45)
 
     # ---- (b) Train HBM ----
     ax2 = fig.add_subplot(gs[0, 1])
-    y_base_b, y_break_b = 54.0, 57.8
+    y_base_b, y_break_b = 45.0, 47.0  # break inside Weights+Opt (now measured 55.45 GiB)
     ax2.bar(x, d["trn_wt_opt_grad"] - y_base_b, bw, bottom=y_base_b,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights+Opt")
     t0 = d["trn_wt_opt_grad"].copy()
@@ -205,19 +237,27 @@ def plot_ab(d: dict) -> plt.Figure:
             edgecolor="#3E5063", linewidth=1.0, label="Train Comm")
     t0 = t0 + d["trn_active_comm"]
     ax2.bar(x, d["trn_leak_roll"], bw, bottom=t0, color=C_LEAK_B,
-            edgecolor="#9A3412", linewidth=1.0, hatch="//", label="Comm Leak")
+            edgecolor="#9A3412", linewidth=1.0, hatch="//", label="Comm Leak (trn)")
     t0 = t0 + d["trn_leak_roll"]
     ax2.bar(x, d["trn_avail_act"], bw, bottom=t0, color=C_ACT_HI,
             edgecolor="#1E3A8A", linewidth=1.05, label="Act. Pool")
-    draw_broken_bars_and_axis(ax2, x, bw, y_break_b, gap_h=1.18, tilt=0.55)
-    annotate_stack(ax2, x, y_base_b + (d["trn_wt_opt_grad"] - y_base_b) / 2.0,
-                   d["trn_wt_opt_grad"], d["trn_wt_opt_grad"] - y_base_b, "#334155", fontsize=12.0)
+    t0 = t0 + d["trn_avail_act"]
+    ax2.bar(x, d["trn_reserved"], bw, bottom=t0, color=C_FREE,
+            edgecolor="#9AA7B4", linewidth=0.9, label="Reserved")
+    draw_broken_bars_and_axis(ax2, x, bw, y_break_b, gap_h=0.45, tilt=0.22)
+    # Weights+Opt is a short segment above the broken axis; place its label near the
+    # top of the segment so the slanted break marker never covers the number.
+    annotate_stack(ax2, x, (y_base_b + d["trn_wt_opt_grad"]) / 2.0 + 1.2,
+                   d["trn_wt_opt_grad"], d["trn_wt_opt_grad"] - y_base_b, "#334155", fontsize=12.5)
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] / 2.0,
                    d["trn_active_comm"], d["trn_active_comm"], "white", fontsize=12.0)
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_leak_roll"] / 2.0,
                    d["trn_leak_roll"], d["trn_leak_roll"], "white", fontsize=12.0)
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_leak_roll"] + d["trn_avail_act"] / 2.0,
                    d["trn_avail_act"], d["trn_avail_act"], "white", fontsize=12.0)
+    annotate_stack(ax2, x, t0 + d["trn_reserved"] / 2.0,
+                   d["trn_reserved"], d["trn_reserved"], "#475569", fontsize=10.5, min_h=2.0,
+                   fmt="{:.1f}")
     ax2.axhline(d["total_hbm"], color="#C81E1E", linestyle="--", linewidth=1.3)
     ax2.text(3.42, d["total_hbm"] + 0.35, "HBM Cap (95G)",
              ha="right", va="bottom", fontsize=12.0, fontweight="bold", color="#C81E1E")
@@ -227,9 +267,16 @@ def plot_ab(d: dict) -> plt.Figure:
     ax2.set_xticks(x)
     ax2.set_xticklabels(schemes_x)
     ax2.set_title("(b) Train HBM", pad=8)
-    ax2.legend(loc="upper center", bbox_to_anchor=(0.50, -0.28), ncol=2, frameon=False,
-               columnspacing=0.9, handlelength=1.15, handletextpad=0.35)
     ax2.grid(axis="y", linestyle=":", alpha=0.45)
+
+    # One shared legend across both panels (10 entries) in two rows so nothing overlaps.
+    handles, labels = ax1.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    handles += h2
+    labels += l2
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.005), ncol=5,
+               frameon=False, columnspacing=0.9, handlelength=1.05, handletextpad=0.35,
+               fontsize=10.6)
     return fig
 
 

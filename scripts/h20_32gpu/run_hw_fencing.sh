@@ -3,13 +3,9 @@
 # VComm ConnectX-7 Hardware Sleep Fencing Experiment Launcher
 # (`scripts/h20_32gpu/run_hw_fencing.sh`)
 #
-# Runs `benchmarks/h20_32gpu/eval_hw_fencing.cu` across Node 0 (Victim/Target
-# GPU + 8-GPU Node Scalability) and Node 1 (8-QP GPUDirect RDMA Initiator):
-#   - Exp 1: In-flight & stray one-sided RDMA Write isolation (`Sw_LocalTable`,
-#            `Sw_RPC_Coop`, `Sw_RPC_SkewedPeer`, `Kernel_DirectDereg`,
-#            `VComm_IMKey_LocalInv`) + Rollout KV Cache Canary check + Resume
-#   - Exp 2: Sub-microsecond RDMA-calibrated transition timeline [-60, +800 us]
-#   - Exp 3: 1-GPU & 8-GPU concurrent M={1,4,16,64} fencing scalability
+# Runs `benchmarks/h20_32gpu/eval_hw_fencing.cu` across Node 0 (Victim GPU)
+# and Node 1 (8-QP GPUDirect RDMA Initiator) to produce ONE decisive figure
+# (`fig_hw_fencing.{pdf,png}`) tracing remote DMA cutoff across Suspend (t = 0).
 #
 # One-liner on Node 0 (when 4-node Ray cluster is online, zero SSH required):
 #   SYNC_GIT=1 REUSE_RAY=1 bash scripts/h20_32gpu/run_32gpu_all.sh master fencing
@@ -130,7 +126,7 @@ GID_INDEX="${NCCL_IB_GID_INDEX:-${DET_GID}}"
 export NCCL_IB_TC="${NCCL_IB_TC:-160}"
 
 FENCE_PORT="${FENCE_PORT:-29810}"
-FENCE_TRIALS="${FENCE_TRIALS:-16}"
+FENCE_TRIALS="${FENCE_TRIALS:-20}"
 FENCE_HEAP_MB="${FENCE_HEAP_MB:-64}"
 
 export VCOMM_OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
@@ -155,19 +151,19 @@ fi
 echo "[NodeRank=${NODE_RANK}] Launching: ${CMD_ARGS[*]}"
 if [ "${NODE_RANK}" = "0" ]; then
   env -u LD_PRELOAD "${CMD_ARGS[@]}" | tee "${LOG_DIR}/hw_fencing_rank0.log"
-  for csv_name in hw_fencing_summary.csv hw_fencing_timeline.csv hw_fencing_scalability.csv; do
+  for csv_name in hw_fencing_summary.csv hw_fencing_timeline.csv; do
     if [ -f "${RES_DIR}/${csv_name}" ]; then
       cp -f "${RES_DIR}/${csv_name}" "${REPO_ROOT}/paper_eval/${csv_name}"
     fi
   done
   if [ -f "${REPO_ROOT}/paper_eval/plot_hw_fencing.py" ]; then
-    echo "[NodeRank=0] Generating publication PDF/PNG figures via paper_eval/plot_hw_fencing.py ..."
+    echo "[NodeRank=0] Generating single-panel figure fig_hw_fencing.{pdf,png} ..."
     python3 "${REPO_ROOT}/paper_eval/plot_hw_fencing.py" \
       --input-dir "${RES_DIR}" \
       --out-dir "${RES_DIR}" || true
     for ext in pdf png; do
-      if [ -f "${RES_DIR}/fig_hw_fencing_32gpu.${ext}" ]; then
-        cp -f "${RES_DIR}/fig_hw_fencing_32gpu.${ext}" "${REPO_ROOT}/paper_eval/figures/fig_hw_fencing_32gpu.${ext}"
+      if [ -f "${RES_DIR}/fig_hw_fencing.${ext}" ]; then
+        cp -f "${RES_DIR}/fig_hw_fencing.${ext}" "${REPO_ROOT}/paper_eval/figures/fig_hw_fencing.${ext}"
       fi
     done
   fi

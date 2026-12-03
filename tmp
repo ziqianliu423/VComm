@@ -1,31 +1,10 @@
-=== [VComm Zero-SSH Master] Listening on 29.191.137.55:29600 (Expecting 4 nodes: NODE_RANK 0..3) ===
-Please manually start the worker script on the remaining machines:
-[Machine 1] MASTER_IP=29.191.137.55 NODE_RANK=1 bash scripts/h20_32gpu/start_worker.sh
-[Machine 2] MASTER_IP=29.191.137.55 NODE_RANK=2 bash scripts/h20_32gpu/start_worker.sh
-[Machine 3] MASTER_IP=29.191.137.55 NODE_RANK=3 bash scripts/h20_32gpu/start_worker.sh
-[Connected NODE_RANK=1] host=TENCENT64.site ip=29.181.210.158 gpus=8x NVIDIA H20 (96GB) nics=8 (RoCEv2)
-[Connected NODE_RANK=3] host=TENCENT64.site ip=29.181.208.29 gpus=8x NVIDIA H20 (96GB) nics=8 (RoCEv2)
-[Connected NODE_RANK=2] host=TENCENT64.site ip=29.191.138.209 gpus=8x NVIDIA H20 (96GB) nics=8 (RoCEv2)
-... Connected: [1, 2, 3] | Still waiting for NODE_RANK: [0]
-Detected Host=TENCENT64.site (29.191.137.55) | GPUs=8x NVIDIA H20 (96GB) | NICs=8 (RoCEv2, GID=3) | IPC=POSIX_FD
-[Worker 0] Connected to Master 29.191.137.55:29600. Waiting for benchmark tasks...
-[Connected NODE_RANK=0] host=TENCENT64.site ip=29.191.137.55 gpus=8x NVIDIA H20 (96GB) nics=8 (RoCEv2)
-=== All 4 nodes connected! Total Cluster GPUs = 32 ===
-=== [Prep] Checking / auto-building VComm stack & Upstream NCCL 2.32.7 across all nodes ===
-[Worker 0] >>> Executing [prep_baselines] ...
-[Worker 0] <<< Finished [prep_baselines] rc=0 elapsed=0.15s
-[Node 0] rc=0 [Auto-Build] VComm & Baselines ready on TENCENT64.site
-[Node 1] rc=0 [Auto-Build] VComm & Baselines ready on TENCENT64.site
-[Node 2] rc=0 [Auto-Build] VComm & Baselines ready on TENCENT64.site
-[Node 3] rc=0 [Auto-Build] VComm & Baselines ready on TENCENT64.site
 ================================================================================================================================================
-=== [4-MEMORY-TYPE RECLAMATION SUMMARY] Cluster: 4x8 = 32 H20 GPUs () ===
+=== [4-MEMORY-TYPE RECLAMATION SUMMARY] Cluster: 4x8 = 32 H20 GPUs (Upstream_NCCL_232 vs VComm) ===
 ------------------------------------------------------------------------------------------------------------------------------------------------
 MemoryType    | System            | GPUs | Active(MB) | Reclaim(MB) | Cluster(GiB) |   Recl% |  Leak(MB) | Suspend(ms) | Resume(ms) |  Total(ms) | Status
 ------------------------------------------------------------------------------------------------------------------------------------------------
+DeepEP_V2     | Upstream_NCCL_232 |   32 |     3996.0 |        26.0 |         0.81 |   0.65% |    3970.0 |        4.00 |       0.62 |       4.62 | PASS
+DeepEP_V2     | VComm             |   32 |     3913.9 |      3134.0 |        97.94 |  80.07% |     779.9 |      172.29 |    1888.54 |    2060.83 | PASS
 ================================================================================================================================================
 --- [VComm vs Baseline Head-to-Head Takeaways] ---
-=== [SAVED] CSV  -> /root/workspace/vcomm_eval_out/results/mem_types_amem_vs_vcomm_4n32g.csv ===
-=== [SAVED] JSON -> /root/workspace/vcomm_eval_out/results/mem_types_amem_vs_vcomm_4n32g.json ===
-[Worker 0] Master completed session.
-[H20 29.191.137.55] ~/workspace/VComm#  
+* DeepEP_V2   : Sleep Leaked 3970.0 -> 779.9 MB/GPU | Total Freed vs Baseline 26.0 -> 3216.0 MB/GPU (+82.0 MB Opt1 upfront) | Switch 4.62 -> 2060.83 ms (0.00x faster)

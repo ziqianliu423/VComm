@@ -83,9 +83,9 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    fig, ax = plt.subplots(figsize=(5.4, 2.7), dpi=300, facecolor="white")
-    # Legend moves inside the axes, so the plotting area can use the full height.
-    fig.subplots_adjust(left=0.13, right=0.98, bottom=0.14, top=0.98)
+    fig, ax = plt.subplots(figsize=(5.4, 2.9), dpi=300, facecolor="white")
+    # Same canvas/margins as the 4-model figure so both figures match in LaTeX.
+    fig.subplots_adjust(left=0.13, right=0.98, bottom=0.20, top=0.97)
 
     x = np.arange(len(XLABELS))
     bar_w = 0.185
@@ -104,9 +104,10 @@ def main() -> None:
                     fontsize=9.0, fontweight="bold", color=DARKS[i], zorder=4,
                 )
 
-    ax.set_ylim(0, 930000)
-    ax.set_yticks([0, 200000, 400000, 600000, 800000])
-    ax.set_yticklabels(["0", "200k", "400k", "600k", "800k"])
+    # Leave headroom above the tallest bar for the one-row top legend.
+    ax.set_ylim(0, 1120000)
+    ax.set_yticks([0, 200000, 400000, 600000, 800000, 1000000])
+    ax.set_yticklabels(["0", "200k", "400k", "600k", "800k", "1.0M"])
     ax.set_xlim(-0.58, len(XLABELS) - 1 + 0.58)
     ax.set_xticks(x)
     ax.set_xticklabels(XLABELS)
@@ -117,11 +118,11 @@ def main() -> None:
         Patch(facecolor=COLORS[i], edgecolor=DARKS[i], lw=0.9, label=LABELS[i])
         for i in range(len(SCHEMES))
     ]
-    # Legend inside the plot, lower-right, slightly nudged; larger font.
+    # One-row legend inside the plot, just above the tallest bar.
     ax.legend(
-        handles=legend_handles, loc="lower right", bbox_to_anchor=(0.985, 0.03),
-        ncol=2, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-        columnspacing=0.8, handlelength=1.1, borderpad=0.3, fontsize=10.0,
+        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
+        ncol=4, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
+        columnspacing=0.9, handlelength=1.1, borderpad=0.22, fontsize=9.6,
     )
 
     for ext in ("pdf", "png"):

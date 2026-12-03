@@ -78,8 +78,9 @@ print("model | " + " | ".join(schemes))
 for model, row in zip(models, ratio):
     print(model + " | " + " | ".join(f"{v:.2f}x" for v in row))
 
-fig, ax = plt.subplots(figsize=(5.4, 3.0), dpi=300, facecolor="white")
-fig.subplots_adjust(left=0.12, right=0.98, bottom=0.20, top=0.72)
+fig, ax = plt.subplots(figsize=(5.4, 2.9), dpi=300, facecolor="white")
+# Same canvas/margins as the 122B three-settings figure so both match in LaTeX.
+fig.subplots_adjust(left=0.12, right=0.98, bottom=0.20, top=0.97)
 
 x = np.arange(len(models))
 bar_w = 0.175
@@ -117,10 +118,11 @@ legend_handles = [
     Patch(facecolor=C_VCOMM, edgecolor=C_VCOMM_DARK, lw=0.9, label="VComm-Fast"),
     Line2D([0], [0], color="#7F8C8D", linestyle="--", lw=1.1, label="1.0× baseline"),
 ]
-fig.legend(
-    handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.68),
+# Two-row legend inside the plot top, just above the tallest bar; no slack.
+ax.legend(
+    handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
     ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-    columnspacing=0.65, handlelength=1.1, borderpad=0.22,
+    columnspacing=0.65, handlelength=1.1, borderpad=0.22, fontsize=8.6,
 )
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)

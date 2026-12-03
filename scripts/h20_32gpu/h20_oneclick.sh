@@ -1098,7 +1098,14 @@ PY
         if [ "${CUR_MAX_RESP}" != "32768" ] || [ "${CUR_PROMPTS}" != "128" ]; then
           CUR_CTX_TAG="_ctx${CUR_MAX_RESP}_p${CUR_PROMPTS}"
         fi
-        CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}${CUR_CTX_TAG}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
+        # Keep the default (single parallel topology) filenames intact; when sweeping
+        # train TP/PP/EP via PARALLEL_OVERRIDE, tag both the JSONL and the raw log so
+        # different topologies never overwrite the baseline or each other.
+        CUR_PAR_TAG=""
+        if [ -n "${PARALLEL_OVERRIDE:-}" ]; then
+          CUR_PAR_TAG="_$(echo "${PARALLEL_OVERRIDE}" | tr ',' '_' | tr -d ' ')"
+        fi
+        CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}${CUR_CTX_TAG}${CUR_PAR_TAG}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
         if [ "${RESET_E2E:-0}" = "1" ]; then
           rm -f "${CUR_E2E_LOG}"
         fi
@@ -1109,7 +1116,7 @@ PY
 
         for SCHEME in ${E2E_SCHEMES}; do
           PORT_BASE=$(( PORT_BASE + 10 ))
-          RAW_RUN_LOG="${OUT_DIR}/logs/scale_${CUR_ARCH}_${SCHEME}_${NUM_NODES}x${GPUS_PER_NODE}.log"
+          RAW_RUN_LOG="${OUT_DIR}/logs/scale_${CUR_ARCH}_${SCHEME}${CUR_PAR_TAG}_${NUM_NODES}x${GPUS_PER_NODE}.log"
           echo "  -> [${CUR_MODEL}] Running ${SCHEME} ..."
           if [ "${SCALE_VERBOSE:-0}" = "1" ]; then
             python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \

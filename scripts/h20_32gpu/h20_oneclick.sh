@@ -1088,7 +1088,17 @@ PY
           exit 2
         fi
         IFS='|' read -r CUR_ARCH CUR_RTP CUR_MAX_RESP CUR_PROMPTS <<< "${CUR_LINE}"
-        CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
+        # One-off workload sweeps (e.g. 8K/64K ctx ablation) override the registered 32K default.
+        if [ -n "${SCALE_MAX_RESP_LEN:-}" ]; then
+          CUR_MAX_RESP="${SCALE_MAX_RESP_LEN}"
+        fi
+        # Keep the default 32K filename intact; add a ctx suffix for any other workload so an
+        # ablation run never overwrites the archived baseline JSONL.
+        CUR_CTX_TAG=""
+        if [ "${CUR_MAX_RESP}" != "32768" ] || [ "${CUR_PROMPTS}" != "128" ]; then
+          CUR_CTX_TAG="_ctx${CUR_MAX_RESP}_p${CUR_PROMPTS}"
+        fi
+        CUR_E2E_LOG="${OUT_DIR}/results/h20_e2e_compare_${CUR_ARCH}${CUR_CTX_TAG}_${NUM_NODES}x${GPUS_PER_NODE}.jsonl"
         if [ "${RESET_E2E:-0}" = "1" ]; then
           rm -f "${CUR_E2E_LOG}"
         fi

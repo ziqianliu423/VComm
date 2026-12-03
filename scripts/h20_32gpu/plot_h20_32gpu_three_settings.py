@@ -83,17 +83,25 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    fig, ax = plt.subplots(figsize=(5.4, 3.1), dpi=300, facecolor="white")
-    fig.subplots_adjust(left=0.155, right=0.98, bottom=0.22, top=0.73)
+    fig, ax = plt.subplots(figsize=(5.4, 2.7), dpi=300, facecolor="white")
+    fig.subplots_adjust(left=0.13, right=0.98, bottom=0.14, top=0.80)
 
     x = np.arange(len(XLABELS))
     bar_w = 0.185
+    vcomm_gain = TOKS[:, 3] / TOKS[:, 0]
     for i in range(len(SCHEMES)):
         vals = TOKS[:, i]
         ax.bar(
             x + (i - 1.5) * bar_w, vals, width=bar_w,
             color=COLORS[i], edgecolor=DARKS[i], linewidth=0.9, zorder=3,
         )
+        if i == len(SCHEMES) - 1:
+            for j, v in enumerate(vals):
+                ax.text(
+                    x[j] + (i - 1.5) * bar_w, v + 14000,
+                    f"{vcomm_gain[j]:.2f}x", ha="center", va="bottom",
+                    fontsize=9.0, fontweight="bold", color=DARKS[i], zorder=4,
+                )
 
     ax.set_ylim(0, 1010000)
     ax.set_yticks([0, 200000, 400000, 600000, 800000])
@@ -109,14 +117,16 @@ def main() -> None:
         for i in range(len(SCHEMES))
     ]
     fig.legend(
-        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.96),
-        ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-        columnspacing=0.65, handlelength=1.1, borderpad=0.22,
+        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.83),
+        ncol=4, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
+        columnspacing=0.9, handlelength=1.1, borderpad=0.18,
     )
 
     for ext in ("pdf", "png"):
         out_p = args.out_dir / f"fig_h20_32gpu_qwen35_122b_three_settings.{ext}"
-        fig.savefig(out_p)
+        # Tight bbox removes the surrounding whitespace; keep a tiny pad so the
+        # ylabel and legend frame are never clipped.
+        fig.savefig(out_p, bbox_inches="tight", pad_inches=0.03)
         print(f"Saved: {out_p}")
     plt.close(fig)
 

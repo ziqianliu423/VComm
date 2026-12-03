@@ -39,17 +39,19 @@ C_TEARDOWN_DARK = "#A85030"
 C_VCOMM = "#8A6BB6"
 C_VCOMM_DARK = "#5E4585"
 
+# IDENTICAL to paper_eval/plot_e2e_normalized_4models.py so both figures render
+# at the same glyph/bar scale when inserted at the same LaTeX width.
 plt.rcParams.update({
     "font.family": "sans-serif",
     "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
     "font.size": 12.4,
     "axes.titlesize": 10.8,
     "axes.titleweight": "bold",
-    "axes.labelsize": 10.5,
+    "axes.labelsize": 11.6,
     "axes.labelweight": "bold",
     "xtick.labelsize": 9.6,
     "ytick.labelsize": 10.4,
-    "legend.fontsize": 8.6,
+    "legend.fontsize": 10.6,
     "axes.linewidth": 1.05,
     "xtick.major.width": 0.95,
     "ytick.major.width": 0.95,
@@ -84,8 +86,9 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     fig, ax = plt.subplots(figsize=(5.4, 2.9), dpi=300, facecolor="white")
-    # Same canvas/margins as the 4-model figure so both figures match in LaTeX.
-    fig.subplots_adjust(left=0.13, right=0.98, bottom=0.20, top=0.97)
+    # IDENTICAL canvas/margins to the 4-model figure -> same pixel size and scale.
+    # left=0.16 fits the long ylabel; top=0.86 leaves room for the figure-level legend.
+    fig.subplots_adjust(left=0.16, right=0.98, bottom=0.20, top=0.86)
 
     x = np.arange(len(XLABELS))
     bar_w = 0.185
@@ -118,18 +121,18 @@ def main() -> None:
         Patch(facecolor=COLORS[i], edgecolor=DARKS[i], lw=0.9, label=LABELS[i])
         for i in range(len(SCHEMES))
     ]
-    # One-row legend inside the plot, just above the tallest bar.
-    ax.legend(
-        handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
+    # One-row figure-level legend at the top of the canvas (fully inside, never clipped).
+    fig.legend(
+        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.995),
         ncol=4, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-        columnspacing=0.9, handlelength=1.1, borderpad=0.22, fontsize=11.5,
+        columnspacing=0.65, handlelength=1.1, borderpad=0.22, fontsize=10.6,
     )
 
+    # NO tight bbox: fixed canvas guarantees both figures are exactly 1620x870
+    # px, so LaTeX `width=` insertion scales fonts/bars identically.
     for ext in ("pdf", "png"):
         out_p = args.out_dir / f"fig_h20_32gpu_qwen35_122b_three_settings.{ext}"
-        # Tight bbox removes the surrounding whitespace; keep a tiny pad so the
-        # ylabel and legend frame are never clipped.
-        fig.savefig(out_p, bbox_inches="tight", pad_inches=0.03)
+        fig.savefig(out_p)
         print(f"Saved: {out_p}")
     plt.close(fig)
 

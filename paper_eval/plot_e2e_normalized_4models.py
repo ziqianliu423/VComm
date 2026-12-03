@@ -79,8 +79,8 @@ for model, row in zip(models, ratio):
     print(model + " | " + " | ".join(f"{v:.2f}x" for v in row))
 
 fig, ax = plt.subplots(figsize=(5.4, 2.9), dpi=300, facecolor="white")
-# Same canvas/margins as the 122B three-settings figure so both match in LaTeX.
-fig.subplots_adjust(left=0.12, right=0.98, bottom=0.20, top=0.97)
+# IDENTICAL canvas/margins to the 122B three-settings figure -> same scale in LaTeX.
+fig.subplots_adjust(left=0.16, right=0.98, bottom=0.20, top=0.86)
 
 x = np.arange(len(models))
 bar_w = 0.175
@@ -100,7 +100,7 @@ for i in range(len(schemes)):
             )
 
 ax.axhline(1.0, color="#7F8C8D", linestyle="--", linewidth=1.1, zorder=2)
-ax.set_ylim(0, 2.08)
+ax.set_ylim(0, 2.15)  # headroom so the 2.0 tick clears the two-row legend
 ax.set_yticks([0, 0.5, 1.0, 1.5, 2.0])
 ax.set_xlim(-0.58, len(models) - 1 + 0.58)
 ax.set_xticks(x)
@@ -118,9 +118,9 @@ legend_handles = [
     Patch(facecolor=C_VCOMM, edgecolor=C_VCOMM_DARK, lw=0.9, label="VComm-Fast"),
     Line2D([0], [0], color="#7F8C8D", linestyle="--", lw=1.1, label="1.0× baseline"),
 ]
-# Two-row legend inside the plot top, just above the tallest bar; no slack.
-ax.legend(
-    handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 1.005),
+# Two-row figure-level legend at the top of the canvas (5 entries, fully inside).
+fig.legend(
+    handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.995),
     ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
     columnspacing=0.65, handlelength=1.1, borderpad=0.22, fontsize=10.6,
 )
@@ -128,7 +128,8 @@ ax.legend(
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 for ext in ("pdf", "png"):
     out_p = OUT_DIR / f"fig_e2e_normalized_4models.{ext}"
-    # Trim the surrounding whitespace; legend frame stays fully inside.
-    fig.savefig(out_p, bbox_inches="tight", pad_inches=0.03)
+    # NO tight bbox: fixed canvas guarantees both figures are exactly 1620x870
+    # px, so LaTeX `width=` insertion scales fonts/bars identically.
+    fig.savefig(out_p)
     print(f"Saved: {out_p}")
 plt.close(fig)

@@ -146,3 +146,18 @@ python3 benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py --dry-run --model-name Qwen
   --num-nodes 4 --master-addr 127.0.0.1
 python3 tests/test_profile_dryrun.py   # 批量校验 + HF 声明参数量一致性断言
 ```
+
+---
+
+## 6. S2（64K / TP2PP1EP32）breakdown 图
+
+- 数据文件：`h20_e2e_compare_qwen3_5_122b_a10b_ctx65536_p128_4x8.jsonl`（从会话记录中恢复归档，四方案齐全，`max_resp_len=65536`、`gen_tokens_per_iter=41191443`）。
+- 出图目录：`figures_ctx65536/`（与 32K 版 `figures/` 分开，避免覆盖）：
+  ```bash
+  python3 scripts/h20_32gpu/plot_h20_32gpu_breakdown_split.py \
+    --jsonl results/h20_32gpu/h20_e2e_compare_qwen3_5_122b_a10b_ctx65536_p128_4x8.jsonl \
+    --out-dir results/h20_32gpu/figures_ctx65536 --rollout-peak 81.77
+  ```
+- **峰值口径**：64K 没有独立 slime 瀑布流实测 rollout peak；沿用 32K 的 `81.77 GiB`。依据：`weights=56.86`、`mem_fraction_static=0.70` 不变，E2E 实测 KV quota 几乎相同（32K `3.44` vs 64K `3.40 GiB`），只是 `max_bs 8→4`、`waves 16→32`。`Activation+KV` 残差因此与 32K 版接近（`16.4/21.0/21.3/21.3`）。
+- S2 四类实测：pinned-in-rollout `4.94/0.29/0/0`、active comm `3.59`、pinned-in-train `3.6/3.6/0/0`；train 激活池 `15.6/15.6/19.1/18.9 GiB`。
+- 图 (c) x 轴改为自适应（S2 单轮 `99.0/98.9/76.1/55.2s`，32K 版上限 63s 会截断），右端预留 speedup 标注空间。

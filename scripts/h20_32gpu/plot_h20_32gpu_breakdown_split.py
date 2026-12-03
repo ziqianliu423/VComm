@@ -96,7 +96,7 @@ def annotate_stack(ax, x, centers, values, heights, color, fmt="{:.1f}", min_h=1
                 fontsize=fontsize, fontweight="bold", color=color, zorder=10)
 
 
-def load_data(jsonl: Path) -> dict:
+def load_data(jsonl: Path, rollout_peak_gib: float = 81.77) -> dict:
     by_scheme = {}
     for ln in jsonl.read_text(encoding="utf-8").splitlines():
         if ln.strip():
@@ -125,9 +125,10 @@ def load_data(jsonl: Path) -> dict:
     # Rollout peak HBM is NOT recorded in the E2E JSONL. Use the measured peak from
     # the companion slime waterfall (h20_slime_qwen3_5_122b_a10b_4x8.json,
     # avg_rollout_peak_hbm_gib=81.77, same model but a different TP/PP topology).
-    # The gap between that peak and the three measured components is labeled as
-    # "Runtime (act/graph/etc.)" -- a reference-scale residual, not E2E-measured.
-    ROLLOUT_PEAK_GIB = 81.77
+    # Because weights and mem_fraction_static=0.70 are unchanged across contexts,
+    # this peak is reused for both the 32K and 64K workloads; KV quota is nearly
+    # identical (3.44 vs 3.40 GiB), only max_bs/waves change.
+    ROLLOUT_PEAK_GIB = float(rollout_peak_gib)
     # Activation + KV cache absorbs both the metered KV quota and the runtime
     # residual (activations / CUDA Graph / real KV tensors). It is the only
     # bucket that is a residual: peak - weights - active comm - pinned comm.
@@ -358,7 +359,9 @@ def plot_c(d: dict) -> plt.Figure:
 
     ax3.set_yticks(y)
     ax3.set_yticklabels(schemes_y, fontweight="bold")
-    ax3.set_xlim(0, 63.0)
+    # Leave room for the "total (speedup)" text drawn just right of each bar.
+    x_right = float(np.ceil((max(d["t_total"]) + 25.0) / 10.0) * 10.0)
+    ax3.set_xlim(0, x_right)
     ax3.set_ylim(-0.55, 3.55)
     ax3.set_xlabel("Iteration Latency (s)")
     ax3.legend(loc="lower center", bbox_to_anchor=(0.50, 1.005), ncol=3, frameon=False,
@@ -373,10 +376,12 @@ def main() -> None:
                     default=REPO_ROOT / "results" / "h20_32gpu" / "h20_e2e_compare_qwen3_5_122b_a10b_4x8.jsonl")
     ap.add_argument("--out-dir", type=Path,
                     default=REPO_ROOT / "results" / "h20_32gpu" / "figures")
+    ap.add_argument("--rollout-peak", type=float, default=81.77,
+                    help="Reference rollout peak HBM (GiB) for the activation+KV residual bucket.")
     args = ap.parse_args()
 
     plt.rcParams.update(FONT_RC)  # identical typography for both figures
-    d = load_data(args.jsonl)
+    d = load_data(args.jsonl, rollout_peak_gib=args.rollout_peak)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     figs = {

@@ -100,8 +100,8 @@ for i in range(len(schemes)):
             )
 
 ax.axhline(1.0, color="#7F8C8D", linestyle="--", linewidth=1.1, zorder=2)
-ax.set_ylim(0, 2.15)  # headroom so the 2.0 tick clears the two-row legend
-ax.set_yticks([0, 0.5, 1.0, 1.5, 2.0])
+ax.set_ylim(0, 2.15)  # headroom for the top legend; 2.0 tick omitted on purpose
+ax.set_yticks([0, 0.5, 1.0, 1.5])
 ax.set_xlim(-0.58, len(models) - 1 + 0.58)
 ax.set_xticks(x)
 ax.set_xticklabels([

@@ -2,7 +2,7 @@
 """Qwen3.5-122B-A10B: E2E throughput across three settings (4x8 H20, 32 GPU).
 
 Paper style matching paper_eval/plot_e2e_normalized_4models.py:
-  - single-column 3.8 x 2.28 in (10:6), dpi=300, TrueType PDF fonts
+  - single-column 5.4 x 3.1 in, dpi=300, TrueType PDF fonts
   - DejaVu Sans, dotted y grid, no top/right spines
   - soft palette: baseline blue / NCCL teal / teardown coral / VComm violet
   - shared top legend in a light frame; NO suptitle, NO panel title
@@ -81,11 +81,11 @@ def main() -> None:
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    fig, ax = plt.subplots(figsize=(3.8, 2.45), dpi=300, facecolor="white")
-    fig.subplots_adjust(left=0.19, right=0.98, bottom=0.30, top=0.71)
+    fig, ax = plt.subplots(figsize=(5.4, 3.1), dpi=300, facecolor="white")
+    fig.subplots_adjust(left=0.12, right=0.98, bottom=0.24, top=0.73)
 
     x = np.arange(len(XLABELS))
-    bar_w = 0.165
+    bar_w = 0.185
     for i in range(len(SCHEMES)):
         vals = TOKS[:, i]
         ax.bar(

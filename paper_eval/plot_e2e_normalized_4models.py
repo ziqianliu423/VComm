@@ -2,7 +2,7 @@
 """Normalized e2e throughput vs. No-Offload for four MoE models (4x8 H20, 32 GPUs).
 
 Matches VComm/paper_eval plotting style, single-column paper layout:
-  - White LaTeX-ready canvas, 3.8 x 2.28 in (10:6), dpi=300, TrueType PDF fonts.
+  - White LaTeX-ready canvas, 5.4 x 3.0 in, dpi=300, TrueType PDF fonts.
   - DejaVu Sans, bold titles/labels/annotations, dotted y grid, no top/right spines.
   - Unified soft palette: baseline blue / NCCL teal / teardown coral / VComm violet.
   - Shared top legend (4 patches + baseline line); no in-axis badge or title.
@@ -78,11 +78,11 @@ print("model | " + " | ".join(schemes))
 for model, row in zip(models, ratio):
     print(model + " | " + " | ".join(f"{v:.2f}x" for v in row))
 
-fig, ax = plt.subplots(figsize=(3.8, 2.28), dpi=300, facecolor="white")
-fig.subplots_adjust(left=0.17, right=0.98, bottom=0.22, top=0.70)
+fig, ax = plt.subplots(figsize=(5.4, 3.0), dpi=300, facecolor="white")
+fig.subplots_adjust(left=0.12, right=0.98, bottom=0.20, top=0.72)
 
 x = np.arange(len(models))
-bar_w = 0.155
+bar_w = 0.175
 colors = [C_BASE, C_NCCL, C_TEARDOWN, C_VCOMM]
 darks = [C_BASE_DARK, C_NCCL_DARK, C_TEARDOWN_DARK, C_VCOMM_DARK]
 for i in range(len(schemes)):

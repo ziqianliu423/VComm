@@ -1284,7 +1284,8 @@ PY
           --steps="${E2E_STEPS:-4}" \
           --num-prompts="${NUM_PROMPTS}" \
           --group-size="${GROUP_SIZE:-8}" \
-          --max-resp-len="${MAX_RESP_LEN}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
+          --max-resp-len="${MAX_RESP_LEN}" \
+          --parallel-override="${PARALLEL_OVERRIDE:-}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
         echo "${OUT_LINE#JSON_E2E_SUMMARY,}" >> "${E2E_LOG}"
       done
 

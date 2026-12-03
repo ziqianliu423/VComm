@@ -103,6 +103,30 @@ def estimate_sharded_layer_bytes(prof: Dict[str, Any], tp_size: int, ep_size: in
     return n * 2  # BF16
 
 
+def apply_parallel_override(prof: Dict[str, Any], spec: str, world_size: int) -> Dict[str, Any]:
+    """Return a copy of `prof` with train TP/PP/EP overridden by a `TP,PP,EP` spec.
+
+    Rollout TP is deliberately NOT touched: the VCommPool gain is set by the rollout KV
+    starvation (see `project_rollout_gain`), which is a function of `rollout_tp` alone.
+    Changing train TP/PP/EP keeps that gain but changes the train-step cost / headroom,
+    which is exactly the axis these extra settings are meant to probe.
+    """
+    if not spec or not str(spec).strip():
+        return prof
+    parts = [int(x.strip()) for x in str(spec).split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"--parallel-override must be TP,PP,EP (three ints), got {spec!r}")
+    tp, pp, ep = parts
+    if tp <= 0 or pp <= 0 or ep <= 0 or (tp * pp) > world_size:
+        raise ValueError(
+            f"--parallel-override {tp},{pp},{ep} invalid for world_size={world_size} "
+            f"(need tp>0 pp>0 ep>0 and tp*pp<=world_size)"
+        )
+    out = dict(prof)
+    out["tp"], out["pp"], out["ep"] = tp, pp, ep
+    return out
+
+
 def dry_run_profile(prof: Dict[str, Any], world_size: int, hbm_gib: float = 95.0) -> Dict[str, Any]:
     tp_sz = min(int(prof["tp"]), world_size)
     pp_sz = min(int(prof["pp"]), max(1, world_size // tp_sz))
@@ -991,7 +1015,9 @@ class H20ColocatedEvalActor:
         self.world_size = int(cfg["world_size"])
         scheme = str(cfg["scheme"])
         model_name = str(cfg["model_name"])
-        prof = WORKLOAD_PROFILES[model_name]
+        prof = apply_parallel_override(
+            WORKLOAD_PROFILES[model_name], str(cfg.get("parallel_override", "")), int(cfg["world_size"])
+        )
 
         os.environ["RANK"] = str(self.rank)
         os.environ["WORLD_SIZE"] = str(self.world_size)
@@ -1762,11 +1788,18 @@ def main() -> None:
         help="Structure-faithful HBM fit check for --model-name only: no Ray, no CUDA, no model weights downloaded.",
     )
     parser.add_argument("--hbm-gib", type=float, default=95.0, help="Per-GPU HBM usable by the scheduler (H20 = 95.0)")
+    parser.add_argument(
+        "--parallel-override",
+        type=str,
+        default="",
+        help="Override train parallelism as TP,PP,EP (e.g. 8,4,32). Rollout TP is left untouched so the "
+             "VCommPool KV-starvation gain is preserved; use --dry-run first to check HBM fit.",
+    )
     args = parser.parse_args()
 
     if args.dry_run:
-        prof = WORKLOAD_PROFILES[args.model_name]
         world_size = args.num_nodes * args.gpus_per_node
+        prof = apply_parallel_override(WORKLOAD_PROFILES[args.model_name], args.parallel_override, world_size)
         r = dry_run_profile(prof, world_size, args.hbm_gib)
         print(f"[dry-run] model={args.model_name}  world={world_size} GPUs x {args.hbm_gib:.1f} GiB H20")
         print(
@@ -2032,6 +2065,7 @@ def main() -> None:
                 "master_port": args.master_port,
                 "model_name": args.model_name,
                 "model_path": args.model_path,
+                "parallel_override": args.parallel_override,
                 "scheme": args.scheme,
                 "steps": args.steps,
                 "num_prompts": args.num_prompts,
@@ -2061,7 +2095,7 @@ def main() -> None:
     sw_pct = 100.0 * (avg_sw + avg_gr) / max(1e-6, avg_tot)
 
     s_ref = steady[-1]
-    prof_sel = WORKLOAD_PROFILES[args.model_name]
+    prof_sel = apply_parallel_override(WORKLOAD_PROFILES[args.model_name], args.parallel_override, world_size)
     train_tok_iter = int(world_size * max(1, int(prof_sel.get("grad_accum_steps", 1))) * 1024)
     arch_spec = (
         f"{prof_sel['num_layers']}L, H={prof_sel['hidden_size']}, "

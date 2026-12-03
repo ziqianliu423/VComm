@@ -956,7 +956,8 @@ PY
           --steps="${E2E_STEPS:-4}" \
           --num-prompts="${NUM_PROMPTS}" \
           --group-size="${GROUP_SIZE:-8}" \
-          --max-resp-len="${MAX_RESP_LEN}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
+          --max-resp-len="${MAX_RESP_LEN}" \
+          --parallel-override="${PARALLEL_OVERRIDE:-}" | tee /dev/stderr | grep '^JSON_E2E_SUMMARY,' | tail -n 1)"
         NEW_JSON="${OUT_LINE#JSON_E2E_SUMMARY,}"
         if [ -n "${NEW_JSON}" ]; then
           python3 - "${E2E_LOG}" "${SCHEME}" "${NEW_JSON}" <<'PY'
@@ -1112,7 +1113,8 @@ PY
               --steps="${SCALE_STEPS}" \
               --num-prompts="${CUR_PROMPTS}" \
               --group-size="${GROUP_SIZE:-8}" \
-              --max-resp-len="${CUR_MAX_RESP}" 2>&1 | tee "${RAW_RUN_LOG}"
+              --max-resp-len="${CUR_MAX_RESP}" \
+              --parallel-override="${PARALLEL_OVERRIDE:-}" 2>&1 | tee "${RAW_RUN_LOG}"
           else
             # Minimalist live progress: keep full log on disk, show only step completion lines on terminal
             python3 "${REPO_ROOT}/benchmarks/h20_32gpu/eval_e2e_slime_32gpu.py" \
@@ -1126,7 +1128,8 @@ PY
               --steps="${SCALE_STEPS}" \
               --num-prompts="${CUR_PROMPTS}" \
               --group-size="${GROUP_SIZE:-8}" \
-              --max-resp-len="${CUR_MAX_RESP}" 2>&1 | tee "${RAW_RUN_LOG}" | grep --line-buffered -E 'Step [0-9]+/[0-9]+\]' || true
+              --max-resp-len="${CUR_MAX_RESP}" \
+              --parallel-override="${PARALLEL_OVERRIDE:-}" 2>&1 | tee "${RAW_RUN_LOG}" | grep --line-buffered -E 'Step [0-9]+/[0-9]+\]' || true
           fi
           OUT_LINE="$(grep '^JSON_E2E_SUMMARY,' "${RAW_RUN_LOG}" | tail -n 1 || true)"
           if [ -z "${OUT_LINE}" ]; then

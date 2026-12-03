@@ -797,6 +797,17 @@ FORWARD_ENV_KEYS = (
     "DEEPEP_NVL_MB",
     "DEEPEP_RDMA_MB",
     "DEEPEP_BACKEND",
+    "BENCH_EP_MODE",
+    "RUN_DEEPEP_V2",
+    "SKIP_NCCL",
+    "EP_NUM_SMS",
+    "EP_TOKENS",
+    "SIZES_MB",
+    "TRIALS",
+    "WARMUP",
+    "HIDDEN",
+    "EXPERTS",
+    "TOPK",
     "NCCL_CHANNELS",
     "NVLS_ENABLE",
     "NCCL_NVLS_ENABLE",
@@ -1145,10 +1156,13 @@ PY
       local item
       IFS=',' read -r -a _slist <<< "${SUITES_RAW,,}"
       for item in "${_slist[@]}"; do
-        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ]; then
+        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ] && [ "${target}" != "dataplane_v2" ]; then
           return 0
         fi
-        if [ "${item}" = "full" ]; then
+        if [ "${item}" = "full" ] && [ "${target}" != "dataplane_v2" ]; then
+          return 0
+        fi
+        if [ "${target}" = "dataplane_v2" ] && { [ "${item}" = "dataplane_v2" ] || [ "${item}" = "deepep_v2" ] || [ "${item}" = "ep_v2" ]; }; then
           return 0
         fi
         if [ "${target}" = "audit3c" ] && { [ "${item}" = "audit3c" ] || [ "${item}" = "3c" ] || [ "${item}" = "subeval3_3c" ]; }; then
@@ -1224,9 +1238,19 @@ PY
     if want_suite "dataplane"; then
       echo ""
       echo "========================================================================"
-      echo ">>> [Suite 3/5: dataplane] 32卡 Native vs VComm 数据面等价性与双栈切换分解"
+      echo ">>> [Suite 3/5: dataplane] 32卡 Native vs VComm 数据面等价性 (NCCL + DeepEP V1 & V2)"
       echo "========================================================================"
       dispatch_ray_torchrun "dataplane" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+        "scripts/h20_32gpu/run_bench_nccl_deepep.sh" "POS"
+    fi
+
+    if want_suite "dataplane_v2"; then
+      echo ""
+      echo "========================================================================"
+      echo ">>> [Suite 3b: dataplane_v2] 32卡仅增量补跑 DeepEP V2 (NCCL GIN) 数据面与切换开销"
+      echo "========================================================================"
+      BENCH_EP_MODE="v2" SKIP_NCCL="${SKIP_NCCL:-1}" \
+        dispatch_ray_torchrun "dataplane_v2" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
         "scripts/h20_32gpu/run_bench_nccl_deepep.sh" "POS"
     fi
 

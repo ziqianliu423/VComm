@@ -195,20 +195,93 @@ OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}/results
 mkdir -p "${OUT_DIR}"
 NAT_JSON="${OUT_DIR}/bench_native_${WORLD_SIZE}gpu.json"
 VCM_JSON="${OUT_DIR}/bench_vcomm_${WORLD_SIZE}gpu.json"
+NAT_V2_JSON="${OUT_DIR}/bench_native_v2_${WORLD_SIZE}gpu.json"
+VCM_V2_JSON="${OUT_DIR}/bench_vcomm_v2_${WORLD_SIZE}gpu.json"
 CMP_CSV="${OUT_DIR}/bench_nccl_deepep_vcomm_${WORLD_SIZE}gpu.csv"
+CMP_V2_CSV="${OUT_DIR}/bench_deepep_v2_vcomm_${WORLD_SIZE}gpu.csv"
 TRIALS_JSON="${OUT_DIR}/bench_nccl_deepep_vcomm_${WORLD_SIZE}gpu_all_trials.json"
+TRIALS_V2_JSON="${OUT_DIR}/bench_deepep_v2_vcomm_${WORLD_SIZE}gpu_all_trials.json"
 
 SIZES_MB="${SIZES_MB:-1,8,32,128,512}"
 EP_TOKENS="${EP_TOKENS:-512,2048,4096}"
 HIDDEN="${HIDDEN:-4096}"
 EXPERTS="${EXPERTS:-64}"
 TOPK="${TOPK:-4}"
+EP_NUM_SMS="${EP_NUM_SMS:-16}"
 WARMUP="${WARMUP:-10}"
 ITERS="${ITERS:-20}"
 TRIALS="${TRIALS:-7}"
 
+# Control which DeepEP backend(s) to measure:
+#   BENCH_EP_MODE="both" (default): runs NCCL + DeepEP V1, then DeepEP V2 (ElasticBuffer/EPBuffer) if installed
+#   BENCH_EP_MODE="v1"            : runs only NCCL + DeepEP V1
+#   BENCH_EP_MODE="v2"            : runs only DeepEP V2 (skips NCCL AllReduce unless SKIP_NCCL=0)
+RAW_EP_MODE="${BENCH_EP_MODE:-${DEEPEP_BACKEND:-both}}"
+case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
+  v2|elastic|epbuffer|v2_only|v2_nccl_gin|gin)
+    RUN_V1=0
+    RUN_V2=1
+    V2_SKIP_NCCL="${SKIP_NCCL:-1}"
+    ;;
+  v1|v1_only|v1_hybrid|v1_nvl|v1_nvshmem|buffer)
+    RUN_V1=1
+    RUN_V2=0
+    V2_SKIP_NCCL="1"
+    ;;
+  *)
+    # Note: `run_32gpu_all.sh` defaults `DEEPEP_BACKEND=v1_hybrid` globally for RL/ablation;
+    # treat `BENCH_EP_MODE=both` (or unset `BENCH_EP_MODE`) as running BOTH V1 and V2 here!
+    RUN_V1=1
+    RUN_V2=1
+    V2_SKIP_NCCL="1"
+    ;;
+esac
+if [ -n "${BENCH_EP_MODE:-}" ]; then
+  : # explicit BENCH_EP_MODE respected above
+elif [ "${DEEPEP_BACKEND:-}" = "v1_hybrid" ] && [ "${RUN_DEEPEP_V2:-1}" = "1" ]; then
+  RUN_V1=1
+  RUN_V2=1
+  V2_SKIP_NCCL="1"
+fi
+
 PORT_NATIVE="${PORT_NATIVE:-29611}"
 PORT_VCOMM="${PORT_VCOMM:-29612}"
+PORT_NATIVE_V2="${PORT_NATIVE_V2:-29613}"
+PORT_VCOMM_V2="${PORT_VCOMM_V2:-29614}"
+
+# DeepEP V2 (`ElasticBuffer`/`EPBuffer`) requires NCCL >= 2.30 GIN symbols (`ncclDevCommCreate`, `ncclTeamWorld`).
+# Ensure the Native V2 run uses Upstream NCCL 2.32.7 (not an older PyTorch stock 2.21/2.26 libnccl.so.2).
+ORIG_NCCL_V2_SO="${ORIG_NCCL_SO}"
+if [ -z "${ORIG_NCCL_V2_SO}" ] || ! nm -D "${ORIG_NCCL_V2_SO}" 2>/dev/null | grep -q "ncclDevCommCreate"; then
+  if [ -f /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 ]; then
+    ORIG_NCCL_V2_SO="/opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7"
+  elif [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
+    ORIG_NCCL_V2_SO="/opt/vcomm/lib/libnccl.so.2.32.7"
+  fi
+fi
+
+# Probe whether installed `deep_ep` exports `ElasticBuffer` or `EPBuffer` (DeepEP V2)
+HAS_DEEPEP_V2=0
+if [ "${RUN_V2}" = "1" ]; then
+  if VCOMM_AUTOLOAD=0 VCOMM_ENABLE_OFFLOAD=0 VCOMM_POOL_ENABLE_OFFLOAD=0 python3 - "${ORIG_NCCL_V2_SO}" <<'PY' >/dev/null 2>&1
+import ctypes, sys
+so = sys.argv[1] if len(sys.argv) > 1 else ""
+for cand in ("/opt/vcomm/lib/libvcomm_pool.so", so):
+    if cand:
+        try:
+            ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+import torch, deep_ep
+sys.exit(0 if (hasattr(deep_ep, "ElasticBuffer") or hasattr(deep_ep, "EPBuffer")) else 1)
+PY
+  then
+    HAS_DEEPEP_V2=1
+  else
+    echo ">>> [INFO] 当前环境 'deep_ep' 未导出 ElasticBuffer/EPBuffer，自动跳过 DeepEP V2 附加组。"
+    RUN_V2=0
+  fi
+fi
 
 REAL_HOST="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo node)"
 NODE_HOST_OVR="${VCOMM_HOSTNAME_OVERRIDE:-${REAL_HOST}-node${NODE_RANK}}"
@@ -224,6 +297,7 @@ COMMON_NET_ENV=(
   "PYTHONDONTWRITEBYTECODE=1"
   "EP_SUPPRESS_NCCL_CHECK=1"
   "NCCL_CUMEM_ENABLE=1"
+  "NCCL_GIN_ENABLE=1"
   "NCCL_NET_GDR_LEVEL=SYS"
   "NCCL_NET_PLUGIN=none"
   "NCCL_PROFILER_PLUGIN=none"
@@ -253,6 +327,7 @@ BENCH_COMMON_ARGS=(
   "--hidden=${HIDDEN}"
   "--experts=${EXPERTS}"
   "--topk=${TOPK}"
+  "--ep-num-sms=${EP_NUM_SMS}"
   "--warmup=${WARMUP}"
   "--iters=${ITERS}"
   "--trials=${TRIALS}"
@@ -265,57 +340,16 @@ echo "==========================================================================
 echo "  VComm vs Native Benchmark | ${NUM_NODES} node(s) x ${GPUS_PER_NODE} GPUs = ${WORLD_SIZE} GPUs"
 echo "  NodeRank=${NODE_RANK} (${NODE_HOST_OVR}) | LocalIP=${MY_IP} (${SOCK_IF}) | Master=${MASTER_ADDR}"
 echo "  NCCL Sizes (MB): ${SIZES_MB} | DeepEP Tokens: ${EP_TOKENS} (H=${HIDDEN}, E=${EXPERTS}, Top-${TOPK})"
+echo "  Suites Enabled : DeepEP_V1=${RUN_V1} | DeepEP_V2=${RUN_V2} (skip_nccl_in_v2=${V2_SKIP_NCCL})"
 if [ -n "${ORIG_NCCL_SO}" ]; then
-  echo "  Native NCCL Lib: ${ORIG_NCCL_SO}"
+  echo "  Native NCCL Lib: ${ORIG_NCCL_SO} (V2: ${ORIG_NCCL_V2_SO:-none})"
 else
   echo "  Native NCCL Lib: (stock backup not found -> running with VCOMM_ENABLE_OFFLOAD=0, no pg_hook)"
 fi
 echo "================================================================================"
 
-# ==============================================================================
-# Phase 1: Native NCCL + Native DeepEP (ZERO VComm hooks, stock/upstream NCCL)
-# ==============================================================================
-echo ""
-echo ">>> [Phase 1/2] Running NATIVE NCCL + NATIVE DeepEP ..."
 CLEAN_LD_PATH="$(echo "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | grep -v '^/opt/vcomm/lib$' | paste -sd: - || true)"
-NATIVE_LD_PATH="${CLEAN_LD_PATH}"
-if [ -n "${ORIG_NCCL_SO}" ]; then
-  ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
-  NATIVE_LD_PATH="${ORIG_NCCL_DIR}${CLEAN_LD_PATH:+:${CLEAN_LD_PATH}}"
-fi
-NATIVE_PRELOAD=""
-for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "${ORIG_NCCL_SO}"; do
-  [ -n "${_p}" ] && NATIVE_PRELOAD="${NATIVE_PRELOAD:+${NATIVE_PRELOAD}:}${_p}"
-done
-NATIVE_ENV=(
-  "${COMMON_NET_ENV[@]}"
-  "VCOMM_AUTOLOAD=0"
-  "VCOMM_ENABLE_OFFLOAD=0"
-  "VCOMM_POOL_ENABLE_OFFLOAD=0"
-  "VLLM_NCCL_SO_PATH="
-  "LD_LIBRARY_PATH=${NATIVE_LD_PATH}"
-  "LD_PRELOAD=${NATIVE_PRELOAD}"
-)
 
-env "${NATIVE_ENV[@]}" torchrun \
-  --nnodes="${NUM_NODES}" \
-  --nproc_per_node="${GPUS_PER_NODE}" \
-  --node_rank="${NODE_RANK}" \
-  --master_addr="${MASTER_ADDR}" \
-  --master_port="${PORT_NATIVE}" \
-  "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
-  --mode native \
-  --out-json "${NAT_JSON}" \
-  "${BENCH_COMMON_ARGS[@]}"
-
-bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
-sleep 3
-
-# ==============================================================================
-# Phase 2: VComm + NCCL + VComm + DeepEP (Steady-State + Offload/Onload + Post-Resume)
-# ==============================================================================
-echo ""
-echo ">>> [Phase 2/2] Running VCOMM + NCCL + VCOMM + DeepEP ..."
 VCOMM_PRELOAD=""
 for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "/opt/vcomm/lib/libvcomm_pg_hook.so" "/opt/vcomm/lib/libnccl.so.2.32.7"; do
   [ -n "${_p}" ] && VCOMM_PRELOAD="${VCOMM_PRELOAD:+${VCOMM_PRELOAD}:}${_p}"
@@ -335,23 +369,145 @@ VCOMM_ENV=(
   "LD_LIBRARY_PATH=/opt/vcomm/lib:${CUDA_HOME:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}"
 )
 
-env "${VCOMM_ENV[@]}" torchrun \
-  --nnodes="${NUM_NODES}" \
-  --nproc_per_node="${GPUS_PER_NODE}" \
-  --node_rank="${NODE_RANK}" \
-  --master_addr="${MASTER_ADDR}" \
-  --master_port="${PORT_VCOMM}" \
-  "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
-  --mode vcomm \
-  --out-json "${VCM_JSON}" \
-  "${BENCH_COMMON_ARGS[@]}"
+# ==============================================================================
+# Pass A: NCCL AllReduce + DeepEP V1 (`deep_ep.Buffer`: NVSHMEM IBGDA + NVLink IPC)
+# ==============================================================================
+if [ "${RUN_V1}" = "1" ]; then
+  echo ""
+  echo ">>> [Pass A - 1/2] Running NATIVE NCCL + NATIVE DeepEP V1 ..."
+  NATIVE_LD_PATH="${CLEAN_LD_PATH}"
+  if [ -n "${ORIG_NCCL_SO}" ]; then
+    ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
+    NATIVE_LD_PATH="${ORIG_NCCL_DIR}${CLEAN_LD_PATH:+:${CLEAN_LD_PATH}}"
+  fi
+  NATIVE_PRELOAD=""
+  for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "${ORIG_NCCL_SO}"; do
+    [ -n "${_p}" ] && NATIVE_PRELOAD="${NATIVE_PRELOAD:+${NATIVE_PRELOAD}:}${_p}"
+  done
+  NATIVE_ENV=(
+    "${COMMON_NET_ENV[@]}"
+    "VCOMM_AUTOLOAD=0"
+    "VCOMM_ENABLE_OFFLOAD=0"
+    "VCOMM_POOL_ENABLE_OFFLOAD=0"
+    "VLLM_NCCL_SO_PATH="
+    "LD_LIBRARY_PATH=${NATIVE_LD_PATH}"
+    "LD_PRELOAD=${NATIVE_PRELOAD}"
+  )
+
+  env "${NATIVE_ENV[@]}" torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node="${GPUS_PER_NODE}" \
+    --node_rank="${NODE_RANK}" \
+    --master_addr="${MASTER_ADDR}" \
+    --master_port="${PORT_NATIVE}" \
+    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+    --mode native \
+    --deepep-backend v1 \
+    --out-json "${NAT_JSON}" \
+    "${BENCH_COMMON_ARGS[@]}"
+
+  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+  sleep 3
+
+  echo ""
+  echo ">>> [Pass A - 2/2] Running VCOMM + NCCL + VCOMM + DeepEP V1 ..."
+  env "${VCOMM_ENV[@]}" torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node="${GPUS_PER_NODE}" \
+    --node_rank="${NODE_RANK}" \
+    --master_addr="${MASTER_ADDR}" \
+    --master_port="${PORT_VCOMM}" \
+    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+    --mode vcomm \
+    --deepep-backend v1 \
+    --out-json "${VCM_JSON}" \
+    "${BENCH_COMMON_ARGS[@]}"
+
+  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+  sleep 3
+fi
 
 # ==============================================================================
-# Phase 3: Side-by-Side Comparison Summary (Master Node 0)
+# Pass B: DeepEP V2 (`ElasticBuffer` / `EPBuffer`: NCCL 2.32 GIN + Symmetric Windows)
 # ==============================================================================
-if [ "${NODE_RANK}" = "0" ] && [ -f "${NAT_JSON}" ] && [ -f "${VCM_JSON}" ]; then
-  VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
-    --compare-json "${NAT_JSON}" "${VCM_JSON}" \
-    --out-csv "${CMP_CSV}" \
-    --out-trials-json "${TRIALS_JSON}"
+if [ "${RUN_V2}" = "1" ] && [ "${HAS_DEEPEP_V2}" = "1" ]; then
+  V2_EXTRA_FLAGS=("--deepep-backend=v2" "--allow-missing-v2")
+  if [ "${V2_SKIP_NCCL}" = "1" ]; then
+    V2_EXTRA_FLAGS+=("--skip-nccl")
+  fi
+
+  echo ""
+  echo ">>> [Pass B - 1/2] Running NATIVE DeepEP V2 (NCCL GIN) ..."
+  NATIVE_V2_LD_PATH="${CLEAN_LD_PATH}"
+  if [ -n "${ORIG_NCCL_V2_SO}" ]; then
+    ORIG_V2_DIR="$(dirname "${ORIG_NCCL_V2_SO}")"
+    NATIVE_V2_LD_PATH="${ORIG_V2_DIR}:/opt/vcomm/lib${CLEAN_LD_PATH:+:${CLEAN_LD_PATH}}"
+  fi
+  NATIVE_V2_PRELOAD=""
+  for _p in "${SYS_PRELOAD}" "${SHIM_PRELOAD}" "${ORIG_NCCL_V2_SO}"; do
+    [ -n "${_p}" ] && NATIVE_V2_PRELOAD="${NATIVE_V2_PRELOAD:+${NATIVE_V2_PRELOAD}:}${_p}"
+  done
+  NATIVE_V2_ENV=(
+    "${COMMON_NET_ENV[@]}"
+    "VCOMM_AUTOLOAD=0"
+    "VCOMM_ENABLE_OFFLOAD=0"
+    "VCOMM_POOL_ENABLE_OFFLOAD=0"
+    "VLLM_NCCL_SO_PATH="
+    "LD_LIBRARY_PATH=${NATIVE_V2_LD_PATH}"
+    "LD_PRELOAD=${NATIVE_V2_PRELOAD}"
+  )
+
+  env "${NATIVE_V2_ENV[@]}" torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node="${GPUS_PER_NODE}" \
+    --node_rank="${NODE_RANK}" \
+    --master_addr="${MASTER_ADDR}" \
+    --master_port="${PORT_NATIVE_V2}" \
+    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+    --mode native \
+    "${V2_EXTRA_FLAGS[@]}" \
+    --out-json "${NAT_V2_JSON}" \
+    "${BENCH_COMMON_ARGS[@]}"
+
+  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+  sleep 3
+
+  echo ""
+  echo ">>> [Pass B - 2/2] Running VCOMM + DeepEP V2 (NCCL GIN + Symmetric Window Offload) ..."
+  env "${VCOMM_ENV[@]}" torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node="${GPUS_PER_NODE}" \
+    --node_rank="${NODE_RANK}" \
+    --master_addr="${MASTER_ADDR}" \
+    --master_port="${PORT_VCOMM_V2}" \
+    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+    --mode vcomm \
+    "${V2_EXTRA_FLAGS[@]}" \
+    --out-json "${VCM_V2_JSON}" \
+    "${BENCH_COMMON_ARGS[@]}"
+fi
+
+# ==============================================================================
+# Final Phase: Side-by-Side Comparison Summary (Master Node 0)
+# ==============================================================================
+if [ "${NODE_RANK}" = "0" ]; then
+  if [ -f "${NAT_JSON}" ] && [ -f "${VCM_JSON}" ] && [ -f "${NAT_V2_JSON}" ] && [ -f "${VCM_V2_JSON}" ]; then
+    VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+      --compare-json "${NAT_JSON}" "${VCM_JSON}" \
+      --compare-v2-json "${NAT_V2_JSON}" "${VCM_V2_JSON}" \
+      --out-csv "${CMP_CSV}" \
+      --out-v2-csv "${CMP_V2_CSV}" \
+      --out-trials-json "${TRIALS_JSON}"
+  elif [ "${RUN_V1}" = "0" ] && [ -f "${NAT_V2_JSON}" ] && [ -f "${VCM_V2_JSON}" ]; then
+    VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+      --compare-json "${NAT_V2_JSON}" "${VCM_V2_JSON}" \
+      --out-csv "${CMP_V2_CSV}" \
+      --out-v2-csv "${CMP_V2_CSV}" \
+      --out-trials-json "${TRIALS_V2_JSON}"
+  elif [ -f "${NAT_JSON}" ] && [ -f "${VCM_JSON}" ]; then
+    VCOMM_AUTOLOAD=0 python3 "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+      --compare-json "${NAT_JSON}" "${VCM_JSON}" \
+      --out-csv "${CMP_CSV}" \
+      --out-trials-json "${TRIALS_JSON}"
+  fi
 fi

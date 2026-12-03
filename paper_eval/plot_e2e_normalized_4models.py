@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Normalized e2e throughput vs. No-Offload for four MoE models (4x8 H20, 32 GPUs).
 
-Matches VComm/paper_eval plotting style:
-  - White LaTeX-ready canvas, 12.9 x 3.16 in, dpi=300, TrueType PDF fonts.
+Matches VComm/paper_eval plotting style, single-column paper layout:
+  - White LaTeX-ready canvas, 3.8 x 2.28 in (10:6), dpi=300, TrueType PDF fonts.
   - DejaVu Sans, bold titles/labels/annotations, dotted y grid, no top/right spines.
-  - Unified palette: upstream blue / NCCL teal / teardown red / VComm green.
-  - Shared top legend (4 patches + baseline line) and a green result badge.
+  - Unified soft palette: baseline blue / NCCL teal / teardown coral / VComm violet.
+  - Shared top legend (4 patches + baseline line); no in-axis badge or title.
 
 Usage:
-  python normalize_throughput.py [input.jsonl] [out_dir]
+  python paper_eval/plot_e2e_normalized_4models.py [input.jsonl] [out_dir]
 """
 from __future__ import annotations
 
@@ -42,14 +42,14 @@ C_VCOMM_DARK = "#5E4585"
 plt.rcParams.update({
     "font.family": "sans-serif",
     "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
-    "font.size": 11.4,
-    "axes.titlesize": 12.6,
+    "font.size": 12.4,
+    "axes.titlesize": 10.8,
     "axes.titleweight": "bold",
     "axes.labelsize": 11.6,
     "axes.labelweight": "bold",
-    "xtick.labelsize": 10.6,
-    "ytick.labelsize": 10.5,
-    "legend.fontsize": 9.6,
+    "xtick.labelsize": 9.6,
+    "ytick.labelsize": 10.4,
+    "legend.fontsize": 8.6,
     "axes.linewidth": 1.05,
     "xtick.major.width": 0.95,
     "ytick.major.width": 0.95,
@@ -78,11 +78,11 @@ print("model | " + " | ".join(schemes))
 for model, row in zip(models, ratio):
     print(model + " | " + " | ".join(f"{v:.2f}x" for v in row))
 
-fig, ax = plt.subplots(figsize=(12.9, 3.16), dpi=300, facecolor="white")
-fig.subplots_adjust(left=0.085, right=0.985, bottom=0.205, top=0.775)
+fig, ax = plt.subplots(figsize=(3.8, 2.28), dpi=300, facecolor="white")
+fig.subplots_adjust(left=0.17, right=0.98, bottom=0.22, top=0.70)
 
 x = np.arange(len(models))
-bar_w = 0.19
+bar_w = 0.155
 colors = [C_BASE, C_NCCL, C_TEARDOWN, C_VCOMM]
 darks = [C_BASE_DARK, C_NCCL_DARK, C_TEARDOWN_DARK, C_VCOMM_DARK]
 for i in range(len(schemes)):
@@ -90,12 +90,13 @@ for i in range(len(schemes)):
         x + (i - 1.5) * bar_w, ratio[:, i], width=bar_w,
         color=colors[i], edgecolor=darks[i], linewidth=0.9, zorder=3,
     )
-    for j, bar in enumerate(bars):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 0.035,
-            f"{ratio[j, i]:.2f}", ha="center", va="bottom",
-            fontsize=9.1, fontweight="bold", color=darks[i], zorder=4,
-        )
+    if i == len(schemes) - 1:
+        for j, bar in enumerate(bars):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 0.045,
+                f"{ratio[j, i]:.2f}x", ha="center", va="bottom",
+                fontsize=9.6, fontweight="bold", color=darks[i], zorder=4,
+            )
 
 ax.axhline(1.0, color="#7F8C8D", linestyle="--", linewidth=1.1, zorder=2)
 ax.set_ylim(0, 2.08)
@@ -103,42 +104,28 @@ ax.set_yticks([0, 0.5, 1.0, 1.5, 2.0])
 ax.set_xlim(-0.58, len(models) - 1 + 0.58)
 ax.set_xticks(x)
 ax.set_xticklabels([
-    "Qwen3-30B\nA3B", "GLM-4.5\nAir",
-    "Qwen3.5-122B\nA10B", "Qwen3-235B\nA22B",
+    "Qwen3\n30B-A3B", "GLM-4.5\n106B-A12B",
+    "Qwen3.5\n122B", "Qwen3\n235B",
 ])
-ax.set_ylabel("E2E throughput speedup (×)")
-ax.set_title(
-    "4-Model E2E Throughput Normalized to No-Offload (4×8 H20, 32 GPUs)",
-    pad=7, loc="left",
-)
+ax.set_ylabel("Speedup (×)")
 ax.grid(axis="y", linestyle=":", alpha=0.45, zorder=0)
 
-ax.text(
-    0.018, 0.965,
-    "VComm-Fast gain: +25% ~ +76%\nvs. No-Offload",
-    transform=ax.transAxes, ha="left", va="top",
-    fontsize=8.8, fontweight="bold", color=C_VCOMM_DARK,
-    bbox=dict(boxstyle="round,pad=0.25", facecolor="#F3EFF9",
-              edgecolor=C_VCOMM, linewidth=0.85),
-    zorder=6,
-)
-
 legend_handles = [
-    Patch(facecolor=C_BASE, edgecolor=C_BASE_DARK, lw=0.9, label="No-Offload (baseline)"),
-    Patch(facecolor=C_NCCL, edgecolor=C_NCCL_DARK, lw=0.9, label="Upstream NCCL 2.32"),
+    Patch(facecolor=C_BASE, edgecolor=C_BASE_DARK, lw=0.9, label="No-Offload"),
+    Patch(facecolor=C_NCCL, edgecolor=C_NCCL_DARK, lw=0.9, label="Upstream NCCL"),
     Patch(facecolor=C_TEARDOWN, edgecolor=C_TEARDOWN_DARK, lw=0.9, label="Full Teardown"),
     Patch(facecolor=C_VCOMM, edgecolor=C_VCOMM_DARK, lw=0.9, label="VComm-Fast"),
     Line2D([0], [0], color="#7F8C8D", linestyle="--", lw=1.1, label="1.0× baseline"),
 ]
 fig.legend(
-    handles=legend_handles, loc="upper center", bbox_to_anchor=(0.512, 0.985),
-    ncol=5, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
-    columnspacing=1.15, handlelength=1.6, borderpad=0.32,
+    handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.96),
+    ncol=3, frameon=True, facecolor="#F8F9F9", edgecolor="#D5DBDB",
+    columnspacing=0.65, handlelength=1.1, borderpad=0.22,
 )
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 for ext in ("pdf", "png"):
     out_p = OUT_DIR / f"fig_e2e_normalized_4models.{ext}"
-    fig.savefig(out_p, bbox_inches="tight", pad_inches=0.06)
+    fig.savefig(out_p)
     print(f"Saved: {out_p}")
 plt.close(fig)

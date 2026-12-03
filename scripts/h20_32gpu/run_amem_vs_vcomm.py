@@ -160,7 +160,7 @@ def print_and_save_summary(
         by_type.setdefault(r["memory_type"], {})[r["system"]] = r
 
     print("\n--- [VComm vs Baseline Head-to-Head Takeaways] ---")
-    for mtype in ("P2P", "RDMA_Buffer", "DeepEP", "All_Mix"):
+    for mtype in ("P2P", "RDMA_Buffer", "DeepEP", "DeepEP_V2", "All_Mix"):
         if mtype not in by_type:
             continue
         vc = by_type[mtype].get("VComm")
@@ -201,18 +201,32 @@ def build_plan(
     all_gpus = list(range(gpus_per_node))
 
     full_plan = [
-        ("p2p",    "G1_P2P",         f"G1_{tag}_P2P",         "P2P",         "IntraNode_NVLink_P2P_Only",        all_nodes, all_gpus),
-        ("rdma",   "G2_RDMA_Buffer", f"G2_{tag}_RDMA_Buffer", "RDMA_Buffer", "CrossNode_RoCEv2_RDMA_Only",       all_nodes, all_gpus),
-        ("deepep", "G3_DeepEP",      f"G3_{tag}_DeepEP",      "DeepEP",      "DeepEP_Hybrid_NVLink+NVSHMEM_RDMA",all_nodes, all_gpus),
-        ("mix",    "G4_All_Mix",     f"G4_{tag}_All_Mix",     "All_Mix",     "Mixed_P2P+RDMA_Buffer+DeepEP",     all_nodes, all_gpus),
+        ("p2p",       "G1_P2P",         f"G1_{tag}_P2P",         "P2P",         "IntraNode_NVLink_P2P_Only",          all_nodes, all_gpus),
+        ("rdma",      "G2_RDMA_Buffer", f"G2_{tag}_RDMA_Buffer", "RDMA_Buffer", "CrossNode_RoCEv2_RDMA_Only",         all_nodes, all_gpus),
+        ("deepep",    "G3_DeepEP",      f"G3_{tag}_DeepEP",      "DeepEP",      "DeepEP_Hybrid_NVLink+NVSHMEM_RDMA",  all_nodes, all_gpus),
+        ("deepep_v2", "G5_DeepEP_V2",   f"G5_{tag}_DeepEP_V2",   "DeepEP_V2",   "DeepEP_V2_NCCL_GIN+SymmetricWindow", all_nodes, all_gpus),
+        ("mix",       "G4_All_Mix",     f"G4_{tag}_All_Mix",     "All_Mix",     "Mixed_P2P+RDMA_Buffer+DeepEP",       all_nodes, all_gpus),
     ]
     sel = {s.strip().lower() for s in selected_groups if s.strip()}
     if not sel or "all" in sel:
         return [(gid, disp, mtype, tr, nl, gl) for _, gid, disp, mtype, tr, nl, gl in full_plan]
+    alias_map = {
+        "deepepv2": "deepep_v2",
+        "v2": "deepep_v2",
+        "g5": "g5_deepep_v2",
+        "g1": "g1_p2p",
+        "g2": "g2_rdma_buffer",
+        "g3": "g3_deepep",
+        "g4": "g4_all_mix",
+    }
+    norm_sel = {alias_map.get(s, s) for s in sel}
     out = []
     for short_k, gid, disp, mtype, tr, nl, gl in full_plan:
-        if short_k in sel or gid.lower() in sel or mtype.lower() in sel:
+        if short_k in norm_sel or gid.lower() in norm_sel or disp.lower() in norm_sel or mtype.lower() in norm_sel:
             out.append((gid, disp, mtype, tr, nl, gl))
+    if not out:
+        valid = [f"{sk} ({gid})" for sk, gid, *_ in full_plan]
+        raise ValueError(f"No matching groups for --groups={selected_groups}. Valid options: {', '.join(valid)}")
     return out
 
 
@@ -253,7 +267,7 @@ def main() -> None:
     ap.add_argument("--dist-port", type=int, default=int(os.environ.get("MASTER_DIST_PORT", "29520")))
     ap.add_argument("--num-nodes", type=int, default=int(os.environ.get("NUM_NODES", "4")))
     ap.add_argument("--gpus-per-node", type=int, default=int(os.environ.get("GPUS_PER_NODE", "8")))
-    ap.add_argument("--groups", type=str, default="all", help="Comma-separated subset: p2p,rdma,deepep,mix or all")
+    ap.add_argument("--groups", type=str, default="all", help="Comma-separated subset: p2p,rdma,deepep,deepep_v2,mix or all")
     ap.add_argument("--systems", type=str, default="", help="Optional explicit comma-separated systems: Upstream_NCCL_232,VComm[,Ant_AMem]")
     ap.add_argument("--iters", type=int, default=5, help="1 warmup + (iters-1) steady cycles")
     ap.add_argument("--nccl-channels", type=int, default=int(os.environ.get("NCCL_CHANNELS", "8")))
@@ -385,6 +399,7 @@ def main() -> None:
         "VCOMM_HOSTNAME_OVERRIDE": "",
         "EP_SUPPRESS_NCCL_CHECK": "1",
         "NCCL_CUMEM_ENABLE": "1",
+        "NCCL_GIN_ENABLE": "1",
         "NCCL_NET_GDR_LEVEL": "SYS",
         "NCCL_NET_PLUGIN": "none",
         "NCCL_PROFILER_PLUGIN": "none",

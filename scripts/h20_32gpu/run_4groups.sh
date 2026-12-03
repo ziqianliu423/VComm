@@ -284,6 +284,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     "EP_SUPPRESS_NCCL_CHECK=1"
     "VCOMM_HOSTNAME_OVERRIDE=${NODE_HOST_OVR}"
     "NCCL_CUMEM_ENABLE=1"
+    "NCCL_GIN_ENABLE=1"
     "NCCL_NET_GDR_LEVEL=SYS"
     "NCCL_NET_PLUGIN=none"
     "NCCL_PROFILER_PLUGIN=none"
@@ -320,6 +321,7 @@ if [ "${1:-}" = "--torchrun" ]; then
     "p2p:G1_P2P:G1_${TAG}_P2P"
     "rdma:G2_RDMA_Buffer:G2_${TAG}_RDMA_Buffer"
     "deepep:G3_DeepEP:G3_${TAG}_DeepEP"
+    "deepep_v2:G5_DeepEP_V2:G5_${TAG}_DeepEP_V2"
     "mix:G4_All_Mix:G4_${TAG}_All_Mix"
   )
 
@@ -333,7 +335,7 @@ if [ "${1:-}" = "--torchrun" ]; then
   RUN_SEQ=0
   for gspec in "${ALL_GROUPS[@]}"; do
     IFS=':' read -r SHORT_K GID DISP_ID <<< "${gspec}"
-    if [ "${GROUPS_FILTER}" != "all" ] && [[ ",${GROUPS_FILTER,,}," != *",${SHORT_K},"* ]] && [[ ",${GROUPS_FILTER,,}," != *",${GID,,},"* ]]; then
+    if [ "${GROUPS_FILTER}" != "all" ] && [[ ",${GROUPS_FILTER,,}," != *",${SHORT_K},"* ]] && [[ ",${GROUPS_FILTER,,}," != *",${GID,,},"* ]] && ! ( [ "${SHORT_K}" = "deepep_v2" ] && ( [[ ",${GROUPS_FILTER,,}," == *",deepepv2,"* ]] || [[ ",${GROUPS_FILTER,,}," == *",v2,"* ]] ) ); then
       continue
     fi
     for SYS_NAME in "${SYSTEMS_ARR[@]}"; do
@@ -473,7 +475,7 @@ ensure_local_vcomm_and_baselines "${NEED_UP}" "${NEED_AMEM}"
 echo "========================================================================"
 echo ">>> 4x8 H20 (32 GPUs) 4-Memory-Type Reclamation: Upstream_NCCL_232 vs VComm"
 echo ">>> Cluster : NUM_NODES=${NUM_NODES}, MASTER_IP=${MASTER_IP}"
-echo ">>> Targets : 1) P2P  2) RDMA_Buffer  3) DeepEP  4) All_Mix"
+echo ">>> Targets : 1) P2P  2) RDMA_Buffer  3) DeepEP  4) DeepEP_V2  5) All_Mix"
 if [ "${NUM_NODES}" -gt 1 ]; then
   echo ">>> 若从节点尚未启动常驻 Worker，请在 Node 1..$((NUM_NODES - 1)) 粘贴执行："
   for ((r = 1; r < NUM_NODES; r++)); do

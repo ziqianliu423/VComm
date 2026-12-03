@@ -59,6 +59,10 @@ GROUP_ALIASES: Dict[str, str] = {
     "deepep": "G3_DeepEP",
     "G3_DeepEP": "G3_DeepEP",
     "G3_4N32G_SymmEP_4GB": "G3_DeepEP",
+    "deepep_v2": "G5_DeepEP_V2",
+    "deepepv2": "G5_DeepEP_V2",
+    "G5_DeepEP_V2": "G5_DeepEP_V2",
+    "G5_4N32G_DeepEP_V2": "G5_DeepEP_V2",
     "mix": "G4_All_Mix",
     "all_mix": "G4_All_Mix",
     "G4_All_Mix": "G4_All_Mix",
@@ -349,7 +353,7 @@ def warmup_nccl_groups(my_groups: List[CommGroupSpec], rank: int, device: Any) -
 
 
 class RealOrSymmDeepEPController:
-    """Manages Real `deep_ep.Buffer` (V1 Hybrid NVLink + NVSHMEM RDMA) across VComm & AMem baselines."""
+    """Manages Real `deep_ep.Buffer` (V1 Hybrid) or `deep_ep.ElasticBuffer` (V2 NCCL GIN) across VComm & baselines."""
 
     def __init__(
         self,
@@ -364,10 +368,13 @@ class RealOrSymmDeepEPController:
         nvl_mb: int,
         rdma_mb: int,
         device: Any,
+        ep_version: str = "v1",
     ) -> None:
         self.system_name = system_name
+        self.ep_version = ep_version
         self.backend = "none"
         self.ep_buf: Any = None
+        self._v2_nccl_pg: Any = None
         self.device = device
         self.rank = rank
         self.world_size = world_size
@@ -393,6 +400,10 @@ class RealOrSymmDeepEPController:
         self.ep_ptr: Any = None
         self.ep_mr: Any = None
         self.init_rkey: int = 0
+
+        if self.ep_version == "v2":
+            self._init_real_deepep_v2()
+            return
 
         use_real = False
         if backend_req in ("auto", "v1_hybrid"):
@@ -499,6 +510,89 @@ class RealOrSymmDeepEPController:
 
         assert self.verify_traffic(), "Initial DeepEP dispatch+combine warmup failed!"
 
+    def _init_real_deepep_v2(self) -> None:
+        import inspect
+        import deep_ep
+        import torch
+        import torch.distributed as dist
+
+        self.topk_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
+        self._v2_nccl_pg = dist.new_group(ranks=list(range(self.world_size)), backend="nccl")
+
+        align_b = 2 * 1024 * 1024
+        req_mb = (self.nvl_mb + self.rdma_mb) if (self.nvl_mb > 0 and self.rdma_mb > 0) else max(self.nvl_mb, self.rdma_mb)
+        req_bytes = ((max(256, req_mb) * 1024 * 1024 + align_b - 1) // align_b) * align_b
+
+        if hasattr(deep_ep, "ElasticBuffer"):
+            hint_b = int(
+                deep_ep.ElasticBuffer.get_buffer_size_hint(
+                    self._v2_nccl_pg,
+                    num_max_tokens_per_rank=self.num_tokens,
+                    hidden=self.hidden_size,
+                    num_topk=self.num_topk,
+                    allow_hybrid_mode=True,
+                )
+            )
+            sym_bytes = max(req_bytes, ((hint_b + align_b - 1) // align_b) * align_b)
+            self.ep_buf = deep_ep.ElasticBuffer(
+                self._v2_nccl_pg,
+                num_bytes=sym_bytes,
+                num_max_tokens_per_rank=self.num_tokens,
+                hidden=self.hidden_size,
+                num_topk=self.num_topk,
+                deterministic=True,
+                allow_hybrid_mode=True,
+                explicitly_destroy=True,
+            )
+            self.backend = "deepep_v2_elastic_gin"
+        elif hasattr(deep_ep, "EPBuffer"):
+            ep_cls = deep_ep.EPBuffer
+            hint_b = req_bytes
+            if hasattr(ep_cls, "get_buffer_size_hint"):
+                try:
+                    hint_b = int(
+                        ep_cls.get_buffer_size_hint(
+                            self._v2_nccl_pg,
+                            num_max_tokens_per_rank=self.num_tokens,
+                            hidden=self.hidden_size,
+                            num_topk=self.num_topk,
+                            allow_hybrid_mode=True,
+                        )
+                    )
+                except TypeError:
+                    hint_b = req_bytes
+            sym_bytes = max(req_bytes, ((hint_b + align_b - 1) // align_b) * align_b)
+            sig = inspect.signature(ep_cls.__init__)
+            cand_kw: Dict[str, Any] = {
+                "num_bytes": sym_bytes,
+                "num_max_tokens_per_rank": self.num_tokens,
+                "hidden": self.hidden_size,
+                "num_experts": self.num_experts,
+                "num_topk": self.num_topk,
+                "deterministic": True,
+                "allow_hybrid_mode": True,
+                "explicitly_destroy": True,
+            }
+            valid_kw = {k: v for k, v in cand_kw.items() if k in sig.parameters}
+            self.ep_buf = ep_cls(self._v2_nccl_pg, **valid_kw)
+            self.backend = "deepep_v2_epbuffer_gin"
+        else:
+            raise RuntimeError("DeepEP V2 (`ElasticBuffer` or `EPBuffer`) is not available in installed `deep_ep`!")
+
+        self.nvl_mb = 0
+        self.rdma_mb = sym_bytes // (1024 * 1024)
+        if self.system_name == "VComm":
+            assert hasattr(self.ep_buf, "_vcomm_adapter"), (
+                "VComm mode expected hooked deep_ep.ElasticBuffer! Ensure enable_deepep_hook() ran before importing deep_ep."
+            )
+        else:
+            assert not hasattr(self.ep_buf, "_vcomm_adapter"), (
+                f"{self.system_name} baseline accidentally loaded VComm DeepEP hook!"
+            )
+
+        torch.cuda.synchronize(self.device)
+        assert self.verify_traffic(), "Initial DeepEP V2 dispatch+combine warmup failed!"
+
     def _init_symmep_fallback(self, local_rank: int, rdma_mb: int) -> None:
         from eval_subeval1_and_2 import (
             VCommPoolConfigC,
@@ -599,17 +693,44 @@ class RealOrSymmDeepEPController:
         topk_idx = (target_ranks * experts_per_rank + local_e).to(self.topk_dtype).contiguous()
         topk_w = torch.full((self.num_tokens, self.num_topk), 1.0 / float(self.num_topk), dtype=torch.float32, device=self.device)
 
-        n_rank, n_rdma, n_exp, in_rank, _ = self.ep_buf.get_dispatch_layout(topk_idx, self.num_experts)
-        recv_x, _, recv_w, _, handle, _ = self.ep_buf.dispatch(
-            x,
-            topk_idx=topk_idx,
-            topk_weights=topk_w,
-            num_tokens_per_rank=n_rank,
-            num_tokens_per_rdma_rank=n_rdma,
-            is_token_in_rank=in_rank,
-            num_tokens_per_expert=n_exp,
-        )
-        comb_x, _, _ = self.ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
+        if self.ep_version == "v2":
+            try:
+                ret = self.ep_buf.dispatch(
+                    x,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_w,
+                    num_experts=self.num_experts,
+                    num_sms=16,
+                )
+            except TypeError:
+                ret = self.ep_buf.dispatch(
+                    x,
+                    topk_idx=topk_idx,
+                    topk_weights=topk_w,
+                    num_experts=self.num_experts,
+                )
+            if len(ret) == 5:
+                recv_x, _recv_idx, recv_w, handle, _ = ret
+            else:
+                recv_x, _recv_idx, recv_w = ret[0], ret[1], ret[2]
+                handle = ret[-2]
+            try:
+                comb_ret = self.ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w, num_sms=16)
+            except TypeError:
+                comb_ret = self.ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
+            comb_x = comb_ret[0]
+        else:
+            n_rank, n_rdma, n_exp, in_rank, _ = self.ep_buf.get_dispatch_layout(topk_idx, self.num_experts)
+            recv_x, _, recv_w, _, handle, _ = self.ep_buf.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_w,
+                num_tokens_per_rank=n_rank,
+                num_tokens_per_rdma_rank=n_rdma,
+                is_token_in_rank=in_rank,
+                num_tokens_per_expert=n_exp,
+            )
+            comb_x, _, _ = self.ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
         torch.cuda.synchronize(self.device)
         ok = bool(torch.isfinite(comb_x).all().item())
         del x, topk_idx, topk_w, recv_x, recv_w, handle, comb_x
@@ -617,7 +738,9 @@ class RealOrSymmDeepEPController:
 
     def destroy(self) -> None:
         if self.ep_buf is not None:
-            if self.num_nodes <= 1 or os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") == "1":
+            if self.ep_version == "v2":
+                self.ep_buf.destroy()
+            elif self.num_nodes <= 1 or os.environ.get("VCOMM_RUN_NVSHMEM_FINALIZE", "0") == "1":
                 self.ep_buf.destroy()
         elif self.ep_pool is not None:
             self.pool_lib.vcommPoolDeregMr(self.ep_mr)
@@ -733,6 +856,7 @@ def main() -> None:
         "G1_P2P": ("P2P", "IntraNode_NVLink_P2P_Only", True, False),
         "G2_RDMA_Buffer": ("RDMA_Buffer", "CrossNode_RoCEv2_RDMA_Only", True, False),
         "G3_DeepEP": ("DeepEP", "DeepEP_Hybrid_NVLink+NVSHMEM_RDMA", False, True),
+        "G5_DeepEP_V2": ("DeepEP_V2", "DeepEP_V2_NCCL_GIN+SymmetricWindow", False, True),
         "G4_All_Mix": ("All_Mix", "Mixed_P2P+RDMA_Buffer+DeepEP", True, True),
     }
     mem_type, transports_desc, has_nccl, has_ep = meta_map[canon_gid]
@@ -773,8 +897,9 @@ def main() -> None:
             nvl_mb=args.nvl_mb,
             rdma_mb=args.rdma_mb,
             device=device,
+            ep_version="v2" if canon_gid == "G5_DeepEP_V2" else "v1",
         )
-        if ep_ctrl.backend != "deepep_v1_hybrid":
+        if ep_ctrl.backend not in ("deepep_v1_hybrid", "deepep_v2_elastic_gin", "deepep_v2_epbuffer_gin"):
             transports_desc = f"{transports_desc}({ep_ctrl.backend})"
 
     torch.cuda.empty_cache()

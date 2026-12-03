@@ -161,3 +161,22 @@ python3 tests/test_profile_dryrun.py   # 批量校验 + HF 声明参数量一致
 - **峰值口径**：64K 没有独立 slime 瀑布流实测 rollout peak；沿用 32K 的 `81.77 GiB`。依据：`weights=56.86`、`mem_fraction_static=0.70` 不变，E2E 实测 KV quota 几乎相同（32K `3.44` vs 64K `3.40 GiB`），只是 `max_bs 8→4`、`waves 16→32`。`Activation+KV` 残差因此与 32K 版接近（`16.4/21.0/21.3/21.3`）。
 - S2 四类实测：pinned-in-rollout `4.94/0.29/0/0`、active comm `3.59`、pinned-in-train `3.6/3.6/0/0`；train 激活池 `15.6/15.6/19.1/18.9 GiB`。
 - 图 (c) x 轴改为自适应（S2 单轮 `99.0/98.9/76.1/55.2s`，32K 版上限 63s 会截断），右端预留 speedup 标注空间。
+
+## 7. 红段拆分：双边 / 单边 buffer 各占多少
+
+`Pinned inactive comm` 段按 JSONL 的 `leak_ep_*` / `leak_nccl_*` 拆成两个子段：
+
+- **图 (a) 红段** = train 侧 buffer 被 pin 在 rollout：`leak_ep_inf` = **train DeepEP 双边 buffer**（`dispatch/combine`，NVLink+RDMA send/recv）+ `leak_nccl_inf` = train NCCL buffer。
+- **图 (b) 红段** = rollout 侧 buffer 被 pin 在 train：`leak_ep_trn` = **rollout SymmEP 单边 buffer**（`vcommPool` 单边 RDMA WRITE）+ `leak_nccl_trn` = rollout NCCL buffer。
+
+实测细分（GiB，`EP + NCCL`）：
+
+| Setting | Scheme | (a) 双边 EP + NCCL | (b) 单边 EP + NCCL |
+| :--- | :--- | :--- | :--- |
+| S1 32K | No-Offload | 4.70 + 0.19 = 4.89 | 3.49 + 0.09 = 3.58 |
+| S1 32K | Upstream 2.32 | 4.70 + 0.04 = 4.74 | 3.49 + 0.08 = 3.57 |
+| S2 64K | No-Offload | 4.72 + 0.22 = 4.94 | 3.49 + 0.10 = 3.59 |
+| S2 64K | Upstream 2.32 | 0.10 + 0.19 = 0.29 | 3.49 + 0.09 = 3.58 |
+| 任意 | Teardown / VCommPool | 0 + 0 | 0 + 0 |
+
+注意 **S2 的 Upstream 双边 buffer 只有 0.1 GiB**（S1 是 4.7 GiB）——NCCL 2.32 在 64K 下把这些 train EP buffer 基本释放了，是真实数据差异，不是 bug。图例去重后五项一行：`Weights / Active comm / Activation + KV cache / Pinned EP buffer / Pinned NCCL buffer`。

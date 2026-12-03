@@ -120,7 +120,9 @@ def load_data(jsonl: Path, rollout_peak_gib: float = 81.77) -> dict:
     roll_active_comm = np.array([_mean_step(r, "roll_active_comm_gib") for r in rows])
     # "Pinned inactive comm" = the train-side NCCL+EP pool still resident during
     # rollout (leak_*_inf). VCommPool removes it -> 0; that is the whole gain.
-    roll_pinned_comm = np.array([_mean_step(r, "leak_nccl_inf") + _mean_step(r, "leak_ep_inf") for r in rows])
+    roll_pinned_ep = np.array([_mean_step(r, "leak_ep_inf") for r in rows])    # train DeepEP (two-sided)
+    roll_pinned_nccl = np.array([_mean_step(r, "leak_nccl_inf") for r in rows])
+    roll_pinned_comm = roll_pinned_ep + roll_pinned_nccl
     roll_avail_kv = np.array([_mean_step(r, "avail_kv_gib") for r in rows])
     # Rollout peak HBM is NOT recorded in the E2E JSONL. Use the measured peak from
     # the companion slime waterfall (h20_slime_qwen3_5_122b_a10b_4x8.json,
@@ -142,7 +144,9 @@ def load_data(jsonl: Path, rollout_peak_gib: float = 81.77) -> dict:
     trn_active_comm = np.array([float(r["mem_ref"]["train_active_comm_gib"]) for r in rows])
     # Mirror the rollout four-bucket view: the wasted bucket here is the rollout
     # comm pool still pinned during train (leak_*_trn, 3.6 -> 0 with VCommPool).
-    trn_pinned_comm = np.array([_mean_step(r, "leak_nccl_trn") + _mean_step(r, "leak_ep_trn") for r in rows])
+    trn_pinned_ep = np.array([_mean_step(r, "leak_ep_trn") for r in rows])     # rollout SymmEP (one-sided)
+    trn_pinned_nccl = np.array([_mean_step(r, "leak_nccl_trn") for r in rows])
+    trn_pinned_comm = trn_pinned_ep + trn_pinned_nccl
     trn_act = np.array([_mean_step(r, "avail_act_gib") for r in rows])
 
     t_rollout = np.array([float(r["t_rollout_s"]) for r in rows])
@@ -163,10 +167,12 @@ def load_data(jsonl: Path, rollout_peak_gib: float = 81.77) -> dict:
     return dict(
         total_hbm=total_hbm, roll_static_cap=roll_static_cap,
         roll_weights=roll_weights, roll_active_comm=roll_active_comm,
+        roll_pinned_ep=roll_pinned_ep, roll_pinned_nccl=roll_pinned_nccl,
         roll_pinned_comm=roll_pinned_comm, roll_act_kv=roll_act_kv,
         roll_avail_kv=roll_avail_kv, roll_runtime=roll_runtime,
         rollout_peak_gib=ROLLOUT_PEAK_GIB,
         trn_wt_opt_grad=trn_wt_opt_grad, trn_active_comm=trn_active_comm,
+        trn_pinned_ep=trn_pinned_ep, trn_pinned_nccl=trn_pinned_nccl,
         trn_pinned_comm=trn_pinned_comm, trn_act=trn_act,
         t_rollout=t_rollout, t_train_ws=t_train_ws, t_sw_vmm=t_sw_vmm,
         t_td_destroy_boot=t_td_destroy_boot, t_td_qp_mr=t_td_qp_mr,
@@ -180,7 +186,8 @@ def plot_ab(d: dict) -> plt.Figure:
     C_WT = "#DCE4EC"
     C_ACTIVE_COMM = "#879BB0"  # active NCCL+EP pool on the current side
     C_ACTHI_KV = "#19967B"     # activations + KV cache (the working set that can grow)
-    C_PINNED = "#DC5353"       # opposite-side comm pool pinned during this phase (wasted)
+    C_PINNED_EP = "#DC5353"     # pinned DeepEP/SymmEP buffer (two-sided / one-sided)
+    C_PINNED_NCCL = "#9E2B2B"   # pinned NCCL buffer (small remainder)
 
     fig = plt.figure(figsize=(FIG_W, FIG_H_AB), facecolor="white")
     # Taller plotting area (top up / bottom down) so the bars read bigger.
@@ -209,8 +216,11 @@ def plot_ab(d: dict) -> plt.Figure:
     ax1.bar(x, d["roll_act_kv"], bw, bottom=b0, color=C_ACTHI_KV,
             edgecolor="#0B5345", linewidth=1.05, label="Activation + KV cache")
     b0 = b0 + d["roll_act_kv"]
-    ax1.bar(x, d["roll_pinned_comm"], bw, bottom=b0, color=C_PINNED,
-            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned inactive comm")
+    ax1.bar(x, d["roll_pinned_ep"], bw, bottom=b0, color=C_PINNED_EP,
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned EP buffer")
+    b0 = b0 + d["roll_pinned_ep"]
+    ax1.bar(x, d["roll_pinned_nccl"], bw, bottom=b0, color=C_PINNED_NCCL,
+            edgecolor="#6B1414", linewidth=1.0, label="Pinned NCCL buffer")
     # One broken-axis mark on panel (a), inside Weights (0 -> 50). The green
     # Activation+KV bucket is shown continuous so its growth reads cleanly.
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
@@ -221,8 +231,8 @@ def plot_ab(d: dict) -> plt.Figure:
                    fmt="{:.1f}")
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] * 0.42,
                    d["roll_act_kv"], d["roll_act_kv"], "white", fontsize=13.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] + d["roll_pinned_comm"] / 2.0,
-                   d["roll_pinned_comm"], d["roll_pinned_comm"], "white", fontsize=11.5,
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_active_comm"] + d["roll_act_kv"] + d["roll_pinned_ep"] / 2.0,
+                   d["roll_pinned_ep"], d["roll_pinned_ep"], "white", fontsize=11.5,
                    fmt="{:.1f}")
     Y_TOP = 83.0
     Y_TICKS = [y_base_a, 56, 65, d["rollout_peak_gib"]]
@@ -253,8 +263,11 @@ def plot_ab(d: dict) -> plt.Figure:
     ax2.bar(x, d["trn_act"], bw, bottom=t0, color=C_ACTHI_KV,
             edgecolor="#0B5345", linewidth=1.05, label="Activation + KV cache")
     t0 = t0 + d["trn_act"]
-    ax2.bar(x, d["trn_pinned_comm"], bw, bottom=t0, color=C_PINNED,
-            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned inactive comm")
+    ax2.bar(x, d["trn_pinned_ep"], bw, bottom=t0, color=C_PINNED_EP,
+            edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Pinned EP buffer")
+    t0 = t0 + d["trn_pinned_ep"]
+    ax2.bar(x, d["trn_pinned_nccl"], bw, bottom=t0, color=C_PINNED_NCCL,
+            edgecolor="#6B1414", linewidth=1.0, label="Pinned NCCL buffer")
     draw_broken_bars_and_axis(ax2, x, bw, y_break_b, gap_h=0.45, tilt=0.22)
     annotate_stack(ax2, x, (y_base_b + d["trn_wt_opt_grad"]) / 2.0 + 1.2,
                    d["trn_wt_opt_grad"], d["trn_wt_opt_grad"] - y_base_b, "#334155", fontsize=12.5)
@@ -263,8 +276,8 @@ def plot_ab(d: dict) -> plt.Figure:
                    fmt="{:.1f}")
     annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] / 2.0,
                    d["trn_act"], d["trn_act"], "white", fontsize=12.5)
-    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] + d["trn_pinned_comm"] / 2.0,
-                   d["trn_pinned_comm"], d["trn_pinned_comm"], "white", fontsize=11.5,
+    annotate_stack(ax2, x, d["trn_wt_opt_grad"] + d["trn_active_comm"] + d["trn_act"] + d["trn_pinned_ep"] / 2.0,
+                   d["trn_pinned_ep"], d["trn_pinned_ep"], "white", fontsize=11.5,
                    fmt="{:.1f}")
     # Same tick labels as (a) so the two panels read on one scale.
     ax2.set_ylim(y_base_b, Y_TOP)
@@ -285,9 +298,9 @@ def plot_ab(d: dict) -> plt.Figure:
             handles.append(h)
             labels.append(lab)
             seen.add(lab)
-    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.015), ncol=4,
-               frameon=False, columnspacing=1.6, handlelength=1.15, handletextpad=0.45,
-               fontsize=13.5)
+    fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.50, 0.015), ncol=5,
+               frameon=False, columnspacing=0.75, handlelength=0.95, handletextpad=0.35,
+               fontsize=10.8)
     return fig
 
 

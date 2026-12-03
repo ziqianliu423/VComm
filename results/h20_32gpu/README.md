@@ -103,7 +103,9 @@
 | Full_Teardown | 56.86 | 0.00 | 7.39 | 2.25 | 66.50 |
 | VCommPool | 56.86 | 0.00 | 8.25 | 1.39 | 66.50 |
 
-**Gain 机制铁证**：Teardown/VComm 把 train 通信池 `4.9G` pause/destroy 掉（`leak→0`），KV 从 `3.46 → 7.39/8.25 GiB`（`+4~4.8G`，与释放量一一对应），`MaxBS 8→17/19`、`Waves 16→8/7`，rollout 大幅缩短。上方约 30% 动态区只承载 **activations / 临时 buffer**，与通信池无关。
+**Gain 机制铁证**：Teardown/VComm 把 train 通信池 `4.9G` pause/destroy 掉（`leak→0`），KV 从 `3.46 → 7.39/8.25 GiB`（`+4~4.8G`，与释放量一一对应），`MaxBS 8→17/19`、`Waves 16→8/7`，rollout 大幅缩短。
+
+**关于上方 30%（28.5 GiB）的诚实说明**：它是 `mem_fraction_static=0.70` 静态池之外、**未被静态池公式刻画、E2E harness 也未逐项测量**的显存余量，rollout 期间实际装着激活、临时 buffer、真正分配的 KV tensor（`≈ avail_kv × 0.85`）与 CUDA Graph workspace 等。因此图中该区只作为 **`<=30%` 上界（unmetered headroom）** 画出，**不代表某一单项的实测值**；静态池内 `Resident`（`1.29/1.39G`）同样是 `66.5 − weights − leak − KV` 的反推残差。有实测字段支撑、可严格归因的只有 `weights / leak / KV` 三项。作为量级参考，独立 slime 显存瀑布流（`h20_slime_...json`，不同并行拓扑）实测 rollout 峰值 `81.77 GiB`，印证 30% 余量确实被动态占用而非空闲。
 
 ---
 

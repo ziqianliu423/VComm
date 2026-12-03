@@ -197,12 +197,15 @@ def plot_ab(d: dict) -> plt.Figure:
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
             edgecolor="#0B5345", linewidth=1.05, label="KV Cache")
     b0 = b0 + d["roll_avail_kv"]          # == roll_static_cap (0.70 x HBM)
-    # dynamic region: NOT covered by 0.70 -- activations / temporary buffers only.
-    # The comm pools are STATIC (they live in the red/orange leak segments), NOT here.
+    # Above the 0.70 cap: remaining ~28.5 GiB is NOT metered by the static-pool
+    # formula. It holds rollout activations / temporary buffers / the actually
+    # allocated KV tensor (avail_kv*0.85) / CUDA-graph workspace etc. The E2E
+    # harness does not break it down item-by-item, so it is shown ONLY as the
+    # unmetered headroom (upper bound), never as a measured component.
     dyn_h = d["total_hbm"] - d["roll_static_cap"]
     ax1.bar(x, dyn_h, bw, bottom=b0, color="#E3EAF1",
             edgecolor="#7C8DA0", linewidth=0.9, linestyle="--", hatch="///",
-            label="Dynamic <=30% (activations/temp)")
+            label="Unmetered headroom (<=30%, act/buf/etc.)")
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
@@ -214,8 +217,8 @@ def plot_ab(d: dict) -> plt.Figure:
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
                    d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
     for xi in x:
-        ax1.text(xi, d["roll_static_cap"] + dyn_h * 0.50, "<=30%",
-                 ha="center", va="center", fontsize=11.5, fontweight="bold",
+        ax1.text(xi, d["roll_static_cap"] + dyn_h * 0.50, "unmetered",
+                 ha="center", va="center", fontsize=10.0, fontweight="bold",
                  color="#64748B", zorder=10)
     ax1.axhline(d["roll_static_cap"], color="#C81E1E", linestyle="--", linewidth=1.3)
     ax1.axhline(d["total_hbm"], color="#C81E1E", linestyle="--", linewidth=1.3)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3.5-122B-A10B: E2E throughput across three settings (4x8 H20, 32 GPU).
+"""Qwen3.5-122B-A10B: E2E throughput across four settings (4x8 H20, 32 GPU).
 
 Paper style matching paper_eval/plot_e2e_normalized_4models.py:
   - single-column 5.4 x 3.1 in, dpi=300, TrueType PDF fonts
@@ -7,10 +7,11 @@ Paper style matching paper_eval/plot_e2e_normalized_4models.py:
   - soft palette: baseline blue / NCCL teal / teardown coral / VComm violet
   - shared top legend in a light frame; NO suptitle, NO panel title
 
-Data sources:
+Settings (S1-S4; full topology/ctx go in the figure caption, not on the x-axis):
   S1 32K/TP2PP1EP32  -> results/h20_32gpu/h20_e2e_compare_qwen3_5_122b_a10b_4x8.jsonl
   S2 64K/TP2PP1EP32  -> cluster ctx65536 JSONL (pasted by user)
   S3 32K/TP1PP2EP32  -> cluster tp1pp2 JSONL (pasted by user)
+  S4 64K/TP1PP2EP32  -> cluster ctx65536+tp1pp2 summary (pasted by user)
 
 Usage:
   python scripts/h20_32gpu/plot_h20_32gpu_three_settings.py \
@@ -44,7 +45,7 @@ plt.rcParams.update({
     "font.size": 12.4,
     "axes.titlesize": 10.8,
     "axes.titleweight": "bold",
-    "axes.labelsize": 11.6,
+    "axes.labelsize": 10.5,
     "axes.labelweight": "bold",
     "xtick.labelsize": 9.6,
     "ytick.labelsize": 10.4,
@@ -64,13 +65,14 @@ SCHEMES = ["No-Offload", "Upstream_NCCL_232", "Full_Teardown", "VCommPool_Full"]
 LABELS = ["No-Offload", "Upstream NCCL", "Full Teardown", "VComm-Fast"]
 COLORS = [C_BASE, C_NCCL, C_TEARDOWN, C_VCOMM]
 DARKS = [C_BASE_DARK, C_NCCL_DARK, C_TEARDOWN_DARK, C_VCOMM_DARK]
-XLABELS = ["32K\nTP2PP1", "64K\nTP2PP1", "32K\nTP1PP2"]
+XLABELS = ["S1", "S2", "S3", "S4"]
 
-# e2e_tok_per_s per scheme, in SCHEMES order, for the three settings.
+# e2e_tok_per_s per scheme, in SCHEMES order, for the four settings.
 TOKS = np.array([
     [563773.4, 546515.7, 465094.0, 748564.6],  # S1 32K TP2PP1EP32
     [416221.2, 416373.6, 541019.3, 746417.2],  # S2 64K TP2PP1EP32
     [601261.8, 594289.5, 504089.4, 847628.7],  # S3 32K TP1PP2EP32
+    [433678.4, 428108.5, 574078.1, 804593.3],  # S4 64K TP1PP2EP32
 ], dtype=float)
 
 
@@ -82,7 +84,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     fig, ax = plt.subplots(figsize=(5.4, 3.1), dpi=300, facecolor="white")
-    fig.subplots_adjust(left=0.12, right=0.98, bottom=0.24, top=0.73)
+    fig.subplots_adjust(left=0.155, right=0.98, bottom=0.22, top=0.73)
 
     x = np.arange(len(XLABELS))
     bar_w = 0.185
@@ -99,7 +101,7 @@ def main() -> None:
     ax.set_xlim(-0.58, len(XLABELS) - 1 + 0.58)
     ax.set_xticks(x)
     ax.set_xticklabels(XLABELS)
-    ax.set_ylabel("E2E throughput (tok/s)")
+    ax.set_ylabel("E2E throughput (tok/s)", labelpad=6)
     ax.grid(axis="y", linestyle=":", alpha=0.45, zorder=0)
 
     legend_handles = [

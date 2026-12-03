@@ -1,0 +1,9 @@
+========================================================================
+>>> Ray Head 已启动！请在另外 3 台 H20 从节点 (Node 1..3) 粘贴下面这一行命令：
+------------------------------------------------------------------------
+cd /root/workspace/VComm && git fetch origin main && git reset --hard origin/main && RAY_HEAD_PORT=6389 bash scripts/h20_32gpu/run_32gpu_all.sh worker 29.181.208.29
+========================================================================
+2026-12-03 10:36:33,077 INFO worker.py:1841 -- Connecting to existing Ray cluster at address: 29.181.208.29:6389...
+2026-12-03 10:36:33,104 INFO worker.py:2038 -- Connected to Ray cluster.
+[Ray Cluster] GPUs online: 8/32 (alive nodes: 29.181.208.29)
+[2026-12-03 10:37:50,728 E 742687 742717] rpc_client.h:204: Failed to connect to GCS within 60 seconds. GCS may have been killed. It's either GCS is terminated by `ray stop` or is killed unexpectedly. If it is killed unexpectedly, see the log file gcs_server.out. https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#logging-directory-structure. The program will terminate.

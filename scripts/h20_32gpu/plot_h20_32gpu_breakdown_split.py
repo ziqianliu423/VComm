@@ -174,63 +174,36 @@ def plot_ab(d: dict) -> plt.Figure:
     x = np.arange(4)
     bw = 0.60
 
-    # ---- (a) Rollout HBM: show the FULL 95 GiB ----
-    # The 0.70 line is ONLY the SGLang *static-pool* cap (weights + resident +
-    # TRAIN comm-pool leak + KV cache).  The comm-pool leak (red) IS INSIDE the
-    # static pool: it is the train-side NCCL/DeepEP buffer (~4.9 GiB) that
-    # No-Offload fails to release, stealing KV. VCommPool pauses it -> leak=0
-    # -> KV grows by the same amount. That is the entire gain mechanism.
-    # Only activations / temporary buffers live in the uncapped ~30% above.
-    # Ending the axis at 66.5 GiB wrongly implies "rollout uses only 0.70 x HBM".
+    # ---- (a) Rollout HBM: ONLY the measured components, no 0.70 cap line ----
+    # The E2E harness records exactly three rollout-side HBM fields: weights,
+    # train-comm-pool leak, and KV quota. Resident (66.5 - those three) is a
+    # reverse-derived residue and the ~30% above 0.70 is unmetered, so neither
+    # is drawn here. Bars stop at the measured sum (~65 GiB); the gain is
+    # visible as the red leak segment (4.89->0) converting into KV (3.46->8.25).
     ax1 = fig.add_subplot(gs[0, 0])
     y_base_a, y_break_a = 50.0, 51.2
-    # static pool: capped at 0.70 x HBM
     ax1.bar(x, d["roll_weights"] - y_base_a, bw, bottom=y_base_a,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights")
     b0 = d["roll_weights"].copy()
-    ax1.bar(x, d["roll_resident"], bw, bottom=b0, color=C_RESID,
-            edgecolor="#52657A", linewidth=0.9, label="Resident")
-    b0 = b0 + d["roll_resident"]
     ax1.bar(x, d["roll_leak"], bw, bottom=b0, color=C_LEAK_A,
             edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Train comm pool (leaked in rollout)")
     b0 = b0 + d["roll_leak"]
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
             edgecolor="#0B5345", linewidth=1.05, label="KV Cache")
-    b0 = b0 + d["roll_avail_kv"]          # == roll_static_cap (0.70 x HBM)
-    # Above the 0.70 cap: remaining ~28.5 GiB is NOT metered by the static-pool
-    # formula. It holds rollout activations / temporary buffers / the actually
-    # allocated KV tensor (avail_kv*0.85) / CUDA-graph workspace etc. The E2E
-    # harness does not break it down item-by-item, so it is shown ONLY as the
-    # unmetered headroom (upper bound), never as a measured component.
-    dyn_h = d["total_hbm"] - d["roll_static_cap"]
-    ax1.bar(x, dyn_h, bw, bottom=b0, color="#E3EAF1",
-            edgecolor="#7C8DA0", linewidth=0.9, linestyle="--", hatch="///",
-            label="Unmetered headroom (<=30%, act/buf/etc.)")
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] / 2.0,
-                   d["roll_resident"], d["roll_resident"], "#334155", fontsize=10.5, min_h=1.0,
-                   fmt="{:.1f}")
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] + d["roll_leak"] / 2.0,
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_leak"] / 2.0,
                    d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_resident"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
                    d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
-    for xi in x:
-        ax1.text(xi, d["roll_static_cap"] + dyn_h * 0.50, "unmetered",
-                 ha="center", va="center", fontsize=10.0, fontweight="bold",
-                 color="#64748B", zorder=10)
-    ax1.axhline(d["roll_static_cap"], color="#C81E1E", linestyle="--", linewidth=1.3)
-    ax1.axhline(d["total_hbm"], color="#C81E1E", linestyle="--", linewidth=1.3)
-    ax1.text(3.44, d["total_hbm"] + 0.35, "HBM Cap (95G)",
-             ha="right", va="bottom", fontsize=11.5, fontweight="bold", color="#C81E1E")
-    ax1.set_ylim(y_base_a, 98.8)
-    ax1.set_yticks([y_base_a, 56, 66.5, 95])
-    ax1.set_yticklabels(["0", "56", "66.5", "95"])
+    ax1.set_ylim(y_base_a, 67.5)
+    ax1.set_yticks([y_base_a, 56, 60, 65])
+    ax1.set_yticklabels(["0", "56", "60", "65"])
     ax1.set_xticks(x)
     ax1.set_xticklabels(schemes_x)
     ax1.set_ylabel("HBM (GiB)")
-    ax1.set_title("(a) Rollout: 0.70 = static only", pad=8)
+    ax1.set_title("(a) Rollout HBM (measured)", pad=8)
     ax1.grid(axis="y", linestyle=":", alpha=0.45)
 
     # ---- (b) Train HBM ----

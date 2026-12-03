@@ -119,7 +119,13 @@ def load_data(jsonl: Path) -> dict:
     roll_weights = np.array([float(r["mem_ref"]["rollout_weights_gib"]) for r in rows])
     roll_leak = np.array([_mean_step(r, "leak_nccl_inf") + _mean_step(r, "leak_ep_inf") for r in rows])
     roll_avail_kv = np.array([_mean_step(r, "avail_kv_gib") for r in rows])
-    roll_resident = np.maximum(0.0, roll_static_cap - roll_weights - roll_leak - roll_avail_kv)
+    # Rollout peak HBM is NOT recorded in the E2E JSONL. Use the measured peak from
+    # the companion slime waterfall (h20_slime_qwen3_5_122b_a10b_4x8.json,
+    # avg_rollout_peak_hbm_gib=81.77, same model but a different TP/PP topology).
+    # The gap between that peak and the three measured components is labeled as
+    # "Runtime (act/graph/etc.)" -- a reference-scale residual, not E2E-measured.
+    ROLLOUT_PEAK_GIB = 81.77
+    roll_runtime = np.maximum(0.0, ROLLOUT_PEAK_GIB - roll_weights - roll_leak - roll_avail_kv)
 
     # (b) Train: every segment must come from the JSONL measurements. The old hardcoded
     # 66.27 GiB weight+optimizer and the 95-GiB-residual "train comm" (7.3 GiB) did not
@@ -148,7 +154,7 @@ def load_data(jsonl: Path) -> dict:
     return dict(
         total_hbm=total_hbm, roll_static_cap=roll_static_cap,
         roll_weights=roll_weights, roll_leak=roll_leak, roll_avail_kv=roll_avail_kv,
-        roll_resident=roll_resident,
+        roll_runtime=roll_runtime, rollout_peak_gib=ROLLOUT_PEAK_GIB,
         trn_wt_opt_grad=trn_wt_opt_grad, trn_avail_act=trn_avail_act,
         trn_leak_roll=trn_leak_roll, trn_active_comm=trn_active_comm, trn_reserved=trn_reserved,
         t_rollout=t_rollout, t_train_ws=t_train_ws, t_sw_vmm=t_sw_vmm,
@@ -163,6 +169,7 @@ def plot_ab(d: dict) -> plt.Figure:
     C_WT, C_RT = "#DCE4EC", "#879BB0"
     C_LEAK_A, C_LEAK_B = "#DC5353", "#E47E42"
     C_KV_GOOD, C_ACT_HI = "#19967B", "#2F72B8"
+    C_RUNTIME = "#7C6BA8"  # activations / CUDA Graph / transient buffers / real KV alloc
     C_RESID = "#B9C3CE"   # non-rollout resident state inside the 0.70 static pool
     C_FREE = "#E8EDF2"    # unallocated / reserved HBM below the 95 GiB cap
 
@@ -174,12 +181,14 @@ def plot_ab(d: dict) -> plt.Figure:
     x = np.arange(4)
     bw = 0.60
 
-    # ---- (a) Rollout HBM: ONLY the measured components, no 0.70 cap line ----
-    # The E2E harness records exactly three rollout-side HBM fields: weights,
-    # train-comm-pool leak, and KV quota. Resident (66.5 - those three) is a
-    # reverse-derived residue and the ~30% above 0.70 is unmetered, so neither
-    # is drawn here. Bars stop at the measured sum (~65 GiB); the gain is
-    # visible as the red leak segment (4.89->0) converting into KV (3.46->8.25).
+    # ---- (a) Rollout HBM: measured components + residual up to the 81.77 GiB peak ----
+    # The E2E JSONL records three rollout-side fields (weights, train-comm-pool leak,
+    # KV quota); their sum is only ~65 GiB. The independent slime waterfall on the
+    # same model measured avg_rollout_peak_hbm_gib=81.77, so activations, CUDA Graph
+    # workspace, transient buffers and the *actually allocated* KV tensors must
+    # occupy the remaining ~16-17 GiB. We stack that residual explicitly instead of
+    # leaving the bars at 65 GiB. It is a reference-scale residual, NOT four
+    # per-scheme E2E measurements -- the label says so.
     ax1 = fig.add_subplot(gs[0, 0])
     y_base_a, y_break_a = 50.0, 51.2
     ax1.bar(x, d["roll_weights"] - y_base_a, bw, bottom=y_base_a,
@@ -189,7 +198,11 @@ def plot_ab(d: dict) -> plt.Figure:
             edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Train comm pool (leaked in rollout)")
     b0 = b0 + d["roll_leak"]
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
-            edgecolor="#0B5345", linewidth=1.05, label="KV Cache")
+            edgecolor="#0B5345", linewidth=1.05, label="KV quota")
+    b0 = b0 + d["roll_avail_kv"]
+    ax1.bar(x, d["roll_runtime"], bw, bottom=b0, color=C_RUNTIME,
+            edgecolor="#4C3D78", linewidth=1.05,
+            label="Runtime (act/graph/KV alloc, ref)")
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
@@ -197,13 +210,15 @@ def plot_ab(d: dict) -> plt.Figure:
                    d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
     annotate_stack(ax1, x, d["roll_weights"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
                    d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
-    ax1.set_ylim(y_base_a, 67.5)
-    ax1.set_yticks([y_base_a, 56, 60, 65])
-    ax1.set_yticklabels(["0", "56", "60", "65"])
+    annotate_stack(ax1, x, b0 + d["roll_runtime"] / 2.0,
+                   d["roll_runtime"], d["roll_runtime"], "white", fontsize=13.0)
+    ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 2.7)
+    ax1.set_yticks([y_base_a, 56, 65, d["rollout_peak_gib"]])
+    ax1.set_yticklabels(["0", "56", "65", "81.8"])
     ax1.set_xticks(x)
     ax1.set_xticklabels(schemes_x)
     ax1.set_ylabel("HBM (GiB)")
-    ax1.set_title("(a) Rollout HBM (measured)", pad=8)
+    ax1.set_title("(a) Rollout HBM (81.8 GiB peak)", pad=8)
     ax1.grid(axis="y", linestyle=":", alpha=0.45)
 
     # ---- (b) Train HBM ----

@@ -536,10 +536,64 @@ tms_verify_and_fix || fail "torch_memory_saver preload .so could not be installe
 #    IMPORTANT: Always preload VComm libnccl 2.32.7 & `import torch` BEFORE
 #    `import deep_ep` so `libc10.so` and `ncclTeamWorld` resolve cleanly!
 # ------------------------------------------------------------------------------
+REQUIRE_V2="${VCOMM_REQUIRE_DEEPEP_V2:-0}"
+
+ensure_vcomm_nccl_dev_headers() {
+  # Guarantee `${EP_ROOT}/include` contains `nccl.h`, `nccl_device.h`, and
+  # `nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h` (+ `libnccl.so` symlinks)
+  # in < 0.2s without triggering a full `vcomm_nccl` NVCC rebuild.
+  if [ -f "${EP_ROOT}/lib/libnccl.so.2.32.7" ]; then
+    [ -e "${EP_ROOT}/lib/libnccl.so.2" ] || ln -sf libnccl.so.2.32.7 "${EP_ROOT}/lib/libnccl.so.2" 2>/dev/null || true
+    [ -e "${EP_ROOT}/lib/libnccl.so" ] || ln -sf libnccl.so.2 "${EP_ROOT}/lib/libnccl.so" 2>/dev/null || true
+  fi
+  if [ -f "${EP_ROOT}/include/nccl.h" ] && \
+     [ -f "${EP_ROOT}/include/nccl_device.h" ] && \
+     [ -f "${EP_ROOT}/include/nccl_device/core.h" ] && \
+     [ -f "${EP_ROOT}/include/nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h" ]; then
+    return 0
+  fi
+  mkdir -p "${EP_ROOT}/include" 2>/dev/null || true
+  if [ -d "${REPO_ROOT}/vcomm_nccl/build/include/nccl_device" ] && [ -f "${REPO_ROOT}/vcomm_nccl/build/include/nccl_device.h" ]; then
+    cp -af "${REPO_ROOT}/vcomm_nccl/build/include/"* "${EP_ROOT}/include/" 2>/dev/null || true
+  fi
+  if [ ! -f "${EP_ROOT}/include/nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h" ] && \
+     [ -d "${REPO_ROOT}/vcomm_nccl/src/include/nccl_device" ]; then
+    local nsrc="${REPO_ROOT}/vcomm_nccl/src"
+    if [ ! -f "${EP_ROOT}/include/nccl.h" ] && [ -f "${nsrc}/nccl.h.in" ] && [ -f "${REPO_ROOT}/vcomm_nccl/makefiles/version.mk" ]; then
+      local maj min pat ver
+      maj="$(awk -F':=' '/^NCCL_MAJOR/ {gsub(/[[:space:]]/,"",$2); print $2}' "${REPO_ROOT}/vcomm_nccl/makefiles/version.mk")"
+      min="$(awk -F':=' '/^NCCL_MINOR/ {gsub(/[[:space:]]/,"",$2); print $2}' "${REPO_ROOT}/vcomm_nccl/makefiles/version.mk")"
+      pat="$(awk -F':=' '/^NCCL_PATCH/ {gsub(/[[:space:]]/,"",$2); print $2}' "${REPO_ROOT}/vcomm_nccl/makefiles/version.mk")"
+      ver="$(printf '%d%02d%02d' "${maj:-2}" "${min:-32}" "${pat:-7}")"
+      sed -e "s/\${nccl:Major}/${maj:-2}/g" \
+          -e "s/\${nccl:Minor}/${min:-32}/g" \
+          -e "s/\${nccl:Patch}/${pat:-7}/g" \
+          -e "s/\${nccl:Suffix}//g" \
+          -e "s/\${nccl:Version}/${ver}/g" \
+          "${nsrc}/nccl.h.in" > "${EP_ROOT}/include/nccl.h"
+    fi
+    cp -f "${nsrc}/include/nccl_device.h" "${EP_ROOT}/include/" 2>/dev/null || true
+    cp -af "${nsrc}/include/nccl_device" "${EP_ROOT}/include/" 2>/dev/null || true
+    if [ -d "${nsrc}/transport/net_ib/gdaki/doca-gpunetio/include" ]; then
+      mkdir -p "${EP_ROOT}/include/nccl_device/gin/gdaki/doca_gpunetio"
+      cp -af "${nsrc}/transport/net_ib/gdaki/doca-gpunetio/include/"* "${EP_ROOT}/include/nccl_device/gin/gdaki/doca_gpunetio/" 2>/dev/null || true
+    fi
+    if [ -d "${nsrc}/transport/net_efa_gda/efa-dp-direct/include" ]; then
+      mkdir -p "${EP_ROOT}/include/nccl_device/transport/net_efa_gda/efa-dp-direct/include"
+      cp -af "${nsrc}/transport/net_efa_gda/efa-dp-direct/include/"* "${EP_ROOT}/include/nccl_device/transport/net_efa_gda/efa-dp-direct/include/" 2>/dev/null || true
+    fi
+  fi
+  [ -f "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" ] && \
+    cp -f "${REPO_ROOT}/vcomm_pool/include/vcomm_pool.h" "${EP_ROOT}/include/" 2>/dev/null || true
+}
+
+ensure_vcomm_nccl_dev_headers
+
 DEEPEP_VERIFY_PY='
 import ctypes, os
 from pathlib import Path
 ep_root = Path(os.environ.get("EP_NCCL_ROOT_DIR", os.environ.get("VCOMM_HOME", "/opt/vcomm")))
+req_v2 = os.environ.get("VCOMM_REQUIRE_DEEPEP_V2", "0") == "1"
 for so in (ep_root / "lib" / "libvcomm_pool.so", ep_root / "lib" / "libnccl.so.2.32.7"):
     if so.is_file():
         try:
@@ -549,6 +603,10 @@ for so in (ep_root / "lib" / "libvcomm_pool.so", ep_root / "lib" / "libnccl.so.2
 import torch, wandb, ray, torch_memory_saver, deep_ep
 bufs = [n for n in ("Buffer", "ElasticBuffer", "EPBuffer", "BucketBuffer") if hasattr(deep_ep, n)]
 assert bufs, "deep_ep exposes no buffer class: " + str(deep_ep.__file__)
+if req_v2:
+    assert ("ElasticBuffer" in bufs or "EPBuffer" in bufs), (
+        "VCOMM_REQUIRE_DEEPEP_V2=1, but deep_ep (" + str(deep_ep.__file__) + ") only exports " + str(bufs)
+    )
 print(
     "[DEPS-OK] torch=" + str(torch.__version__)
     + " | ray=" + str(ray.__version__)
@@ -559,7 +617,7 @@ print(
 '
 
 deepep_ok() {
-  EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}" >/dev/null 2>&1
+  VCOMM_REQUIRE_DEEPEP_V2="${REQUIRE_V2}" EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}" >/dev/null 2>&1
 }
 
 nvshmem_dir_ok() {
@@ -629,11 +687,18 @@ clone_deepep_ref() {
   local dest="$1"
   local ref="${2:-}"
   if [[ -n "${ref}" && "${ref}" != "main" && "${ref}" != "HEAD" ]]; then
-    if [[ "${ref}" =~ ^[0-9a-f]{12,40}$ ]]; then
-      robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 50 || return 1
-      git -C "${dest}" checkout "${ref}" 2>/dev/null \
-        || { git -C "${dest}" fetch --depth 1 origin "${ref}" && git -C "${dest}" checkout FETCH_HEAD; } \
-        || return 1
+    if [[ "${ref}" =~ ^[0-9a-f]{7,40}$ ]]; then
+      robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 250 || return 1
+      if ! git -C "${dest}" checkout "${ref}" >/dev/null 2>&1; then
+        if git -C "${dest}" fetch --depth 1 origin "${ref}" >/dev/null 2>&1; then
+          git -C "${dest}" checkout FETCH_HEAD >/dev/null 2>&1 || return 1
+        elif git -C "${dest}" fetch --unshallow origin >/dev/null 2>&1 && git -C "${dest}" checkout "${ref}" >/dev/null 2>&1; then
+          :
+        else
+          robust_git_clone "deepseek-ai/DeepEP" "${dest}" || return 1
+          git -C "${dest}" checkout "${ref}" >/dev/null 2>&1 || return 1
+        fi
+      fi
     else
       robust_git_clone "deepseek-ai/DeepEP" "${dest}" --depth 1 --branch "${ref}" --recursive || return 1
     fi
@@ -645,19 +710,72 @@ clone_deepep_ref() {
   return 0
 }
 
+purge_shadowing_deepep() {
+  local keep_src="${1:-}"
+  "${PY_BIN}" -m pip uninstall -y deep-ep deep_ep >/dev/null 2>&1 || true
+  "${PY_BIN}" - "${keep_src}" <<'PY' >/dev/null 2>&1 || true
+import shutil, site, sys, sysconfig
+from pathlib import Path
+
+keep = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 and sys.argv[1] else None
+dirs = []
+for d in [sysconfig.get_paths().get("purelib", ""), sysconfig.get_paths().get("platlib", "")]:
+    if d and Path(d).is_dir() and Path(d) not in dirs:
+        dirs.append(Path(d))
+if hasattr(site, "getsitepackages"):
+    for d in site.getsitepackages():
+        if d and Path(d).is_dir() and Path(d) not in dirs:
+            dirs.append(Path(d))
+
+for sd in dirs:
+    for pat in ("deep_ep_cpp*.so", "*deep_ep*.pth", "__editable___deep_ep*"):
+        for p in sd.glob(pat):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    for sub in ("deep_ep",):
+        dp = sd / sub
+        if dp.is_symlink():
+            dp.unlink(missing_ok=True)
+        elif dp.is_dir() and (keep is None or dp.resolve() != (keep / "deep_ep").resolve()):
+            shutil.rmtree(dp, ignore_errors=True)
+    for dist_info in list(sd.glob("deep_ep-*.dist-info")) + list(sd.glob("deep_ep*.egg-info")):
+        shutil.rmtree(dist_info, ignore_errors=True)
+    ei = sd / "easy-install.pth"
+    if ei.is_file():
+        lines = ei.read_text(encoding="utf-8", errors="ignore").splitlines()
+        cleaned = []
+        for ln in lines:
+            s = ln.strip()
+            if "deepep" in s.lower() and (keep is None or str(keep) not in s):
+                continue
+            cleaned.append(ln)
+        if len(cleaned) != len(lines):
+            ei.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
+PY
+}
+
 build_deepep_tree() {
   local src_dir="$1"
   ensure_cpp_ext_headers
+  ensure_vcomm_nccl_dev_headers
 
-  # Populate `third-party/fmt` or `third-party/deep_jit` submodules if missing
+  # Populate `third-party/fmt` or `third-party/deep_jit` submodules (pinned to exact commit SHA!)
   if grep -q 'third-party/fmt' "${src_dir}/setup.py" 2>/dev/null && \
      [ ! -f "${src_dir}/third-party/fmt/include/fmt/core.h" ]; then
     echo ">>> [DEPS] Populating DeepEP third-party/fmt header dependency ..."
     git -C "${src_dir}" submodule update --init --recursive 2>/dev/null || true
     if [ ! -f "${src_dir}/third-party/fmt/include/fmt/core.h" ]; then
+      local fmt_sha=""
+      fmt_sha="$(git -C "${src_dir}" ls-tree HEAD third-party/fmt 2>/dev/null | awk '{print $3}' || true)"
       mkdir -p "${src_dir}/third-party"
-      robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 --branch 10.2.1 || \
-        robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 || return 1
+      if [ -n "${fmt_sha}" ] && robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt"; then
+        git -C "${src_dir}/third-party/fmt" checkout "${fmt_sha}" >/dev/null 2>&1 || true
+      else
+        robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 --branch 10.2.1 || \
+          robust_git_clone "fmtlib/fmt" "${src_dir}/third-party/fmt" --depth 1 || return 1
+      fi
     fi
   fi
   if grep -q 'third-party/deep_jit' "${src_dir}/setup.py" 2>/dev/null && \
@@ -665,8 +783,15 @@ build_deepep_tree() {
     echo ">>> [DEPS] Populating DeepEP third-party/deep_jit header dependency ..."
     git -C "${src_dir}" submodule update --init --recursive 2>/dev/null || true
     if [ ! -d "${src_dir}/third-party/deep_jit/include" ]; then
+      local dj_sha=""
+      dj_sha="$(git -C "${src_dir}" ls-tree HEAD third-party/deep_jit 2>/dev/null | awk '{print $3}' || true)"
       mkdir -p "${src_dir}/third-party"
-      robust_git_clone "deepseek-ai/DeepJIT" "${src_dir}/third-party/deep_jit" --depth 1 || return 1
+      if [ -n "${dj_sha}" ]; then
+        robust_git_clone "deepseek-ai/DeepJIT" "${src_dir}/third-party/deep_jit" || return 1
+        git -C "${src_dir}/third-party/deep_jit" checkout "${dj_sha}" >/dev/null 2>&1 || true
+      else
+        robust_git_clone "deepseek-ai/DeepJIT" "${src_dir}/third-party/deep_jit" --depth 1 || return 1
+      fi
     fi
   fi
 
@@ -755,11 +880,14 @@ build_deepep_tree() {
   fi
   rm -f "${probe_obj}"
 
+  purge_shadowing_deepep "${src_dir}"
+
   echo ">>> [DEPS] Compiling DeepEP from ${src_dir} (ARCH=${det_arch_dot}, CXX=${cxx_resolved}, NVSHMEM=${nvshmem_root:-none}, NCCL=${ep_nccl_cur}) -> log: ${BUILD_LOG}"
   (
     cd "${src_dir}"
     rm -rf build ./*.egg-info deep_ep_cpp*.so deep_ep/deep_ep_cpp*.so deep_ep/_C*.so 2>/dev/null || true
     export CUDA_HOME="${cuda_home_cur}"
+    export PATH="${cuda_home_cur}/bin:${PATH}"
     export PIP_NO_BUILD_ISOLATION=1
     export CXX="${cxx_resolved}"
     export CC="${cc_cur}"
@@ -817,9 +945,14 @@ print(cands[0] if cands else "")
   return 0
 }
 
+src_has_deepep_v2() {
+  local d="$1"
+  grep -rqE 'ElasticBuffer|EPBuffer' "${d}/deep_ep" "${d}/csrc" 2>/dev/null
+}
+
 if ! deepep_ok; then
   if [[ "${VCOMM_SKIP_DEEPEP_INSTALL:-0}" = "1" ]]; then
-    fail "deep_ep missing (VCOMM_SKIP_DEEPEP_INSTALL=1)."
+    fail "deep_ep missing or lacks V2 ElasticBuffer/EPBuffer (VCOMM_SKIP_DEEPEP_INSTALL=1)."
   fi
 
   DEFAULT_DEEPEP_BASE="/root/workspace"
@@ -837,19 +970,21 @@ if ! deepep_ok; then
     build_deepep_tree "${DEEPEP_SRC}" || fail "DeepEP build failed for explicit DEEPEP_GIT_REF=${DEEPEP_GIT_REF}"
     BUILT_DEEPEP=1
   else
-    # Case B: Existing local DeepEP checkout (skip if it's V2.5/V2.6 deep_jit on CUDA 12)
+    # Case B: Existing local DeepEP checkout (skip if V1-only when REQUIRE_V2=1, or if V2.5/V2.6 deep_jit on CUDA 12)
     if DEEPEP_SRC="$(find_deepep_src)"; then
-      if grep -q "deep_jit" "${DEEPEP_SRC}/setup.py" 2>/dev/null && ! deepep_v2_jit_env_compatible; then
-        echo ">>> [DEPS] Existing ${DEEPEP_SRC} uses DeepEP V2.6 deep_jit (requires CUDA>=13 + torch stable ABI); switching to CUDA 12 compatible dual V1+V2 DeepEP ..."
+      if [[ "${REQUIRE_V2}" = "1" ]] && ! src_has_deepep_v2 "${DEEPEP_SRC}"; then
+        echo ">>> [DEPS] Existing ${DEEPEP_SRC} is V1-only (no ElasticBuffer/EPBuffer); upgrading to dual V1+V2 DeepEP ..."
+      elif grep -q "deep_jit" "${DEEPEP_SRC}/setup.py" 2>/dev/null && ! deepep_v2_jit_env_compatible; then
+        echo ">>> [DEPS] Existing ${DEEPEP_SRC} uses DeepEP V2.5+ deep_jit (requires CUDA>=13 + torch stable ABI); switching to CUDA 12 compatible dual V1+V2 DeepEP ..."
       elif build_deepep_tree "${DEEPEP_SRC}" && deepep_ok; then
         BUILT_DEEPEP=1
       fi
     fi
 
     # Case C: Clone & build best compatible DeepEP tier automatically:
-    #   Tier 1 (CUDA>=13 + stable ABI): `main`
+    #   Tier 1 (CUDA>=13 + stable ABI): `main` (`EPBuffer` V2.5+)
     #   Tier 2 (CUDA 12.x + VComm NCCL 2.32.7): `DEEPEP_DUAL_REF` (`Buffer` V1 + `ElasticBuffer` V2)
-    #   Tier 3 (universal V1 fallback): `DEEPEP_COMPAT_REF` (`v1.2.1` NVSHMEM `Buffer`)
+    #   Tier 3 (universal V1 fallback, ONLY when REQUIRE_V2 != 1): `DEEPEP_COMPAT_REF` (`v1.2.1` NVSHMEM `Buffer`)
     if [[ "${BUILT_DEEPEP}" -eq 0 ]] && deepep_v2_jit_env_compatible; then
       MAIN_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-main"
       echo ">>> [DEPS] Cloning & building DeepEP main (CUDA>=13 V2) -> ${MAIN_SRC}"
@@ -861,6 +996,9 @@ if ! deepep_ok; then
     if [[ "${BUILT_DEEPEP}" -eq 0 ]]; then
       DUAL_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-dual-${DEEPEP_DUAL_REF:0:7}"
       echo ">>> [DEPS] Cloning & building dual-backend DeepEP (${DEEPEP_DUAL_REF:0:7}: V1 Buffer + V2 ElasticBuffer) -> ${DUAL_SRC}"
+      if [[ -f "${DUAL_SRC}/setup.py" ]] && ! src_has_deepep_v2 "${DUAL_SRC}"; then
+        rm -rf "${DUAL_SRC}"
+      fi
       if ( [[ -f "${DUAL_SRC}/setup.py" ]] || clone_deepep_ref "${DUAL_SRC}" "${DEEPEP_DUAL_REF}" ) && \
          build_deepep_tree "${DUAL_SRC}" && deepep_ok; then
         BUILT_DEEPEP=1
@@ -868,6 +1006,9 @@ if ! deepep_ok; then
     fi
 
     if [[ "${BUILT_DEEPEP}" -eq 0 ]]; then
+      if [[ "${REQUIRE_V2}" = "1" ]]; then
+        fail "DeepEP V2 build (${DEEPEP_DUAL_REF:0:7}) failed! Refusing V1-only fallback because VCOMM_REQUIRE_DEEPEP_V2=1 (see ${BUILD_LOG})."
+      fi
       COMPAT_SRC="${DEFAULT_DEEPEP_BASE}/DeepEP-${DEEPEP_COMPAT_REF}"
       echo ">>> [DEPS] Falling back to DeepEP ${DEEPEP_COMPAT_REF} (V1 NVSHMEM Buffer) -> ${COMPAT_SRC}"
       ( [[ -f "${COMPAT_SRC}/setup.py" ]] || clone_deepep_ref "${COMPAT_SRC}" "${DEEPEP_COMPAT_REF}" ) \
@@ -897,7 +1038,7 @@ if [ "${TORCH_AFTER_VER}" != "${TORCH_EXACT_VER}" ]; then
   fail "Container torch version changed unexpectedly (${TORCH_EXACT_VER} -> ${TORCH_AFTER_VER})!"
 fi
 
-if ! EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}"; then
+if ! VCOMM_REQUIRE_DEEPEP_V2="${REQUIRE_V2}" EP_NCCL_ROOT_DIR="${EP_ROOT}" "${PY_BIN}" -c "${DEEPEP_VERIFY_PY}"; then
   echo "[DEPS-FAIL] deep_ep / runtime deps still not usable on $(hostname) with ${PY_BIN}." >&2
   echo "            Check ${BUILD_LOG}" >&2
   exit 1

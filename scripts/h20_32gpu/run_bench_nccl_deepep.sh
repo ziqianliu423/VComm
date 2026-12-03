@@ -249,6 +249,27 @@ PORT_VCOMM="${PORT_VCOMM:-29612}"
 PORT_NATIVE_V2="${PORT_NATIVE_V2:-29613}"
 PORT_VCOMM_V2="${PORT_VCOMM_V2:-29614}"
 
+CUDA_HOME_CUR="${CUDA_HOME:-/usr/local/cuda}"
+if [ ! -d "${CUDA_HOME_CUR}/include" ]; then
+  for cand in /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda-12* /usr/local/cuda*; do
+    if [ -d "${cand}/include" ]; then CUDA_HOME_CUR="${cand}"; break; fi
+  done
+fi
+
+# Ensure `/opt/vcomm/include` has `nccl_device.h` + `doca_gpunetio_device.h` for DeepEP V2 & DeepJIT
+if [ -f /opt/vcomm/lib/libnccl.so.2.32.7 ]; then
+  [ -e /opt/vcomm/lib/libnccl.so.2 ] || ln -sf libnccl.so.2.32.7 /opt/vcomm/lib/libnccl.so.2 2>/dev/null || true
+  [ -e /opt/vcomm/lib/libnccl.so ] || ln -sf libnccl.so.2 /opt/vcomm/lib/libnccl.so 2>/dev/null || true
+  if [ ! -f /opt/vcomm/include/nccl_device/gin/gdaki/doca_gpunetio/doca_gpunetio_device.h ] && \
+     [ -d "${REPO_ROOT}/vcomm_nccl/src/include/nccl_device" ]; then
+    mkdir -p /opt/vcomm/include/nccl_device/gin/gdaki/doca_gpunetio
+    cp -f "${REPO_ROOT}/vcomm_nccl/src/include/nccl_device.h" /opt/vcomm/include/ 2>/dev/null || true
+    cp -af "${REPO_ROOT}/vcomm_nccl/src/include/nccl_device" /opt/vcomm/include/ 2>/dev/null || true
+    cp -af "${REPO_ROOT}/vcomm_nccl/src/transport/net_ib/gdaki/doca-gpunetio/include/"* \
+      /opt/vcomm/include/nccl_device/gin/gdaki/doca_gpunetio/ 2>/dev/null || true
+  fi
+fi
+
 # DeepEP V2 (`ElasticBuffer`/`EPBuffer`) requires NCCL >= 2.30 GIN symbols (`ncclDevCommCreate`, `ncclTeamWorld`).
 # Ensure the Native V2 run uses Upstream NCCL 2.32.7 (not an older PyTorch stock 2.21/2.26 libnccl.so.2).
 ORIG_NCCL_V2_SO="${ORIG_NCCL_SO}"
@@ -260,13 +281,12 @@ if [ -z "${ORIG_NCCL_V2_SO}" ] || ! nm -D "${ORIG_NCCL_V2_SO}" 2>/dev/null | gre
   fi
 fi
 
-# Probe whether installed `deep_ep` exports `ElasticBuffer` or `EPBuffer` (DeepEP V2)
-HAS_DEEPEP_V2=0
-if [ "${RUN_V2}" = "1" ]; then
-  if VCOMM_AUTOLOAD=0 VCOMM_ENABLE_OFFLOAD=0 VCOMM_POOL_ENABLE_OFFLOAD=0 python3 - "${ORIG_NCCL_V2_SO}" <<'PY' >/dev/null 2>&1
+probe_deepep_v2_ready() {
+  VCOMM_AUTOLOAD=0 VCOMM_ENABLE_OFFLOAD=0 VCOMM_POOL_ENABLE_OFFLOAD=0 \
+    EP_NCCL_ROOT_DIR=/opt/vcomm python3 - "${ORIG_NCCL_V2_SO}" <<'PY' >/dev/null 2>&1
 import ctypes, sys
 so = sys.argv[1] if len(sys.argv) > 1 else ""
-for cand in ("/opt/vcomm/lib/libvcomm_pool.so", so):
+for cand in ("/opt/vcomm/lib/libvcomm_pool.so", so, "/opt/vcomm/lib/libnccl.so.2.32.7"):
     if cand:
         try:
             ctypes.CDLL(cand, mode=ctypes.RTLD_GLOBAL)
@@ -275,11 +295,26 @@ for cand in ("/opt/vcomm/lib/libvcomm_pool.so", so):
 import torch, deep_ep
 sys.exit(0 if (hasattr(deep_ep, "ElasticBuffer") or hasattr(deep_ep, "EPBuffer")) else 1)
 PY
-  then
+}
+
+# Guarantee `deep_ep` with V2 (`ElasticBuffer` / `EPBuffer`) is installed when `RUN_V2=1`
+HAS_DEEPEP_V2=0
+if [ "${RUN_V2}" = "1" ]; then
+  if probe_deepep_v2_ready; then
     HAS_DEEPEP_V2=1
   else
-    echo ">>> [INFO] 当前环境 'deep_ep' 未导出 ElasticBuffer/EPBuffer，自动跳过 DeepEP V2 附加组。"
-    RUN_V2=0
+    echo ">>> [AUTO-INSTALL] 当前节点尚未安装支持 V2 (ElasticBuffer/EPBuffer) 的 DeepEP，正在自动编译安装双模 V1+V2 DeepEP ..."
+    if VCOMM_REQUIRE_DEEPEP_V2=1 PREFIX_DIR=/opt/vcomm EP_NCCL_ROOT_DIR=/opt/vcomm \
+         bash "${SCRIPT_DIR}/ensure_runtime_deps.sh" && probe_deepep_v2_ready; then
+      HAS_DEEPEP_V2=1
+      echo ">>> [AUTO-INSTALL OK] 本节点 DeepEP V2 (ElasticBuffer/EPBuffer) 已就绪！"
+    elif [ "${RUN_V1}" = "0" ]; then
+      echo "[ERROR] DeepEP V2 自动编译安装失败！请检查日志: $(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out/logs/ensure_runtime_deps_deepep.log" >&2
+      exit 1
+    else
+      echo ">>> [WARN] DeepEP V2 自动编译未成功，回退为仅运行 NCCL + DeepEP V1。"
+      RUN_V2=0
+    fi
   fi
 fi
 
@@ -290,11 +325,17 @@ SHIM_PRELOAD=""
 if [ -f /opt/vcomm/lib/libvcomm_hostname_shim.so ]; then
   SHIM_PRELOAD="/opt/vcomm/lib/libvcomm_hostname_shim.so"
 fi
+JIT_CACHE_DIR="/tmp/vcomm_deepep_jit_node${NODE_RANK}"
+mkdir -p "${JIT_CACHE_DIR}" 2>/dev/null || true
 
 COMMON_NET_ENV=(
   "OMP_NUM_THREADS=1"
   "PYTHONUNBUFFERED=1"
   "PYTHONDONTWRITEBYTECODE=1"
+  "CUDA_HOME=${CUDA_HOME_CUR}"
+  "PATH=${CUDA_HOME_CUR}/bin:${PATH}"
+  "EP_NCCL_ROOT_DIR=/opt/vcomm"
+  "EP_JIT_CACHE_DIR=${JIT_CACHE_DIR}"
   "EP_SUPPRESS_NCCL_CHECK=1"
   "NCCL_CUMEM_ENABLE=1"
   "NCCL_GIN_ENABLE=1"

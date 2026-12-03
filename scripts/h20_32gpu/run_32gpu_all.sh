@@ -501,7 +501,7 @@ ensure_node_built_and_loaded() {
   ulimit -l unlimited 2>/dev/null || true
   ulimit -n 65536 2>/dev/null || true
 
-  PREFIX_DIR="${vcomm_prefix}" EP_NCCL_ROOT_DIR="${vcomm_prefix}" \
+  VCOMM_REQUIRE_DEEPEP_V2="${VCOMM_REQUIRE_DEEPEP_V2:-1}" PREFIX_DIR="${vcomm_prefix}" EP_NCCL_ROOT_DIR="${vcomm_prefix}" \
     bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
 }
 
@@ -712,11 +712,13 @@ cp -f python/vcomm/*.py /opt/vcomm/python/vcomm/ 2>/dev/null || true
 if [ ! -f /opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7 ]; then
   GPU_ARCH=sm_90 bash scripts/h20_32gpu/build_optional_baselines.sh --upstream-only
 fi
+VCOMM_REQUIRE_DEEPEP_V2=1 PREFIX_DIR=/opt/vcomm EP_NCCL_ROOT_DIR=/opt/vcomm \
+  bash scripts/h20_32gpu/ensure_runtime_deps.sh
 """
     subprocess.check_call(["bash", "-lc", prep_cmd], cwd=repo, env=env)
     head = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=repo, text=True).strip()
     up_ok = os.path.isfile("/opt/vcomm_baselines/upstream_nccl/libnccl.so.2.32.7")
-    return f"{ip}(git={head}, upstream={'ok' if up_ok else 'missing'})"
+    return f"{ip}(git={head}, upstream={'ok' if up_ok else 'missing'}, deepep_v2=ok)"
 
 futs = [
     _prep_node.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=n["NodeID"], soft=False)).remote(
@@ -1048,6 +1050,13 @@ case "${CMD}" in
     safe_stop_ray
     ;;
 
+  install_v2)
+    VCOMM_PREFIX_CUR="${PREFIX_DIR:-${VCOMM_HOME:-/opt/vcomm}}"
+    echo ">>> [INSTALL-V2] 正在本节点自动编译并验收双模 DeepEP (V1 Buffer + V2 ElasticBuffer/EPBuffer) ..."
+    VCOMM_REQUIRE_DEEPEP_V2=1 PREFIX_DIR="${VCOMM_PREFIX_CUR}" EP_NCCL_ROOT_DIR="${VCOMM_PREFIX_CUR}" \
+      bash "${SCRIPT_DIR}/ensure_runtime_deps.sh"
+    ;;
+
   clean)
     safe_stop_ray
     clean_gpu_procs ""
@@ -1090,8 +1099,44 @@ case "${CMD}" in
     OUT_DIR="${VCOMM_OUT_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/vcomm_eval_out}"
     mkdir -p "${OUT_DIR}/results" "${OUT_DIR}/logs"
 
+    LIVE_RAY_PORT=""
     if [ "${REUSE_RAY:-0}" = "1" ]; then
-      RAY_PORT="${REQ_RAY_PORT}"
+      LIVE_RAY_PORT="$(env -u LD_PRELOAD VCOMM_AUTOLOAD=0 python3 - "${MY_IP}" "${REQ_RAY_PORT}" <<'PY' 2>/dev/null || true
+import glob, socket, sys
+mip, req_p = sys.argv[1], int(sys.argv[2])
+cands = [(mip, req_p)]
+for pat in ("/tmp/rv_*/ray_current_cluster", "/tmp/ray/ray_current_cluster"):
+    for p in sorted(glob.glob(pat), reverse=True):
+        try:
+            raw = open(p, "r", encoding="utf-8", errors="ignore").read().strip()
+            if ":" in raw:
+                h, prt = raw.rsplit(":", 1)
+                cands.append((h.strip() or mip, int(prt.strip())))
+        except Exception:
+            pass
+for prt in (6389, 6390, 6391, 6379):
+    cands.append((mip, prt))
+seen = set()
+for h, prt in cands:
+    if (h, prt) in seen:
+        continue
+    seen.add((h, prt))
+    try:
+        with socket.create_connection((h, prt), timeout=0.8):
+            print(prt)
+            sys.exit(0)
+    except OSError:
+        pass
+PY
+)"
+      if [ -z "${LIVE_RAY_PORT}" ]; then
+        echo ">>> [MASTER] REUSE_RAY=1 未检测到在线的 Ray GCS，自动切换为重新拉起 Ray Head ..."
+        REUSE_RAY=0
+      fi
+    fi
+
+    if [ "${REUSE_RAY:-0}" = "1" ]; then
+      RAY_PORT="${LIVE_RAY_PORT}"
       ensure_node_built_and_loaded "0" "${FORCE_REBUILD:-0}"
       export_cluster_env "${MY_IP}" "${SOCK_IF}"
       export MASTER_IP="${MY_IP}"
@@ -1122,7 +1167,7 @@ case "${CMD}" in
         echo "========================================================================"
         echo ">>> Ray Head 已启动！请在另外 $((NUM_NODES - 1)) 台 H20 从节点 (Node 1..$((NUM_NODES - 1))) 粘贴下面这一行命令："
         echo "------------------------------------------------------------------------"
-        echo "cd ${REPO_ROOT} && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/run_32gpu_all.sh worker ${MASTER_IP}"
+        echo "cd ${REPO_ROOT} && git fetch origin main && git reset --hard origin/main && RAY_HEAD_PORT=${RAY_PORT} bash scripts/h20_32gpu/run_32gpu_all.sh worker ${MASTER_IP}"
         echo "========================================================================"
       fi
     fi

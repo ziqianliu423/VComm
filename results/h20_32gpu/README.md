@@ -107,7 +107,7 @@
 
 **关于上方 30%（28.5 GiB）与图中画法的诚实说明**：`mem_fraction_static=0.70` 静态池之上、以及静态池内的 `Resident`（`1.29/1.39G`，= `66.5 − weights − leak − KV`）都**没有 E2E 实测字段**——前者是未计量的显存余量（rollout 期间实际装着激活、临时 buffer、真正分配的 KV tensor `≈ avail_kv × 0.85`、CUDA Graph workspace 等），后者是反推残差。E2E JSONL 只记录 `weights / train-comm-leak / KV quota` 三项，合计约 `65 GiB`；但独立 slime 显存瀑布流（`h20_slime_...json`，同模型、不同 TP/PP 拓扑）实测 rollout 峰值 **`81.77 GiB`**，证明这段 runtime 占用确实存在。
 
-因此当前 **`fig_..._breakdown_ab` 的图 (a) 画到 `81.8 GiB` 峰值**：在三项实测字段之上追加一段 `Runtime (act/graph/KV alloc, ref)`，取 `81.77 − weights − leak − KV quota`（No-Offload `16.6`、Upstream `16.6`、Teardown `17.5`、VCommPool `16.7 GiB`）。**该段是用外部参考峰值反推的 residual，不是四个方案逐组 E2E 实测**，读图时不要把它的微小组间差异解释为方案差异。图中不再画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区；方案的真实收益仍由红色 `train-comm-leak`（`4.89 → 0`）转为绿色 `KV quota`（`3.46 → 8.25 GiB`）体现。
+因此当前 **`fig_..._breakdown_ab` 的图 (a) 画到 `81.8 GiB` 峰值**：堆叠顺序为 `Weights (56.86) → Runtime → Train comm leak → KV quota`，其中 `Runtime` 取 `81.77 − weights − leak − KV quota`（No-Offload `16.6`、Upstream `16.6`、Teardown `17.5`、VCommPool `16.7 GiB`），并按 weights 的方式在段内加 `//` 断线。该段是用外部参考峰值反推的 residual，不是四个方案逐组 E2E 实测，读图时不要把它的微小组间差异解释为方案差异。图中不再画 `0.70` 静态池上限线、95 GiB cap 或未计量斜线区；方案的真实收益由红色 `train-comm-leak`（`4.89 → 0`）转为绿色 `KV quota`（`3.46 → 8.25 GiB`）体现。
 
 ---
 

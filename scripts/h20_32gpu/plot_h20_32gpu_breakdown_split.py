@@ -194,24 +194,27 @@ def plot_ab(d: dict) -> plt.Figure:
     ax1.bar(x, d["roll_weights"] - y_base_a, bw, bottom=y_base_a,
             color=C_WT, edgecolor="#52657A", linewidth=1.0, label="Weights")
     b0 = d["roll_weights"].copy()
+    ax1.bar(x, d["roll_runtime"], bw, bottom=b0, color=C_RUNTIME,
+            edgecolor="#4C3D78", linewidth=1.05, label="Runtime")
+    b0 = b0 + d["roll_runtime"]
     ax1.bar(x, d["roll_leak"], bw, bottom=b0, color=C_LEAK_A,
             edgecolor="#8C1D1D", linewidth=1.0, hatch="//", label="Train comm pool (leaked in rollout)")
     b0 = b0 + d["roll_leak"]
     ax1.bar(x, d["roll_avail_kv"], bw, bottom=b0, color=C_KV_GOOD,
             edgecolor="#0B5345", linewidth=1.05, label="KV quota")
-    b0 = b0 + d["roll_avail_kv"]
-    ax1.bar(x, d["roll_runtime"], bw, bottom=b0, color=C_RUNTIME,
-            edgecolor="#4C3D78", linewidth=1.05,
-            label="Runtime (act/graph/KV alloc, ref)")
+    # Two broken-axis marks on panel (a): one inside Weights (0 -> 50) and one
+    # inside Runtime, mirroring the way the weight segment is compressed.
+    y_break_rt = 62.0
     draw_broken_bars_and_axis(ax1, x, bw, y_break_a, gap_h=0.46, tilt=0.22)
+    draw_broken_bars_and_axis(ax1, x, bw, y_break_rt, gap_h=0.46, tilt=0.22)
     annotate_stack(ax1, x, y_base_a + (d["roll_weights"] - y_base_a) / 2.0,
                    d["roll_weights"], d["roll_weights"] - y_base_a, "#334155", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_leak"] / 2.0,
-                   d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
-    annotate_stack(ax1, x, d["roll_weights"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
-                   d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
-    annotate_stack(ax1, x, b0 + d["roll_runtime"] / 2.0,
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] * 0.72,
                    d["roll_runtime"], d["roll_runtime"], "white", fontsize=13.0)
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] + d["roll_leak"] / 2.0,
+                   d["roll_leak"], d["roll_leak"], "white", fontsize=12.0)
+    annotate_stack(ax1, x, d["roll_weights"] + d["roll_runtime"] + d["roll_leak"] + d["roll_avail_kv"] / 2.0,
+                   d["roll_avail_kv"], d["roll_avail_kv"], "white", fontsize=12.0)
     ax1.set_ylim(y_base_a, d["rollout_peak_gib"] + 2.7)
     ax1.set_yticks([y_base_a, 56, 65, d["rollout_peak_gib"]])
     ax1.set_yticklabels(["0", "56", "65", "81.8"])

@@ -220,6 +220,266 @@ def _v2_combine_cached(ep_buf: Any, recv_x: Any, handle: Any, recv_w: Any, num_s
     return ret[0]
 
 
+def _v1_dispatch_cached(ep_buf: Any, x: Any, handle: Any, disp_cfg: Any = None) -> Any:
+    """Run cached-handle DeepEP V1 (`Buffer`) dispatch with explicit multi-SM config."""
+    if disp_cfg is not None:
+        try:
+            ret = ep_buf.dispatch(x, handle=handle, config=disp_cfg)
+            return ret[0]
+        except TypeError:
+            pass
+    ret = ep_buf.dispatch(x, handle=handle)
+    return ret[0]
+
+
+def _v1_combine_cached(ep_buf: Any, recv_x: Any, handle: Any, recv_w: Any, comb_cfg: Any = None) -> Any:
+    """Run cached-handle DeepEP V1 (`Buffer`) combine with explicit multi-SM config."""
+    if comb_cfg is not None:
+        try:
+            ret = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w, config=comb_cfg)
+            return ret[0]
+        except TypeError:
+            pass
+    ret = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
+    return ret[0]
+
+
+def _natural_hca_sort_key(name: str) -> Tuple[Any, ...]:
+    import re
+
+    parts = re.split(r"(\d+)", name)
+    return tuple(int(p) if p.isdigit() else p for p in parts)
+
+
+def _query_gpu_pci_bdf(dev_idx: int) -> Optional[str]:
+    import torch
+
+    for soname in ("libcudart.so", "libcudart.so.12", "libcudart.so.11.0"):
+        try:
+            cudart = ctypes.CDLL(soname)
+            buf = ctypes.create_string_buffer(32)
+            if int(cudart.cudaDeviceGetPCIBusId(buf, 32, int(dev_idx))) == 0:
+                raw = buf.value.decode("ascii", errors="ignore").strip().lower()
+                if raw:
+                    segs = raw.split(":")
+                    if len(segs) == 3 and len(segs[0]) > 4:
+                        raw = f"{int(segs[0], 16):04x}:{segs[1]}:{segs[2]}"
+                    return raw
+        except Exception:
+            pass
+    try:
+        props = torch.cuda.get_device_properties(dev_idx)
+        dom = int(getattr(props, "pci_domain_id", 0))
+        bus = int(getattr(props, "pci_bus_id", 0))
+        dev = int(getattr(props, "pci_device_id", 0))
+        return f"{dom:04x}:{bus:02x}:{dev:02x}.0"
+    except Exception:
+        return None
+
+
+def _read_sysfs_numa(sysfs_dev_path: str) -> int:
+    try:
+        val = int(Path(sysfs_dev_path, "numa_node").read_text(encoding="utf-8").strip())
+        return val if val >= 0 else -1
+    except Exception:
+        return -1
+
+
+def _configure_deepep_v1_rail_and_qps(
+    local_rank: int,
+    local_world_size: int,
+    num_nodes: int,
+    rank: int,
+    world_size: int,
+    req_v1_sms: int,
+    num_experts: int,
+    device: Any,
+) -> Tuple[int, int, str]:
+    """Bind each local GPU 1-to-1 to its PCIe-affinitized RoCEv2 NIC & multi-QP settings for DeepEP V1."""
+    import torch
+    import torch.distributed as dist
+
+    sm_cnt = int(getattr(torch.cuda.get_device_properties(device), "multi_processor_count", 78))
+    v1_sms = max(4, min(int(req_v1_sms), sm_cnt))
+    if v1_sms % 2 != 0:
+        v1_sms -= 1
+    default_qps = max(v1_sms, max(1, num_experts // max(1, world_size)), 24)
+    v1_qps = int(os.environ.get("EP_V1_QPS_PER_RANK", str(default_qps)))
+    if v1_qps < v1_sms:
+        v1_qps = v1_sms
+
+    if num_nodes <= 1:
+        return v1_sms, v1_qps, "intra-nvl"
+
+    os.environ["NVSHMEM_IBGDA_NUM_RC_PER_PE"] = str(v1_qps)
+    os.environ.setdefault("NVSHMEM_IBGDA_NIC_HANDLER", "gpu")
+    os.environ.setdefault("NVSHMEM_QP_DEPTH", "1024")
+
+    if os.environ.get("VCOMM_V1_PER_RANK_NIC", "1").strip().lower() in {"0", "false", "no", "off"}:
+        return v1_sms, v1_qps, os.environ.get("NVSHMEM_HCA_LIST", "default")
+
+    ib_root = Path("/sys/class/infiniband")
+    avail_ib = {p.name for p in ib_root.iterdir()} if ib_root.is_dir() else set()
+
+    hca_entries: List[Tuple[str, str]] = []
+    seen_hcas = set()
+    raw_nv_hca = os.environ.get("NVSHMEM_HCA_LIST", "").strip()
+    if raw_nv_hca:
+        for tok in raw_nv_hca.split(","):
+            tok = tok.strip().lstrip("=^")
+            if not tok:
+                continue
+            parts = tok.split(":")
+            dev_name = parts[0].strip()
+            port_s = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "1"
+            if dev_name and dev_name != "mlx5_bond_0" and (not avail_ib or dev_name in avail_ib) and dev_name not in seen_hcas:
+                seen_hcas.add(dev_name)
+                hca_entries.append((dev_name, port_s))
+
+    if not hca_entries:
+        raw_nccl_hca = os.environ.get("NCCL_IB_HCA", "").strip()
+        for tok in raw_nccl_hca.split(","):
+            tok = tok.strip().lstrip("=^")
+            if not tok:
+                continue
+            parts = tok.split(":")
+            dev_name = parts[0].strip()
+            port_s = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "1"
+            if dev_name and dev_name != "mlx5_bond_0" and (not avail_ib or dev_name in avail_ib) and dev_name not in seen_hcas:
+                seen_hcas.add(dev_name)
+                hca_entries.append((dev_name, port_s))
+
+    if not hca_entries and avail_ib:
+        bonds = sorted([d for d in avail_ib if d.startswith("mlx5_bond_") and d != "mlx5_bond_0"], key=_natural_hca_sort_key)
+        cands = bonds if bonds else sorted([d for d in avail_ib if d != "mlx5_bond_0"], key=_natural_hca_sort_key)
+        hca_entries = [(d, "1") for d in cands]
+
+    if len(hca_entries) <= 1:
+        cur_spec = f"{hca_entries[0][0]}:{hca_entries[0][1]}" if hca_entries else os.environ.get("NVSHMEM_HCA_LIST", "auto")
+        return v1_sms, v1_qps, cur_spec
+
+    nic_mode = os.environ.get("VCOMM_V1_NIC_MODE", "auto").strip().lower()
+    chosen_idx = local_rank % len(hca_entries)
+    topo_tag = "IDX"
+
+    if nic_mode != "index" and len(hca_entries) >= local_world_size and local_world_size <= 16:
+        gpu_realpaths: List[Optional[str]] = []
+        gpu_numas: List[int] = []
+        for g in range(local_world_size):
+            bdf = _query_gpu_pci_bdf(g)
+            sys_p = Path(f"/sys/bus/pci/devices/{bdf}") if bdf else None
+            if sys_p is not None and sys_p.exists():
+                rp = os.path.realpath(str(sys_p))
+                gpu_realpaths.append(rp)
+                gpu_numas.append(_read_sysfs_numa(rp))
+            else:
+                gpu_realpaths.append(None)
+                gpu_numas.append(-1)
+
+        nic_realpaths: List[Optional[str]] = []
+        nic_numas: List[int] = []
+        for h_name, _ in hca_entries:
+            ndev = Path(f"/sys/class/infiniband/{h_name}/device")
+            if ndev.exists():
+                rp = os.path.realpath(str(ndev))
+                nic_realpaths.append(rp)
+                nic_numas.append(_read_sysfs_numa(rp))
+            else:
+                nic_realpaths.append(None)
+                nic_numas.append(-1)
+
+        if all(p is not None for p in gpu_realpaths) and all(p is not None for p in nic_realpaths):
+            n_gpus = local_world_size
+            n_nics = len(hca_entries)
+            scores = [[0] * n_nics for _ in range(n_gpus)]
+            tags = [["SYS"] * n_nics for _ in range(n_gpus)]
+            for g in range(n_gpus):
+                g_segs = (gpu_realpaths[g] or "").split("/")
+                for n in range(n_nics):
+                    n_segs = (nic_realpaths[n] or "").split("/")
+                    lcp = 0
+                    for a, b in zip(g_segs, n_segs):
+                        if a == b:
+                            lcp += 1
+                        else:
+                            break
+                    same_numa = gpu_numas[g] >= 0 and gpu_numas[g] == nic_numas[n]
+                    # ['', 'sys', 'devices', 'pci0000:XX', ...] -> lcp >= 5 means shared PCIe switch (PIX/PXB);
+                    # lcp == 4 means shared PCIe Root Complex (PHB).
+                    if lcp >= 5:
+                        sc = 1000 * lcp + (50 if same_numa else 0)
+                        tg = "PIX"
+                    elif lcp == 4:
+                        sc = 4000 + (50 if same_numa else 0)
+                        tg = "PHB"
+                    elif same_numa:
+                        sc = 500
+                        tg = "NODE"
+                    else:
+                        sc = 0
+                        tg = "SYS"
+                    scores[g][n] = sc - abs(g - n)
+                    tags[g][n] = tg
+
+            # Exact max-weight 1-to-1 bipartite assignment via DP over NIC bitmask (n_nics <= 16)
+            if n_nics <= 16:
+                dp = [-10**9] * (1 << n_nics)
+                parent_nic = [-1] * (1 << n_nics)
+                parent_mask = [-1] * (1 << n_nics)
+                dp[0] = 0
+                active_masks = [0]
+                for g in range(n_gpus):
+                    next_masks: List[int] = []
+                    seen_m = set()
+                    for mask in active_masks:
+                        base_val = dp[mask]
+                        for n in range(n_nics):
+                            if not (mask & (1 << n)):
+                                nm = mask | (1 << n)
+                                cand_val = base_val + scores[g][n]
+                                if cand_val > dp[nm]:
+                                    dp[nm] = cand_val
+                                    parent_nic[nm] = n
+                                    parent_mask[nm] = mask
+                                if nm not in seen_m:
+                                    seen_m.add(nm)
+                                    next_masks.append(nm)
+                    active_masks = next_masks
+                best_m = max(active_masks, key=lambda m: dp[m])
+                assign = [0] * n_gpus
+                cur_m = best_m
+                for g in range(n_gpus - 1, -1, -1):
+                    assign[g] = parent_nic[cur_m]
+                    cur_m = parent_mask[cur_m]
+                chosen_idx = assign[local_rank]
+                topo_tag = tags[local_rank][chosen_idx]
+
+    chosen_hca, chosen_port = hca_entries[chosen_idx]
+    hca_spec = f"{chosen_hca}:{chosen_port}"
+    os.environ["NVSHMEM_HCA_LIST"] = hca_spec
+    os.environ["NVSHMEM_IB_HCA"] = hca_spec
+    os.environ["NVSHMEM_ENABLE_NIC_PE_MAPPING"] = "0"
+
+    try:
+        gathered: List[Any] = [None] * world_size
+        node_idx = rank // max(1, local_world_size)
+        dist.all_gather_object(gathered, (node_idx, local_rank, chosen_hca, topo_tag))
+        if rank == 0:
+            node0_map = [
+                f"G{lr}->{h}({tg})"
+                for (ni, lr, h, tg) in sorted(x for x in gathered if isinstance(x, tuple) and x[0] == 0)
+            ]
+            print(
+                f"  [DeepEP-V1 8-Rail] Node0 NIC map: {', '.join(node0_map)} | "
+                f"num_sms={v1_sms}, num_qps_per_rank={v1_qps}",
+                flush=True,
+            )
+    except Exception:
+        pass
+
+    return v1_sms, v1_qps, f"{hca_spec}({topo_tag})"
+
+
 def bench_deepep(
     ep_buf: Any,
     token_counts: List[int],
@@ -236,6 +496,8 @@ def bench_deepep(
     topk_dtype: Any,
     is_elastic: bool = False,
     num_sms: int = 16,
+    v1_disp_cfg: Any = None,
+    v1_comb_cfg: Any = None,
 ) -> List[Dict[str, Any]]:
     import torch
     import torch.distributed as dist
@@ -261,16 +523,22 @@ def bench_deepep(
             comb_x = _v2_combine_cached(ep_buf, recv_x, handle=handle, recv_w=recv_w, num_sms=num_sms)
         else:
             n_rank, n_rdma, n_exp, in_rank, _ = ep_buf.get_dispatch_layout(topk_idx, num_experts)
-            recv_x, _recv_idx, recv_w, _, handle, _ = ep_buf.dispatch(
-                x,
-                topk_idx=topk_idx,
-                topk_weights=topk_w,
-                num_tokens_per_rank=n_rank,
-                num_tokens_per_rdma_rank=n_rdma,
-                is_token_in_rank=in_rank,
-                num_tokens_per_expert=n_exp,
-            )
-            comb_x, _, _ = ep_buf.combine(recv_x, handle=handle, topk_weights=recv_w)
+            disp_kw: Dict[str, Any] = {
+                "topk_idx": topk_idx,
+                "topk_weights": topk_w,
+                "num_tokens_per_rank": n_rank,
+                "num_tokens_per_rdma_rank": n_rdma,
+                "is_token_in_rank": in_rank,
+                "num_tokens_per_expert": n_exp,
+            }
+            if v1_disp_cfg is not None:
+                disp_kw["config"] = v1_disp_cfg
+            try:
+                recv_x, _recv_idx, recv_w, _, handle, _ = ep_buf.dispatch(x, **disp_kw)
+            except TypeError:
+                disp_kw.pop("config", None)
+                recv_x, _recv_idx, recv_w, _, handle, _ = ep_buf.dispatch(x, **disp_kw)
+            comb_x = _v1_combine_cached(ep_buf, recv_x, handle=handle, recv_w=recv_w, comb_cfg=v1_comb_cfg)
         torch.cuda.synchronize(device)
         assert torch.isfinite(comb_x).all(), f"DeepEP combine produced non-finite values for tokens={num_tokens}"
 
@@ -291,8 +559,8 @@ def bench_deepep(
                     rx = _v2_dispatch_cached(ep_buf, x, handle=handle, num_sms=num_sms)
                     _cx = _v2_combine_cached(ep_buf, rx, handle=handle, recv_w=recv_w, num_sms=num_sms)
                 else:
-                    rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
-                    _cx, _, _ = ep_buf.combine(rx, handle=handle, topk_weights=recv_w)
+                    rx = _v1_dispatch_cached(ep_buf, x, handle=handle, disp_cfg=v1_disp_cfg)
+                    _cx = _v1_combine_cached(ep_buf, rx, handle=handle, recv_w=recv_w, comb_cfg=v1_comb_cfg)
             torch.cuda.synchronize(device)
 
             for _ in range(num_trials):
@@ -307,7 +575,7 @@ def bench_deepep(
                     if is_elastic:
                         last_rx = _v2_dispatch_cached(ep_buf, x, handle=handle, num_sms=num_sms)
                     else:
-                        last_rx, _, _, _, _, _ = ep_buf.dispatch(x, handle=handle)
+                        last_rx = _v1_dispatch_cached(ep_buf, x, handle=handle, disp_cfg=v1_disp_cfg)
                 ev_d1.record()
                 torch.cuda.synchronize(device)
                 d_local_ms = float(ev_d0.elapsed_time(ev_d1)) / float(eff_iters)
@@ -323,7 +591,7 @@ def bench_deepep(
                     if is_elastic:
                         _cx = _v2_combine_cached(ep_buf, last_rx, handle=handle, recv_w=recv_w, num_sms=num_sms)
                     else:
-                        _cx, _, _ = ep_buf.combine(last_rx, handle=handle, topk_weights=recv_w)
+                        _cx = _v1_combine_cached(ep_buf, last_rx, handle=handle, recv_w=recv_w, comb_cfg=v1_comb_cfg)
                 ev_c1.record()
                 torch.cuda.synchronize(device)
                 c_local_ms = float(ev_c0.elapsed_time(ev_c1)) / float(eff_iters)
@@ -506,6 +774,7 @@ def compare_reports(
     )
     csv_rows: List[str] = [csv_header]
     v2_only_csv_rows: List[str] = [csv_header]
+    latex_v1_rows: List[str] = []
     latex_v2_rows: List[str] = []
 
     def _emit_ep_median_and_collect(
@@ -515,7 +784,7 @@ def compare_reports(
         nat_doc: Dict[str, Any],
         vc_doc: Dict[str, Any],
         extra_csv_sink: Optional[List[str]] = None,
-        collect_latex: bool = False,
+        latex_sink: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         out_trials: List[Dict[str, Any]] = []
         if not (nat_doc.get("deepep") and vc_doc.get("deepep")):
@@ -568,10 +837,10 @@ def compare_reports(
                     f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},"
                     f"{p_min:.4f},{p_min_bw:.2f},{p_min_d:.2f}"
                 )
-                if collect_latex:
+                if latex_sink is not None:
                     vs_sign = "$+$" if v_min_d >= 0 else "$-$"
                     pr_sign = "$+$" if p_min_d >= 0 else "$-$"
-                    latex_v2_rows.append(
+                    latex_sink.append(
                         f"    {tok}\\,tok/rank & {n_min:.2f} & "
                         f"{v_min:.2f} {{\\scriptsize ({vs_sign}{abs(v_min_d):.1f}\\%)}} & "
                         f"{p_min:.2f} {{\\scriptsize ({pr_sign}{abs(p_min_d):.1f}\\%)}} \\\\"
@@ -727,7 +996,7 @@ def compare_reports(
         nat,
         vc,
         extra_csv_sink=v2_only_csv_rows if primary_is_v2 else None,
-        collect_latex=primary_is_v2,
+        latex_sink=latex_v2_rows if primary_is_v2 else latex_v1_rows,
     )
     if trials_ep_out:
         sec_num += 1
@@ -741,7 +1010,7 @@ def compare_reports(
             nat_v2,
             vc_v2,
             extra_csv_sink=v2_only_csv_rows,
-            collect_latex=True,
+            latex_sink=latex_v2_rows,
         )
         if trials_ep_v2_out:
             sec_num += 1
@@ -807,6 +1076,14 @@ def compare_reports(
         b_sec += 1
 
     print(f"{'=' * 116}\n")
+
+    if latex_v1_rows:
+        print("  [LaTeX Rows for Table 1 (Best-of-N Uncongested, DeepEP V1)]")
+        print("    \\midrule")
+        print("    \\multicolumn{4}{@{}l@{}}{\\textit{DeepEP V1 Dispatch+Combine Latency (ms) $\\downarrow$}} \\\\")
+        for lr in latex_v1_rows:
+            print(lr)
+        print("")
 
     if latex_v2_rows:
         print("  [LaTeX Rows for Table 1 (Best-of-N Uncongested, DeepEP V2)]")
@@ -958,6 +1235,12 @@ def main() -> None:
         help="DeepEP backend to benchmark: 'auto' (default), 'v1' (Buffer/NVSHMEM), or 'v2' (ElasticBuffer/EPBuffer over NCCL GIN)",
     )
     parser.add_argument("--ep-num-sms", type=int, default=int(os.environ.get("EP_NUM_SMS", "16")))
+    parser.add_argument(
+        "--ep-v1-num-sms",
+        type=int,
+        default=int(os.environ.get("EP_V1_NUM_SMS", "24")),
+        help="SM count for DeepEP V1 high-throughput dispatch/combine kernels (default: 24 -> 12 channels)",
+    )
     parser.add_argument("--sizes-mb", type=str, default="1,8,32,128,512", help="Comma-separated NCCL AllReduce sizes in MB")
     parser.add_argument("--ep-tokens", type=str, default="512,2048,4096", help="Comma-separated DeepEP token counts per rank")
     parser.add_argument("--hidden", type=int, default=4096)
@@ -1054,23 +1337,39 @@ def main() -> None:
     ep_res: List[Dict[str, Any]] = []
     deepep_mode = "skipped"
     is_elastic = False
+    v1_disp_cfg: Any = None
+    v1_comb_cfg: Any = None
     num_experts = max(args.experts, world_size * 2)
     if num_experts % world_size != 0:
         num_experts = ((num_experts + world_size - 1) // world_size) * world_size
     topk_dtype = torch.int64
 
     if not args.skip_deepep:
+        smem_optin = int(getattr(torch.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0))
+        v1_topo_ok = smem_optin >= 196608 and (
+            num_nodes == 1 or (world_size > 8 and local_world_size == 8 and world_size % 8 == 0)
+        )
+        v1_sms, v1_qps, v1_hca_desc = args.ep_v1_num_sms, max(24, args.ep_v1_num_sms), "n/a"
+        if req_backend == "v1" or (req_backend == "auto" and v1_topo_ok):
+            v1_sms, v1_qps, v1_hca_desc = _configure_deepep_v1_rail_and_qps(
+                local_rank=local_rank,
+                local_world_size=local_world_size,
+                num_nodes=num_nodes,
+                rank=rank,
+                world_size=world_size,
+                req_v1_sms=args.ep_v1_num_sms,
+                num_experts=num_experts,
+                device=device,
+            )
+
         import deep_ep
 
         topk_dtype = getattr(deep_ep, "topk_idx_t", torch.int64)
         align_b = 2 * 1024 * 1024
         num_nvl_bytes = ((args.nvl_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
-        smem_optin = int(getattr(torch.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0))
         has_v2 = hasattr(deep_ep, "ElasticBuffer") or hasattr(deep_ep, "EPBuffer")
         has_v1 = hasattr(deep_ep, "Buffer")
-        v1_ok = has_v1 and smem_optin >= 196608 and (
-            num_nodes == 1 or (world_size > 8 and local_world_size == 8 and world_size % 8 == 0)
-        )
+        v1_ok = has_v1 and v1_topo_ok
 
         if req_backend == "v2" and not has_v2 and args.allow_missing_v2:
             if rank == 0:
@@ -1102,6 +1401,8 @@ def main() -> None:
         else:
             if not has_v1:
                 raise RuntimeError("Requested DeepEP V1 (`Buffer`), but `deep_ep.Buffer` is not available.")
+            if hasattr(deep_ep.Buffer, "set_num_sms"):
+                deep_ep.Buffer.set_num_sms(v1_sms)
             hint_nvl = 0
             hint_rdma = 0
             for fn_name in ("get_dispatch_config", "get_combine_config"):
@@ -1109,6 +1410,10 @@ def main() -> None:
                 if callable(fn):
                     try:
                         cfg = fn(world_size)
+                        if fn_name == "get_dispatch_config":
+                            v1_disp_cfg = cfg
+                        else:
+                            v1_comb_cfg = cfg
                         if hasattr(cfg, "get_nvl_buffer_size_hint"):
                             hint_nvl = max(hint_nvl, int(cfg.get_nvl_buffer_size_hint(args.hidden * 2, world_size)))
                         if num_nodes > 1 and hasattr(cfg, "get_rdma_buffer_size_hint"):
@@ -1120,22 +1425,35 @@ def main() -> None:
             if num_nodes > 1:
                 req_rdma = ((args.rdma_mb * 1024 * 1024 + align_b - 1) // align_b) * align_b
                 num_rdma_bytes = max(req_rdma, ((hint_rdma + align_b - 1) // align_b) * align_b)
-                deepep_mode = "v1_hybrid_nvl_rdma"
+                deepep_mode = "v1_hybrid_nvl_rdma_8rail"
             else:
                 num_rdma_bytes = 0
                 deepep_mode = "v1_nvl"
 
             t_s = _stage(
-                f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={num_nvl_bytes // (1024 * 1024)}MB, rdma={num_rdma_bytes // (1024 * 1024)}MB) ...",
+                f"Stage 2/5: DeepEP V1 Buffer init (mode={deepep_mode}, nvl={num_nvl_bytes // (1024 * 1024)}MB, "
+                f"rdma={num_rdma_bytes // (1024 * 1024)}MB, sms={v1_sms}, qps={v1_qps}, r0_nic={v1_hca_desc}) ...",
                 timeout_s=180,
             )
-            ep_buf = deep_ep.Buffer(
-                dist.group.WORLD,
-                num_nvl_bytes=num_nvl_bytes,
-                num_rdma_bytes=num_rdma_bytes,
-                low_latency_mode=False,
-                explicitly_destroy=True,
-            )
+            if num_nodes > 1:
+                os.environ["NVSHMEM_IBGDA_NUM_RC_PER_PE"] = str(v1_qps)
+            try:
+                ep_buf = deep_ep.Buffer(
+                    dist.group.WORLD,
+                    num_nvl_bytes=num_nvl_bytes,
+                    num_rdma_bytes=num_rdma_bytes,
+                    low_latency_mode=False,
+                    num_qps_per_rank=v1_qps if num_nodes > 1 else 1,
+                    explicitly_destroy=True,
+                )
+            except TypeError:
+                ep_buf = deep_ep.Buffer(
+                    dist.group.WORLD,
+                    num_nvl_bytes=num_nvl_bytes,
+                    num_rdma_bytes=num_rdma_bytes,
+                    low_latency_mode=False,
+                    explicitly_destroy=True,
+                )
         if args.mode == "vcomm":
             assert hasattr(ep_buf, "_vcomm_adapter"), "VComm mode expected hooked DeepEP buffer!"
             if rank == 0:
@@ -1168,6 +1486,8 @@ def main() -> None:
             topk_dtype,
             is_elastic=is_elastic,
             num_sms=args.ep_num_sms,
+            v1_disp_cfg=v1_disp_cfg,
+            v1_comb_cfg=v1_comb_cfg,
         )
         if rank == 0:
             print(f"[{args.mode.upper()}] Stage 3/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
@@ -1246,6 +1566,8 @@ def main() -> None:
                 topk_dtype,
                 is_elastic=is_elastic,
                 num_sms=args.ep_num_sms,
+                v1_disp_cfg=v1_disp_cfg,
+                v1_comb_cfg=v1_comb_cfg,
             )
             if rank == 0:
                 print(f"[{args.mode.upper()}] Stage 5b/5 done ({time.perf_counter() - t_s:.2f}s)", flush=True)
@@ -1268,6 +1590,25 @@ def main() -> None:
     }
 
     if rank == 0:
+        if args.skip_nccl and args.out_json and not use_v2:
+            prev_p = Path(args.out_json)
+            if prev_p.is_file():
+                try:
+                    prev_doc = json.loads(prev_p.read_text(encoding="utf-8"))
+                    if (
+                        prev_doc.get("mode") == args.mode
+                        and int(prev_doc.get("world_size", -1)) == world_size
+                        and prev_doc.get("nccl_allreduce")
+                    ):
+                        payload["nccl_allreduce"] = prev_doc["nccl_allreduce"]
+                        if prev_doc.get("nccl_allreduce_post_resume"):
+                            payload["nccl_allreduce_post_resume"] = prev_doc["nccl_allreduce_post_resume"]
+                        print(
+                            f"  [Merge] Preserved {len(payload['nccl_allreduce'])} existing NCCL AllReduce rows from {prev_p.name}",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
         print_single_report(payload)
         if args.out_json:
             out_p = Path(args.out_json)

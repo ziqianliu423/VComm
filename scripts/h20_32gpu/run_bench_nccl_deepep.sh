@@ -208,24 +208,27 @@ HIDDEN="${HIDDEN:-4096}"
 EXPERTS="${EXPERTS:-64}"
 TOPK="${TOPK:-4}"
 EP_NUM_SMS="${EP_NUM_SMS:-16}"
+EP_V1_NUM_SMS="${EP_V1_NUM_SMS:-24}"
 WARMUP="${WARMUP:-10}"
 ITERS="${ITERS:-20}"
 TRIALS="${TRIALS:-7}"
 
 # Control which DeepEP backend(s) to measure:
 #   BENCH_EP_MODE="both" (default): runs NCCL + DeepEP V1, then DeepEP V2 (ElasticBuffer/EPBuffer) if installed
-#   BENCH_EP_MODE="v1"            : runs only NCCL + DeepEP V1
+#   BENCH_EP_MODE="v1"            : runs only DeepEP V1 (+ NCCL unless SKIP_NCCL=1)
 #   BENCH_EP_MODE="v2"            : runs only DeepEP V2 (skips NCCL AllReduce unless SKIP_NCCL=0)
 RAW_EP_MODE="${BENCH_EP_MODE:-${DEEPEP_BACKEND:-both}}"
 case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
   v2|elastic|epbuffer|v2_only|v2_nccl_gin|gin)
     RUN_V1=0
     RUN_V2=1
+    V1_SKIP_NCCL="0"
     V2_SKIP_NCCL="${SKIP_NCCL:-1}"
     ;;
   v1|v1_only|v1_hybrid|v1_nvl|v1_nvshmem|buffer)
     RUN_V1=1
     RUN_V2=0
+    V1_SKIP_NCCL="${SKIP_NCCL:-0}"
     V2_SKIP_NCCL="1"
     ;;
   *)
@@ -233,6 +236,7 @@ case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
     # treat `BENCH_EP_MODE=both` (or unset `BENCH_EP_MODE`) as running BOTH V1 and V2 here!
     RUN_V1=1
     RUN_V2=1
+    V1_SKIP_NCCL="${SKIP_NCCL:-0}"
     V2_SKIP_NCCL="1"
     ;;
 esac
@@ -369,6 +373,7 @@ BENCH_COMMON_ARGS=(
   "--experts=${EXPERTS}"
   "--topk=${TOPK}"
   "--ep-num-sms=${EP_NUM_SMS}"
+  "--ep-v1-num-sms=${EP_V1_NUM_SMS}"
   "--warmup=${WARMUP}"
   "--iters=${ITERS}"
   "--trials=${TRIALS}"
@@ -414,8 +419,13 @@ VCOMM_ENV=(
 # Pass A: NCCL AllReduce + DeepEP V1 (`deep_ep.Buffer`: NVSHMEM IBGDA + NVLink IPC)
 # ==============================================================================
 if [ "${RUN_V1}" = "1" ]; then
+  V1_EXTRA_FLAGS=("--deepep-backend=v1")
+  if [ "${V1_SKIP_NCCL}" = "1" ]; then
+    V1_EXTRA_FLAGS+=("--skip-nccl")
+  fi
+
   echo ""
-  echo ">>> [Pass A - 1/2] Running NATIVE NCCL + NATIVE DeepEP V1 ..."
+  echo ">>> [Pass A - 1/2] Running NATIVE DeepEP V1 (8-Rail NVSHMEM IBGDA, skip_nccl=${V1_SKIP_NCCL}) ..."
   NATIVE_LD_PATH="${CLEAN_LD_PATH}"
   if [ -n "${ORIG_NCCL_SO}" ]; then
     ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
@@ -443,7 +453,7 @@ if [ "${RUN_V1}" = "1" ]; then
     --master_port="${PORT_NATIVE}" \
     "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
     --mode native \
-    --deepep-backend v1 \
+    "${V1_EXTRA_FLAGS[@]}" \
     --out-json "${NAT_JSON}" \
     "${BENCH_COMMON_ARGS[@]}"
 
@@ -451,7 +461,7 @@ if [ "${RUN_V1}" = "1" ]; then
   sleep 3
 
   echo ""
-  echo ">>> [Pass A - 2/2] Running VCOMM + NCCL + VCOMM + DeepEP V1 ..."
+  echo ">>> [Pass A - 2/2] Running VCOMM + DeepEP V1 (8-Rail NVSHMEM IBGDA + Offload/Onload, skip_nccl=${V1_SKIP_NCCL}) ..."
   env "${VCOMM_ENV[@]}" torchrun \
     --nnodes="${NUM_NODES}" \
     --nproc_per_node="${GPUS_PER_NODE}" \
@@ -460,7 +470,7 @@ if [ "${RUN_V1}" = "1" ]; then
     --master_port="${PORT_VCOMM}" \
     "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
     --mode vcomm \
-    --deepep-backend v1 \
+    "${V1_EXTRA_FLAGS[@]}" \
     --out-json "${VCM_JSON}" \
     "${BENCH_COMMON_ARGS[@]}"
 

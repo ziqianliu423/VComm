@@ -217,8 +217,17 @@ TRIALS="${TRIALS:-7}"
 #   BENCH_EP_MODE="both" (default): runs NCCL + DeepEP V1, then DeepEP V2 (ElasticBuffer/EPBuffer) if installed
 #   BENCH_EP_MODE="v1"            : runs only DeepEP V1 (+ NCCL unless SKIP_NCCL=1)
 #   BENCH_EP_MODE="v2"            : runs only DeepEP V2 (skips NCCL AllReduce unless SKIP_NCCL=0)
+#   BENCH_EP_MODE="nccl"          : runs ONLY NCCL AllReduce (~25s back-to-back, skips DeepEP & preserves prior DeepEP JSONs)
 RAW_EP_MODE="${BENCH_EP_MODE:-${DEEPEP_BACKEND:-both}}"
+V1_SKIP_DEEPEP="${SKIP_DEEPEP:-0}"
 case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
+  nccl|nccl_only|allreduce|ar)
+    RUN_V1=1
+    RUN_V2=0
+    V1_SKIP_NCCL="0"
+    V1_SKIP_DEEPEP="1"
+    V2_SKIP_NCCL="1"
+    ;;
   v2|elastic|epbuffer|v2_only|v2_nccl_gin|gin)
     RUN_V1=0
     RUN_V2=1
@@ -349,6 +358,9 @@ COMMON_NET_ENV=(
   "NCCL_TUNER_PLUGIN=none"
   "NCCL_ENV_PLUGIN=none"
   "NCCL_MNNVL_ENABLE=0"
+  "NCCL_NVLS_ENABLE=${BENCH_NVLS_ENABLE:-1}"
+  "NCCL_PXN_DISABLE=${NCCL_PXN_DISABLE:-1}"
+  "NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-0}"
   "NCCL_SOCKET_IFNAME=${SOCK_IF}"
   "GLOO_SOCKET_IFNAME=${SOCK_IF}"
   "NCCL_IB_GID_INDEX=3"
@@ -423,9 +435,12 @@ if [ "${RUN_V1}" = "1" ]; then
   if [ "${V1_SKIP_NCCL}" = "1" ]; then
     V1_EXTRA_FLAGS+=("--skip-nccl")
   fi
+  if [ "${V1_SKIP_DEEPEP}" = "1" ]; then
+    V1_EXTRA_FLAGS+=("--skip-deepep")
+  fi
 
   echo ""
-  echo ">>> [Pass A - 1/2] Running NATIVE DeepEP V1 (8-Rail NVSHMEM IBGDA, skip_nccl=${V1_SKIP_NCCL}) ..."
+  echo ">>> [Pass A - 1/2] Running NATIVE (NVLS=${BENCH_NVLS_ENABLE:-1}, PXN_DISABLE=${NCCL_PXN_DISABLE:-1}, skip_nccl=${V1_SKIP_NCCL}, skip_deepep=${V1_SKIP_DEEPEP}) ..."
   NATIVE_LD_PATH="${CLEAN_LD_PATH}"
   if [ -n "${ORIG_NCCL_SO}" ]; then
     ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"

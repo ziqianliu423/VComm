@@ -800,8 +800,10 @@ FORWARD_ENV_KEYS = (
     "DEEPEP_RDMA_MB",
     "DEEPEP_BACKEND",
     "BENCH_EP_MODE",
+    "BENCH_NVLS_ENABLE",
     "RUN_DEEPEP_V2",
     "SKIP_NCCL",
+    "SKIP_DEEPEP",
     "EP_NUM_SMS",
     "EP_V1_NUM_SMS",
     "EP_V1_QPS_PER_RANK",
@@ -818,6 +820,7 @@ FORWARD_ENV_KEYS = (
     "NVLS_ENABLE",
     "NCCL_NVLS_ENABLE",
     "NCCL_PXN_DISABLE",
+    "NCCL_CROSS_NIC",
     "RDMA_GROUPS",
     "SYSTEMS",
     "INCLUDE_AMEM",
@@ -1213,13 +1216,16 @@ PY
       local item
       IFS=',' read -r -a _slist <<< "${SUITES_RAW,,}"
       for item in "${_slist[@]}"; do
-        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ] && [ "${target}" != "dataplane_v1" ] && [ "${target}" != "dataplane_v2" ] && [ "${target}" != "fencing" ]; then
+        if [ "${item}" = "all" ] && [ "${target}" != "kscale" ] && [ "${target}" != "audit3c" ] && [ "${target}" != "nccl_k" ] && [ "${target}" != "dataplane_nccl" ] && [ "${target}" != "dataplane_v1" ] && [ "${target}" != "dataplane_v2" ] && [ "${target}" != "fencing" ]; then
           return 0
         fi
-        if [ "${item}" = "full" ] && [ "${target}" != "dataplane_v1" ] && [ "${target}" != "dataplane_v2" ]; then
+        if [ "${item}" = "full" ] && [ "${target}" != "dataplane_nccl" ] && [ "${target}" != "dataplane_v1" ] && [ "${target}" != "dataplane_v2" ]; then
           return 0
         fi
         if [ "${target}" = "fencing" ] && { [ "${item}" = "fencing" ] || [ "${item}" = "hw_fencing" ] || [ "${item}" = "fence" ]; }; then
+          return 0
+        fi
+        if [ "${target}" = "dataplane_nccl" ] && { [ "${item}" = "dataplane_nccl" ] || [ "${item}" = "nccl_only" ] || [ "${item}" = "bench_nccl" ]; }; then
           return 0
         fi
         if [ "${target}" = "dataplane_v1" ] && { [ "${item}" = "dataplane_v1" ] || [ "${item}" = "deepep_v1" ] || [ "${item}" = "ep_v1" ]; }; then
@@ -1304,6 +1310,16 @@ PY
       echo ">>> [Suite 3/5: dataplane] 32卡 Native vs VComm 数据面等价性 (NCCL + DeepEP V1 & V2)"
       echo "========================================================================"
       dispatch_ray_torchrun "dataplane" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
+        "scripts/h20_32gpu/run_bench_nccl_deepep.sh" "POS"
+    fi
+
+    if want_suite "dataplane_nccl"; then
+      echo ""
+      echo "========================================================================"
+      echo ">>> [Suite 3n: dataplane_nccl] 32卡仅快速重测 NCCL AllReduce (NVLS=1, PXN_DISABLE=1, ~25s)"
+      echo "========================================================================"
+      BENCH_EP_MODE="nccl" \
+        dispatch_ray_torchrun "dataplane_nccl" "${MASTER_IP}" "${RAY_PORT}" "${NUM_NODES}" "${GPUS_PER_NODE}" "${OUT_DIR}" \
         "scripts/h20_32gpu/run_bench_nccl_deepep.sh" "POS"
     fi
 

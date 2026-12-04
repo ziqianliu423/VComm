@@ -774,6 +774,7 @@ def compare_reports(
     )
     csv_rows: List[str] = [csv_header]
     v2_only_csv_rows: List[str] = [csv_header]
+    latex_nccl_rows: List[str] = []
     latex_v1_rows: List[str] = []
     latex_v2_rows: List[str] = []
 
@@ -971,6 +972,16 @@ def compare_reports(
                     f"{n_min:.4f},{n_min_bw:.2f},{v_min:.4f},{v_min_bw:.2f},{v_min_d:.2f},"
                     f"{p_min:.4f},{p_min_bw:.2f},{p_min_d:.2f}"
                 )
+                bw_vs_pct = (v_min_bw - n_min_bw) / n_min_bw * 100.0 if n_min_bw > 0 else 0.0
+                bw_pr_pct = (p_min_bw - n_min_bw) / n_min_bw * 100.0 if n_min_bw > 0 else 0.0
+                vs_s = "$+$" if bw_vs_pct >= 0 else "$-$"
+                pr_s = "$+$" if bw_pr_pct >= 0 else "$-$"
+                sz_lbl = f"{int(sz)}" if float(sz).is_integer() else f"{sz}"
+                latex_nccl_rows.append(
+                    f"    {sz_lbl}\\,MB & {n_min_bw:.2f} & "
+                    f"{v_min_bw:.2f} {{\\scriptsize ({vs_s}{abs(bw_vs_pct):.1f}\\%)}} & "
+                    f"{p_min_bw:.2f} {{\\scriptsize ({pr_s}{abs(bw_pr_pct):.1f}\\%)}} \\\\"
+                )
             else:
                 pr_ms_s = f"{'N/A':>11}"
                 pr_bw_s = f"{'N/A':>10}"
@@ -1076,6 +1087,14 @@ def compare_reports(
         b_sec += 1
 
     print(f"{'=' * 116}\n")
+
+    if latex_nccl_rows:
+        print("  [LaTeX Rows for Table 1 (Best-of-N Uncongested, NCCL AllReduce)]")
+        print("    \\midrule")
+        print("    \\multicolumn{4}{@{}l@{}}{\\textit{NCCL AllReduce BusBW (GB/s) $\\uparrow$}} \\\\")
+        for lr in latex_nccl_rows:
+            print(lr)
+        print("")
 
     if latex_v1_rows:
         print("  [LaTeX Rows for Table 1 (Best-of-N Uncongested, DeepEP V1)]")
@@ -1337,6 +1356,7 @@ def main() -> None:
     ep_res: List[Dict[str, Any]] = []
     deepep_mode = "skipped"
     is_elastic = False
+    use_v2 = False
     v1_disp_cfg: Any = None
     v1_comb_cfg: Any = None
     num_experts = max(args.experts, world_size * 2)
@@ -1590,23 +1610,30 @@ def main() -> None:
     }
 
     if rank == 0:
-        if args.skip_nccl and args.out_json and not use_v2:
+        if (args.skip_nccl or args.skip_deepep) and args.out_json and not use_v2:
             prev_p = Path(args.out_json)
             if prev_p.is_file():
                 try:
                     prev_doc = json.loads(prev_p.read_text(encoding="utf-8"))
-                    if (
-                        prev_doc.get("mode") == args.mode
-                        and int(prev_doc.get("world_size", -1)) == world_size
-                        and prev_doc.get("nccl_allreduce")
-                    ):
-                        payload["nccl_allreduce"] = prev_doc["nccl_allreduce"]
-                        if prev_doc.get("nccl_allreduce_post_resume"):
-                            payload["nccl_allreduce_post_resume"] = prev_doc["nccl_allreduce_post_resume"]
-                        print(
-                            f"  [Merge] Preserved {len(payload['nccl_allreduce'])} existing NCCL AllReduce rows from {prev_p.name}",
-                            flush=True,
-                        )
+                    if prev_doc.get("mode") == args.mode and int(prev_doc.get("world_size", -1)) == world_size:
+                        if args.skip_nccl and prev_doc.get("nccl_allreduce"):
+                            payload["nccl_allreduce"] = prev_doc["nccl_allreduce"]
+                            if prev_doc.get("nccl_allreduce_post_resume"):
+                                payload["nccl_allreduce_post_resume"] = prev_doc["nccl_allreduce_post_resume"]
+                            print(
+                                f"  [Merge] Preserved {len(payload['nccl_allreduce'])} existing NCCL AllReduce rows from {prev_p.name}",
+                                flush=True,
+                            )
+                        if args.skip_deepep and prev_doc.get("deepep"):
+                            payload["deepep"] = prev_doc["deepep"]
+                            if prev_doc.get("deepep_post_resume"):
+                                payload["deepep_post_resume"] = prev_doc["deepep_post_resume"]
+                            if prev_doc.get("deepep_mode") and prev_doc.get("deepep_mode") != "skipped":
+                                payload["deepep_mode"] = prev_doc["deepep_mode"]
+                            print(
+                                f"  [Merge] Preserved {len(payload['deepep'])} existing DeepEP rows from {prev_p.name}",
+                                flush=True,
+                            )
                 except Exception:
                     pass
         print_single_report(payload)

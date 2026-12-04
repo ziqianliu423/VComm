@@ -84,14 +84,20 @@ def bench_nccl_allreduce(
     bus_factor = 2.0 * (world_size - 1) / float(world_size) if world_size > 1 else 1.0
     num_trials = max(1, int(trials))
 
-    # Global pre-warmup across small + medium + large message sizes so NCCL Tree/NVLS/Ring channels,
-    # cross-node RoCEv2 QPs, and freshly resumed VComm mappings are fully hot before Trial 0.
+    # Sustained pre-warmup from large -> small sizes (~200 ms total) so GPU P0 boost clocks,
+    # RoCEv2 DCQCN rate windows (especially on cold Pass 1 Native & post-idle PostRes),
+    # and LL/LL128 small-message channels are equally hot right before `1.0 MB` Trial 0.
     max_req_mb = max(sizes_mb) if sizes_mb else 512.0
-    pre_sizes = [p for p in (1.0, 32.0, 128.0, 512.0) if p <= max_req_mb] or [max_req_mb]
+    pre_sizes = [p for p in (512.0, 128.0, 32.0, 8.0, 1.0) if p <= max_req_mb] or [max_req_mb]
     for pre_mb in pre_sizes:
         pre_numel = max(1, int(round(pre_mb * 1024 * 1024)) // 2)
         pre_buf = torch.zeros((pre_numel,), dtype=torch.bfloat16, device=device)
-        pre_iters = 8 if pre_mb >= 128.0 else 12
+        if pre_mb >= 128.0:
+            pre_iters = 28
+        elif pre_mb >= 32.0:
+            pre_iters = 40
+        else:
+            pre_iters = 120
         pre_works = [dist.all_reduce(pre_buf, op=dist.ReduceOp.SUM, async_op=True) for _ in range(pre_iters)]
         pre_works[-1].wait()
         torch.cuda.synchronize(device)
@@ -107,13 +113,18 @@ def bench_nccl_allreduce(
         actual_bytes = numel * 2
         buf = torch.zeros((numel,), dtype=torch.bfloat16, device=device)
 
-        # Adaptive warmup & iters so small/medium messages span >= 10 ms per trial (immune to micro-jitter)
-        eff_warmup = max(warmup, 20 if mb <= 32.0 else 12)
-        if mb <= 8.0:
-            eff_iters = max(iters, 80)
+        # Adaptive warmup & iters so small/medium messages span >= 15-20 ms per trial (immune to clock ramp & jitter)
+        if mb <= 1.0:
+            eff_warmup = max(warmup, 120)
+            eff_iters = max(iters, 160)
+        elif mb <= 8.0:
+            eff_warmup = max(warmup, 60)
+            eff_iters = max(iters, 100)
         elif mb <= 32.0:
-            eff_iters = max(iters, 40)
+            eff_warmup = max(warmup, 32)
+            eff_iters = max(iters, 50)
         else:
+            eff_warmup = max(warmup, 20)
             eff_iters = max(iters, 20)
 
         # Run GC BEFORE per-size warmup so warmup flows directly into Trial 0 with zero pause

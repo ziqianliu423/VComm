@@ -121,8 +121,8 @@ def bench_nccl_allreduce(
             eff_warmup = max(warmup, 60)
             eff_iters = max(iters, 100)
         elif mb <= 32.0:
-            eff_warmup = max(warmup, 32)
-            eff_iters = max(iters, 50)
+            eff_warmup = max(warmup, 64)
+            eff_iters = max(iters, 80)
         else:
             eff_warmup = max(warmup, 20)
             eff_iters = max(iters, 20)
@@ -1255,6 +1255,44 @@ def _init_deepep_v2_buffer(
     )
 
 
+def _pool_nccl_trial_rows(
+    prev_rows: List[Dict[str, Any]],
+    new_rows: List[Dict[str, Any]],
+    world_size: int,
+) -> List[Dict[str, Any]]:
+    """Pool per-size trials across interleaved macro-rounds and recompute median & best-of-N."""
+    prev_map = {float(r["size_mb"]): r for r in prev_rows}
+    bus_factor = 2.0 * (world_size - 1) / float(world_size) if world_size > 1 else 1.0
+    out: List[Dict[str, Any]] = []
+    for nr in new_rows:
+        sz = float(nr["size_mb"])
+        pr = prev_map.get(sz)
+        if not pr:
+            out.append(nr)
+            continue
+        t_list = list(pr.get("trials_ms", [pr["avg_ms"]])) + list(nr.get("trials_ms", [nr["avg_ms"]]))
+        actual_bytes = float(nr["bytes"])
+        avg_ms = float(statistics.median(t_list))
+        min_ms = float(min(t_list))
+        algbw = (actual_bytes / (avg_ms * 1e-3)) / 1e9 if avg_ms > 0 else 0.0
+        busbw = algbw * bus_factor
+        min_busbw = ((actual_bytes / (min_ms * 1e-3)) / 1e9) * bus_factor if min_ms > 0 else 0.0
+        merged = dict(nr)
+        merged.update(
+            {
+                "avg_ms": round(avg_ms, 4),
+                "min_ms": round(min_ms, 4),
+                "max_ms": round(max(t_list), 4),
+                "trials_ms": [round(float(v), 4) for v in t_list],
+                "algbw_gbps": round(algbw, 2),
+                "busbw_gbps": round(busbw, 2),
+                "min_busbw_gbps": round(min_busbw, 2),
+            }
+        )
+        out.append(merged)
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Native vs VComm for NCCL AllReduce & DeepEP (V1 & V2)")
     parser.add_argument("--mode", choices=["native", "vcomm"], default="native")
@@ -1283,6 +1321,11 @@ def main() -> None:
     parser.add_argument("--trials", type=int, default=7, help="Number of independent trials per point (median + best-of-N reported)")
     parser.add_argument("--skip-nccl", action="store_true", help="Skip NCCL AllReduce stages (e.g. when running standalone DeepEP V2 pass)")
     parser.add_argument("--skip-deepep", action="store_true")
+    parser.add_argument(
+        "--append-trials",
+        action="store_true",
+        help="Append new trials onto existing --out-json trials across interleaved multi-round runs",
+    )
     parser.add_argument("--allow-missing-v2", action="store_true", help="Exit 0 cleanly if --deepep-backend=v2 is requested on a V1-only build")
     parser.add_argument("--no-offload-cycle", action="store_true")
     parser.add_argument("--out-json", type=str, default="")
@@ -1621,7 +1664,7 @@ def main() -> None:
     }
 
     if rank == 0:
-        if (args.skip_nccl or args.skip_deepep) and args.out_json and not use_v2:
+        if (args.skip_nccl or args.skip_deepep or args.append_trials) and args.out_json and not use_v2:
             prev_p = Path(args.out_json)
             if prev_p.is_file():
                 try:
@@ -1633,6 +1676,21 @@ def main() -> None:
                                 payload["nccl_allreduce_post_resume"] = prev_doc["nccl_allreduce_post_resume"]
                             print(
                                 f"  [Merge] Preserved {len(payload['nccl_allreduce'])} existing NCCL AllReduce rows from {prev_p.name}",
+                                flush=True,
+                            )
+                        elif args.append_trials and prev_doc.get("nccl_allreduce") and payload.get("nccl_allreduce"):
+                            payload["nccl_allreduce"] = _pool_nccl_trial_rows(
+                                prev_doc["nccl_allreduce"], payload["nccl_allreduce"], world_size
+                            )
+                            if prev_doc.get("nccl_allreduce_post_resume") and payload.get("nccl_allreduce_post_resume"):
+                                payload["nccl_allreduce_post_resume"] = _pool_nccl_trial_rows(
+                                    prev_doc["nccl_allreduce_post_resume"],
+                                    payload["nccl_allreduce_post_resume"],
+                                    world_size,
+                                )
+                            n_pooled = len(payload["nccl_allreduce"][0].get("trials_ms", []))
+                            print(
+                                f"  [Multi-Round Pool] Pooled {n_pooled} total trials/point into {prev_p.name}",
                                 flush=True,
                             )
                         if args.skip_deepep and prev_doc.get("deepep"):

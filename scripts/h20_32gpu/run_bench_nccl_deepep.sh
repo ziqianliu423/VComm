@@ -211,13 +211,13 @@ EP_NUM_SMS="${EP_NUM_SMS:-16}"
 EP_V1_NUM_SMS="${EP_V1_NUM_SMS:-24}"
 WARMUP="${WARMUP:-10}"
 ITERS="${ITERS:-20}"
-TRIALS="${TRIALS:-7}"
+USER_TRIALS="${TRIALS:-}"
 
 # Control which DeepEP backend(s) to measure:
 #   BENCH_EP_MODE="both" (default): runs NCCL + DeepEP V1, then DeepEP V2 (ElasticBuffer/EPBuffer) if installed
 #   BENCH_EP_MODE="v1"            : runs only DeepEP V1 (+ NCCL unless SKIP_NCCL=1)
 #   BENCH_EP_MODE="v2"            : runs only DeepEP V2 (skips NCCL AllReduce unless SKIP_NCCL=0)
-#   BENCH_EP_MODE="nccl"          : runs ONLY NCCL AllReduce (~25s back-to-back, skips DeepEP & preserves prior DeepEP JSONs)
+#   BENCH_EP_MODE="nccl"          : runs ONLY NCCL AllReduce (3 interleaved AB/BA rounds x 10 = 30 trials)
 RAW_EP_MODE="${BENCH_EP_MODE:-${DEEPEP_BACKEND:-both}}"
 V1_SKIP_DEEPEP="${SKIP_DEEPEP:-0}"
 case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
@@ -227,6 +227,8 @@ case "$(echo "${RAW_EP_MODE}" | tr '[:upper:]' '[:lower:]')" in
     V1_SKIP_NCCL="0"
     V1_SKIP_DEEPEP="1"
     V2_SKIP_NCCL="1"
+    BENCH_ROUNDS="${BENCH_ROUNDS:-3}"
+    TRIALS="${USER_TRIALS:-10}"
     ;;
   v2|elastic|epbuffer|v2_only|v2_nccl_gin|gin)
     RUN_V1=0
@@ -257,6 +259,8 @@ elif [ "${DEEPEP_BACKEND:-}" = "v1_hybrid" ] && [ "${RUN_DEEPEP_V2:-1}" = "1" ];
   V2_SKIP_NCCL="1"
 fi
 
+TRIALS="${TRIALS:-${USER_TRIALS:-7}}"
+BENCH_ROUNDS="${BENCH_ROUNDS:-1}"
 PORT_NATIVE="${PORT_NATIVE:-29611}"
 PORT_VCOMM="${PORT_VCOMM:-29612}"
 PORT_NATIVE_V2="${PORT_NATIVE_V2:-29613}"
@@ -440,7 +444,6 @@ if [ "${RUN_V1}" = "1" ]; then
   fi
 
   echo ""
-  echo ">>> [Pass A - 1/2] Running NATIVE (NVLS=${BENCH_NVLS_ENABLE:-1}, PXN_DISABLE=${NCCL_PXN_DISABLE:-1}, skip_nccl=${V1_SKIP_NCCL}, skip_deepep=${V1_SKIP_DEEPEP}) ..."
   NATIVE_LD_PATH="${CLEAN_LD_PATH}"
   if [ -n "${ORIG_NCCL_SO}" ]; then
     ORIG_NCCL_DIR="$(dirname "${ORIG_NCCL_SO}")"
@@ -460,37 +463,65 @@ if [ "${RUN_V1}" = "1" ]; then
     "LD_PRELOAD=${NATIVE_PRELOAD}"
   )
 
-  env "${NATIVE_ENV[@]}" torchrun \
-    --nnodes="${NUM_NODES}" \
-    --nproc_per_node="${GPUS_PER_NODE}" \
-    --node_rank="${NODE_RANK}" \
-    --master_addr="${MASTER_ADDR}" \
-    --master_port="${PORT_NATIVE}" \
-    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
-    --mode native \
-    "${V1_EXTRA_FLAGS[@]}" \
-    --out-json "${NAT_JSON}" \
-    "${BENCH_COMMON_ARGS[@]}"
+  run_native_pass() {
+    local r_idx="$1"
+    local p_port="$2"
+    local extra_round_flags=()
+    [ "${r_idx}" -gt 1 ] && extra_round_flags+=("--append-trials")
+    echo ""
+    echo ">>> [Round ${r_idx}/${BENCH_ROUNDS}] Running NATIVE (NVLS=${BENCH_NVLS_ENABLE:-1}, PXN_DISABLE=${NCCL_PXN_DISABLE:-1}, trials=${TRIALS}) ..."
+    env "${NATIVE_ENV[@]}" torchrun \
+      --nnodes="${NUM_NODES}" \
+      --nproc_per_node="${GPUS_PER_NODE}" \
+      --node_rank="${NODE_RANK}" \
+      --master_addr="${MASTER_ADDR}" \
+      --master_port="${p_port}" \
+      "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+      --mode native \
+      "${V1_EXTRA_FLAGS[@]}" \
+      ${extra_round_flags[@]+"${extra_round_flags[@]}"} \
+      --out-json "${NAT_JSON}" \
+      "${BENCH_COMMON_ARGS[@]}"
+    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+    sleep 2
+  }
 
-  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
-  sleep 3
+  run_vcomm_pass() {
+    local r_idx="$1"
+    local p_port="$2"
+    local extra_round_flags=()
+    [ "${r_idx}" -gt 1 ] && extra_round_flags+=("--append-trials")
+    echo ""
+    echo ">>> [Round ${r_idx}/${BENCH_ROUNDS}] Running VCOMM (NVLS=${BENCH_NVLS_ENABLE:-1}, PXN_DISABLE=${NCCL_PXN_DISABLE:-1}, trials=${TRIALS}) ..."
+    env "${VCOMM_ENV[@]}" torchrun \
+      --nnodes="${NUM_NODES}" \
+      --nproc_per_node="${GPUS_PER_NODE}" \
+      --node_rank="${NODE_RANK}" \
+      --master_addr="${MASTER_ADDR}" \
+      --master_port="${p_port}" \
+      "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
+      --mode vcomm \
+      "${V1_EXTRA_FLAGS[@]}" \
+      ${extra_round_flags[@]+"${extra_round_flags[@]}"} \
+      --out-json "${VCM_JSON}" \
+      "${BENCH_COMMON_ARGS[@]}"
+    bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
+    sleep 2
+  }
 
-  echo ""
-  echo ">>> [Pass A - 2/2] Running VCOMM + DeepEP V1 (8-Rail NVSHMEM IBGDA + Offload/Onload, skip_nccl=${V1_SKIP_NCCL}) ..."
-  env "${VCOMM_ENV[@]}" torchrun \
-    --nnodes="${NUM_NODES}" \
-    --nproc_per_node="${GPUS_PER_NODE}" \
-    --node_rank="${NODE_RANK}" \
-    --master_addr="${MASTER_ADDR}" \
-    --master_port="${PORT_VCOMM}" \
-    "${REPO_ROOT}/benchmarks/bench_nccl_deepep_vcomm.py" \
-    --mode vcomm \
-    "${V1_EXTRA_FLAGS[@]}" \
-    --out-json "${VCM_JSON}" \
-    "${BENCH_COMMON_ARGS[@]}"
-
-  bash "${SCRIPT_DIR}/clean_gpu.sh" --keep-worker ${VCOMM_KEEP_RAY:+--keep-ray} >/dev/null 2>&1 || true
-  sleep 3
+  # Interleaved AB/BA order across rounds (R1: Native->VComm, R2: VComm->Native, R3: Native->VComm)
+  # cancels both cold-start order bias and multi-tenant Spine drift!
+  for (( _rnd=1; _rnd<=BENCH_ROUNDS; _rnd++ )); do
+    _p_nat=$(( PORT_NATIVE + (_rnd - 1) * 20 ))
+    _p_vcm=$(( PORT_VCOMM + (_rnd - 1) * 20 ))
+    if [ $(( _rnd % 2 )) -eq 1 ]; then
+      run_native_pass "${_rnd}" "${_p_nat}"
+      run_vcomm_pass "${_rnd}" "${_p_vcm}"
+    else
+      run_vcomm_pass "${_rnd}" "${_p_vcm}"
+      run_native_pass "${_rnd}" "${_p_nat}"
+    fi
+  done
 fi
 
 # ==============================================================================
